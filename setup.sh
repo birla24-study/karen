@@ -107,10 +107,16 @@ if [[ "${RETOKEN:-0}" == "1" || ! -s bot/state/media-user-token ]]; then
   ./do-token.sh || echo "WARN: could not mint a media-user-token; using MEDIA_USER_TOKEN from .env if set."
 fi
 
-# 5. Start the bot. Docker now sees only real image inputs: generated config and
-# mutable runtime state are excluded by bot/.dockerignore. Its cache therefore
-# makes this automatic — code changes rebuild, while account-only setup runs reuse
-# the compiled layer. Force a recreate so the bot re-reads config and account count.
-echo "Starting bot (rebuilds automatically only when bot code changed) ..."
-"${DC[@]}" up -d --build --force-recreate bot
-echo "Setup complete. Tail logs with: docker compose logs -f bot"
+# 5. Start the bot (or build-only when running locally without Telegram). Docker
+# now sees only real image inputs: generated config and mutable runtime state are
+# excluded by bot/.dockerignore. Its cache therefore makes this automatic — code
+# changes rebuild, while account-only setup runs reuse the compiled layer.
+if [[ -n "${TELEGRAM_BOT_TOKEN:-}" ]]; then
+  echo "Starting bot (rebuilds automatically only when bot code changed) ..."
+  "${DC[@]}" up -d --build --force-recreate bot
+  echo "Setup complete. Tail logs with: docker compose logs -f bot"
+else
+  echo "Building bot image for local CLI use (TELEGRAM_BOT_TOKEN is empty) ..."
+  "${DC[@]}" build bot
+  echo "Setup complete. Download locally with: docker compose --env-file /dev/null run --rm bot <url>"
+fi

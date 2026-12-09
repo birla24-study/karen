@@ -2410,10 +2410,12 @@ func main() {
 	}
 	var search_type string
 	var bot_mode bool
+	var dl_flac bool
 	pflag.StringVar(&search_type, "search", "", "Search for 'album', 'song', or 'artist'. Provide query after flags.")
 	pflag.BoolVar(&bot_mode, "bot", false, "Run Telegram bot mode")
 	pflag.BoolVar(&dl_atmos, "atmos", false, "Enable atmos download mode")
 	pflag.BoolVar(&dl_aac, "aac", false, "Enable adm-aac download mode")
+	pflag.BoolVar(&dl_flac, "flac", false, "Convert downloaded tracks to FLAC")
 	pflag.BoolVar(&dl_select, "select", false, "Enable selective download")
 	pflag.BoolVar(&dl_song, "song", false, "Enable single song download mode")
 	pflag.BoolVar(&dl_noCache, "no-cache", false, "Force re-rip: delete any existing file and download fresh")
@@ -2426,8 +2428,9 @@ func main() {
 	mv_max = pflag.Int("mv-max", Config.MVMax, "Specify the max quality for download MV")
 
 	pflag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [options] [url1 url2 ...]\n", "[main | main.exe | go run main.go]")
-		fmt.Fprintf(os.Stderr, "Search Usage: %s --search [album|song|artist] [query]\n", "[main | main.exe | go run main.go]")
+		bin := filepath.Base(os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s [options] [url1 url2 ...]\n", bin)
+		fmt.Fprintf(os.Stderr, "Search Usage: %s --search [album|song|artist] [query]\n", bin)
 		fmt.Println("\nOptions:")
 		pflag.PrintDefaults()
 	}
@@ -2438,6 +2441,12 @@ func main() {
 	Config.AacType = *aac_type
 	Config.MVAudioType = *mv_audio_type
 	Config.MVMax = *mv_max
+	if dl_flac {
+		Config.ConvertAfterDownload = true
+		Config.ConvertFormat = "flac"
+		Config.ConvertKeepOriginal = false
+		Config.ConvertSkipLossyToLossless = false
+	}
 
 	var initErr error
 	wmClient, initErr = wmclient.NewClient(Config.WrapperManagerURL, Config.TemariLibraryPath)
@@ -2498,113 +2507,132 @@ func main() {
 		os.Args = args
 	}
 
-	os.Args[0] = resolveAppleMusicURL(os.Args[0])
-	if strings.Contains(os.Args[0], "/artist/") {
-		urlArtistName, urlArtistID, err := getUrlArtistName(os.Args[0], token)
-		if err != nil {
-			fmt.Println("Failed to get artistname.")
-			return
-		}
-		Config.ArtistFolderFormat = strings.NewReplacer(
-			"{UrlArtistName}", LimitString(urlArtistName),
-			"{ArtistId}", urlArtistID,
-		).Replace(Config.ArtistFolderFormat)
-		albumArgs, err := checkArtist(os.Args[0], token, "albums")
-		if err != nil {
-			fmt.Println("Failed to get artist albums.")
-			return
-		}
-		mvArgs, err := checkArtist(os.Args[0], token, "music-videos")
-		if err != nil {
-			fmt.Println("Failed to get artist music-videos.")
-		}
-		os.Args = append(albumArgs, mvArgs...)
+	type cliTarget struct {
+		url        string
+		artistName string
+		artistID   string
 	}
-	albumTotal := len(os.Args)
-	for {
-		for albumNum, urlRaw := range os.Args {
-			fmt.Printf("Queue %d of %d: ", albumNum+1, albumTotal)
-			var storefront, albumId string
-			urlRaw = resolveAppleMusicURL(urlRaw)
-
-			if strings.Contains(urlRaw, "/music-video/") {
-				fmt.Println("Music Video")
-				if debug_mode {
-					continue
-				}
-				counter.Total++
-				mvSaveDir := strings.NewReplacer(
-					"{ArtistName}", "",
-					"{UrlArtistName}", "",
-					"{ArtistId}", "",
-				).Replace(Config.ArtistFolderFormat)
-				if mvSaveDir != "" {
-					mvSaveDir = filepath.Join(Config.AlacSaveFolder, forbiddenNames.ReplaceAllString(mvSaveDir, "_"))
-				} else {
-					mvSaveDir = Config.AlacSaveFolder
-				}
-				storefront, albumId = checkUrlMv(urlRaw)
-				err := mvDownloader(context.Background(), albumId, mvSaveDir, token, storefront, nil, nil)
-				if err != nil {
-					fmt.Println("\u26A0 Failed to dl MV:", err)
-					counter.Error++
-					continue
-				}
-				counter.Success++
-				continue
-			}
-			if strings.Contains(urlRaw, "/song/") {
-				fmt.Printf("Song->")
-				storefront, songId := checkUrlSong(urlRaw)
-				if storefront == "" || songId == "" {
-					fmt.Println("Invalid song URL format.")
-					continue
-				}
-				err := ripSong(songId, token, storefront, false, nil)
-				if err != nil {
-					fmt.Println("Failed to rip song:", err)
-				}
-				continue
-			}
-			parse, err := url.Parse(urlRaw)
+	var targets []cliTarget
+	for _, raw := range os.Args {
+		resolved := resolveAppleMusicURL(raw)
+		if strings.Contains(resolved, "/artist/") {
+			urlArtistName, urlArtistID, err := getUrlArtistName(resolved, token)
 			if err != nil {
-				log.Fatalf("Invalid URL: %v", err)
+				fmt.Printf("Failed to get artistname for %s: %v\n", resolved, err)
+				counter.Error++
+				continue
 			}
-			var urlArg_i = parse.Query().Get("i")
-
-			if strings.Contains(urlRaw, "/album/") {
-				fmt.Println("Album")
-				storefront, albumId = checkUrl(urlRaw)
-				err := ripAlbum(albumId, token, storefront, urlArg_i, false, nil)
-				if err != nil {
-					fmt.Println("Failed to rip album:", err)
-				}
-			} else if strings.Contains(urlRaw, "/playlist/") {
-				fmt.Println("Playlist")
-				storefront, albumId = checkUrlPlaylist(urlRaw)
-				err := ripPlaylist(albumId, token, storefront, false, nil)
-				if err != nil {
-					fmt.Println("Failed to rip playlist:", err)
-				}
-			} else if strings.Contains(urlRaw, "/station/") {
-				fmt.Printf("Station")
-				storefront, albumId = checkUrlStation(urlRaw)
-				err := ripStation(albumId, token, storefront, nil)
-				if err != nil {
-					fmt.Println("Failed to rip station:", err)
-				}
+			albumArgs, err := checkArtist(resolved, token, "albums")
+			if err != nil {
+				fmt.Printf("Failed to get artist albums for %s: %v\n", resolved, err)
+				counter.Error++
 			} else {
-				fmt.Println("Invalid type")
+				for _, u := range albumArgs {
+					targets = append(targets, cliTarget{url: u, artistName: urlArtistName, artistID: urlArtistID})
+				}
 			}
+			mvArgs, err := checkArtist(resolved, token, "music-videos")
+			if err != nil {
+				fmt.Printf("Failed to get artist music-videos for %s: %v\n", resolved, err)
+			} else {
+				for _, u := range mvArgs {
+					targets = append(targets, cliTarget{url: u, artistName: urlArtistName, artistID: urlArtistID})
+				}
+			}
+			continue
 		}
-		fmt.Printf("=======  [\u2714 ] Completed: %d/%d  |  [\u26A0 ] Warnings: %d  |  [\u2716 ] Errors: %d  =======\n", counter.Success, counter.Total, counter.Unavailable+counter.NotSong, counter.Error)
-		if counter.Error == 0 {
-			break
+		targets = append(targets, cliTarget{url: resolved})
+	}
+
+	albumTotal := len(targets)
+	for albumNum, target := range targets {
+		fmt.Printf("Queue %d of %d: ", albumNum+1, albumTotal)
+		var storefront, albumId string
+		urlRaw := resolveAppleMusicURL(target.url)
+
+		if strings.Contains(urlRaw, "/music-video/") {
+			fmt.Println("Music Video")
+			if debug_mode {
+				continue
+			}
+			counter.Total++
+			mvSaveDir := strings.NewReplacer(
+				"{ArtistName}", LimitString(target.artistName),
+				"{UrlArtistName}", LimitString(target.artistName),
+				"{ArtistId}", target.artistID,
+			).Replace(Config.ArtistFolderFormat)
+			mvSaveDir = strings.TrimSpace(mvSaveDir)
+			if mvSaveDir != "" {
+				mvSaveDir = filepath.Join(Config.AlacSaveFolder, forbiddenNames.ReplaceAllString(mvSaveDir, "_"))
+			} else {
+				mvSaveDir = Config.AlacSaveFolder
+			}
+			storefront, albumId = checkUrlMv(urlRaw)
+			err := mvDownloader(context.Background(), albumId, mvSaveDir, token, storefront, nil, nil)
+			if err != nil {
+				fmt.Println("\u26A0 Failed to dl MV:", err)
+				counter.Error++
+				continue
+			}
+			counter.Success++
+			continue
 		}
-		fmt.Println("Error detected, press Enter to try again...")
-		fmt.Scanln()
-		fmt.Println("Start trying again...")
-		counter = structs.Counter{}
+		if strings.Contains(urlRaw, "/song/") {
+			fmt.Printf("Song->")
+			storefront, songId := checkUrlSong(urlRaw)
+			if storefront == "" || songId == "" {
+				fmt.Println("Invalid song URL format.")
+				counter.Error++
+				continue
+			}
+			err := ripSong(songId, token, storefront, false, nil)
+			if err != nil {
+				fmt.Println("Failed to rip song:", err)
+				counter.Error++
+			}
+			continue
+		}
+		parse, err := url.Parse(urlRaw)
+		if err != nil {
+			fmt.Printf("Invalid URL %s: %v\n", urlRaw, err)
+			counter.Error++
+			continue
+		}
+		var urlArg_i = parse.Query().Get("i")
+
+		if strings.Contains(urlRaw, "/album/") {
+			fmt.Println("Album")
+			storefront, albumId = checkUrl(urlRaw)
+			err := ripAlbum(albumId, token, storefront, urlArg_i, false, nil)
+			if err != nil {
+				fmt.Println("Failed to rip album:", err)
+				counter.Error++
+			}
+		} else if strings.Contains(urlRaw, "/playlist/") {
+			fmt.Println("Playlist")
+			storefront, albumId = checkUrlPlaylist(urlRaw)
+			err := ripPlaylist(albumId, token, storefront, false, nil)
+			if err != nil {
+				fmt.Println("Failed to rip playlist:", err)
+				counter.Error++
+			}
+		} else if strings.Contains(urlRaw, "/station/") {
+			fmt.Printf("Station")
+			storefront, albumId = checkUrlStation(urlRaw)
+			err := ripStation(albumId, token, storefront, nil)
+			if err != nil {
+				fmt.Println("Failed to rip station:", err)
+				counter.Error++
+			}
+		} else {
+			fmt.Println("Invalid type")
+			counter.Error++
+		}
+	}
+	fmt.Printf("=======  [\u2714 ] Completed: %d/%d  |  [\u26A0 ] Warnings: %d  |  [\u2716 ] Errors: %d  =======\n", counter.Success, counter.Total, counter.Unavailable+counter.NotSong, counter.Error)
+	if counter.Error > 0 {
+		wmClient.Close()
+		os.Exit(1)
 	}
 }
 

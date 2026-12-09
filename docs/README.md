@@ -13,6 +13,7 @@ or
 ## Quick Links
 
 - **[Quickstart](https://spideyonmoon.mintlify.com/quickstart)** — Get running in 5 minutes
+- **[Local CLI Usage](./cli-local-usage.md)** — Download songs, albums, and discographies locally without Telegram
 - **[Setup Guide](https://spideyonmoon.mintlify.com/setup)** — Detailed deployment
 - **[Architecture](https://spideyonmoon.mintlify.com/architecture/overview)** — System design
 - **[Commands](https://spideyonmoon.mintlify.com/commands/user-commands)** — Available Telegram commands
