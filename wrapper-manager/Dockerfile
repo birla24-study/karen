@@ -9,6 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && git checkout --detach FETCH_HEAD \
     && rm -rf /var/lib/apt/lists/*
 RUN go mod tidy
+# Upstream WorldObservationLog/wrapper renamed to SyngUp/wrapper, and nightly.link
+# does not follow repo renames (returns 404 on the old slug).
+RUN sed -i 's|https://nightly.link/WorldObservationLog/wrapper/|https://nightly.link/SyngUp/wrapper/|g' wrapper.go
 RUN CGO_ENABLED=0 GOOS=linux go build -o wrapper-manager
 
 FROM ubuntu:24.04
