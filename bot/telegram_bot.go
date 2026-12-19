@@ -2460,8 +2460,6 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	switch transferMode {
 	case transferModeMv:
 		b.deliverMusicVideo(chatID, paths[0], replyToID, status, rctx)
-	case transferModeMvGofile:
-		b.deliverMvGofile(chatID, paths[0], replyToID, status, rctx)
 	case transferModeArt:
 		b.deliverArtwork(chatID, paths, replyToID, status, rctx)
 	default:
@@ -2478,10 +2476,6 @@ func (b *TelegramBot) deliverStreamedVideo(chatID int64, path string, replyToID 
 	} else if errors.Is(err, context.Canceled) {
 		return false
 	}
-	if link, gerr := apputils.UploadToGofile(ctx, path, Config.GofileToken); gerr == nil {
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("File: %s\nDownload Link: %s", filepath.Base(path), link), nil, replyToID)
-		return true
-	}
 	return false
 }
 
@@ -2493,25 +2487,6 @@ func (b *TelegramBot) deliverStreamedAudioTrack(chatID int64, path, format strin
 	if total := rs.plannedTrackTotal(); total > 1 {
 		phase = fmt.Sprintf("Uploading %d/%d", rs.streamedTracks()+1, total)
 	}
-	if b.pool != nil && b.pool.Ready() {
-		m := buildTrackMeta(path, format, meta, hasMeta)
-		if dumpID, msgID, err := b.pool.uploadToDump(ctx, path, m, status); err == nil && msgID != 0 {
-			if b.catalog != nil {
-				if ierr := b.catalog.IndexInline(ctx, dumpID, msgID, m); ierr != nil {
-					fmt.Printf("catalog IndexInline (msg=%d): %v\n", msgID, ierr)
-				}
-			}
-			if derr := b.pool.DeliverFromDump(ctx, dumpID, msgID, chatID, 0); derr == nil {
-				return true
-			} else {
-				fmt.Printf("dump copy failed for %s: %v; falling back to direct upload\n", filepath.Base(path), derr)
-			}
-		} else if ctx != nil && ctx.Err() != nil {
-			return false
-		} else if err != nil {
-			fmt.Printf("dump upload failed for %s: %v; falling back to direct upload\n", filepath.Base(path), err)
-		}
-	}
 	if b.mtproto != nil && b.mtproto.IsReady() {
 		return b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx)
 	}
@@ -2519,13 +2494,6 @@ func (b *TelegramBot) deliverStreamedAudioTrack(chatID int64, path, format strin
 		if err := b.sendAudioFile(ctx, chatID, path, 0, status, format); err == nil {
 			return true
 		}
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if link, err := apputils.UploadToGofile(ctx, path, Config.GofileToken); err == nil {
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("File: %s\nDownload Link: %s", filepath.Base(path), link), nil, replyToID)
-		return true
 	}
 	return false
 }
