@@ -3186,7 +3186,7 @@ func (b *TelegramBot) trySendCachedTrack(chatID int64, replyToID int, trackID st
 	if !ok {
 		return false
 	}
-	if err := b.sendAudioByFileID(chatID, entry, replyToID, trackID); err != nil {
+	if err := b.sendAudioByFileID(chatID, entry, 0, trackID); err != nil {
 		b.deleteCachedAudio(trackID, entry.Format, entry.Compressed)
 		return false
 	}
@@ -3279,7 +3279,7 @@ func (b *TelegramBot) catalogTryServeTrack(chatID int64, replyToID int, trackID,
 	if !ok {
 		return false
 	}
-	if err := b.deliverFromDump(ctx, hit.DumpID, hit.MsgID, chatID, replyToID); err != nil {
+	if err := b.deliverFromDump(ctx, hit.DumpID, hit.MsgID, chatID, 0); err != nil {
 		fmt.Printf("catalog deliver track %d (dump=%d msg=%d): %v\n", adamID, hit.DumpID, hit.MsgID, err)
 		return false
 	}
@@ -3913,7 +3913,7 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 		if len(audioPaths) > 1 {
 			phase = fmt.Sprintf("Uploading %d/%d", i+1, len(audioPaths))
 		}
-		if b.deliverSingleTrackWithPhase(chatID, path, replyToID, format, meta, hasMeta, phase, status, ctx) {
+		if b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx) {
 			sentAny = true
 		} else if ctx != nil && ctx.Err() != nil {
 			status.UpdateSync("Cancelled", 0, 0)
@@ -4006,7 +4006,7 @@ func (b *TelegramBot) deliverAudioViaPool(chatID int64, audioPaths []string, rep
 			if e > len(ids) {
 				e = len(ids)
 			}
-			if err := b.pool.DeliverManyFromDump(ctx, dumpID, ids[s:e], chatID, replyToID); err != nil {
+			if err := b.pool.DeliverManyFromDump(ctx, dumpID, ids[s:e], chatID, 0); err != nil {
 				fmt.Printf("dump batch copy failed: %v; affected tracks fall back to direct upload\n", err)
 				continue // this chunk's tracks stay undelivered → per-track fallback below
 			}
@@ -4030,7 +4030,7 @@ func (b *TelegramBot) deliverAudioViaPool(chatID int64, audioPaths []string, rep
 		if r.err != nil && !errors.Is(r.err, context.Canceled) {
 			fmt.Printf("dump upload failed for %s: %v; falling back to direct upload\n", filepath.Base(r.path), r.err)
 		}
-		if b.deliverSingleTrackFallback(chatID, r.path, replyToID, format, r.meta, r.hasMeta, status, ctx) {
+		if b.deliverSingleTrackFallback(chatID, r.path, 0, format, r.meta, r.hasMeta, status, ctx) {
 			sentAny = true
 		}
 	}

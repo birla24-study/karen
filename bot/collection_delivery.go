@@ -120,11 +120,11 @@ func (b *TelegramBot) deliverCatalogCollection(chatID int64, replyToID int, form
 	}
 	status.Update("Delivering", 0, 0)
 	delivered, err := deliverOrderedCollection(ctx, refs, func(dumpID int64, ids []int) error {
-		return b.pool.DeliverManyFromDump(ctx, dumpID, ids, chatID, replyToID)
+		return b.pool.DeliverManyFromDump(ctx, dumpID, ids, chatID, 0)
 	}, func(i int) bool {
 		track := refs[i]
 		if track.dumpID != 0 && track.msgID != 0 {
-			if err := b.pool.DeliverFromDump(ctx, track.dumpID, track.msgID, chatID, replyToID); err == nil {
+			if err := b.pool.DeliverFromDump(ctx, track.dumpID, track.msgID, chatID, 0); err == nil {
 				return true
 			}
 		}
@@ -154,13 +154,13 @@ func (b *TelegramBot) deliverCatalogCollection(chatID int64, replyToID int, form
 			if ready != nil && ctx.Err() == nil {
 				b.prepareCollectionTrack(ctx, ready, format, status)
 				if ready.msgID != 0 {
-					if err := b.pool.DeliverFromDump(ctx, ready.dumpID, ready.msgID, chatID, replyToID); err == nil {
+					if err := b.pool.DeliverFromDump(ctx, ready.dumpID, ready.msgID, chatID, 0); err == nil {
 						return true
 					}
 				}
 			}
 		}
-		if ready != nil && b.deliverSingleTrackFallback(chatID, ready.path, replyToID, format, ready.meta, true, status, ctx) {
+		if ready != nil && b.deliverSingleTrackFallback(chatID, ready.path, 0, format, ready.meta, true, status, ctx) {
 			return true
 		}
 		recordDownloadFailure(ctx, "Track %s could not be delivered", track.trackID)
