@@ -2253,7 +2253,6 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	replyToID := req.replyToID
 	format := req.format
 	transferMode := req.transferMode
-	albumID := req.albumID
 
 	if req.ctx != nil && req.ctx.Err() != nil {
 		return
@@ -2265,49 +2264,19 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	}
 	defer b.cleanupDownloadsIfNeeded()
 
-	// Per-rip state. When task-concurrency is enabled each rip carries its own
-	// RipState through ctx so concurrent rips never share the download-mode flags,
-	// counter, path list, meta map, or conversion overrides. When disabled we fall
-	// back to the historical package globals and the strictly serial worker, so the
-	// behavior is byte-identical to before.
-	var rs *RipState
-	rctx := req.ctx
-	if Config.TaskConcurrency {
-		// The scheduler builds the rip state up front (so it can read live counts
-		// and set a borrower's budget) and attaches it to the request. Fall back to
-		// a fresh one for any concurrent path that didn't go through the scheduler.
-		rs = req.rip
-		if rs == nil {
-			rs = newRipState()
-			rs.NoCache = req.noCache
-			rs.Song = single
-			if b.hasGlobalPrefs() {
-				p := b.getGlobalPrefs()
-				rs.Prefs = &p
-			}
+	// Each rip carries its own RipState through ctx.
+	rs := req.rip
+	if rs == nil {
+		rs = newRipState()
+		rs.NoCache = req.noCache
+		rs.Song = single
+		if b.hasGlobalPrefs() {
+			p := b.getGlobalPrefs()
+			rs.Prefs = &p
 		}
-		rs.setDedup(req.dedup)
-		rctx = withRipState(req.ctx, rs)
-		// Release this rip's in-use file refs once delivery returns. Registered after
-		// the cleanupDownloadsIfNeeded defer above so LIFO order runs it FIRST: this
-		// rip drops its claims, then the trailing cleanup is free to reclaim the disk
-		// of files this rip just finished delivering — while files still held by other
-		// concurrent rips stay protected.
-		defer rs.releaseAllHeld()
-	} else {
-		lastDownloadedPaths = nil
-		downloadedMetaMu.Lock()
-		downloadedMeta = make(map[string]AudioMeta)
-		downloadedMetaMu.Unlock()
-		resetDownloadFailures()
-		counter = structs.Counter{}
-		okDict = make(map[string][]int)
-		dl_atmos = false
-		dl_aac = false
-		dl_select = false
-		dl_noCache = req.noCache
-		dl_song = single
 	}
+	rctx := withRipState(req.ctx, rs)
+	defer rs.releaseAllHeld()
 
 	// Conversion overrides: written to the per-rip state when concurrent, else to the
 	// global Config as before.
@@ -2420,18 +2389,7 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	}
 
 	status.Update("Downloading", 0, 0)
-	collectionPlan := &collectionDeliveryPlan{prepared: make(map[string]*preparedCollectionTrack)}
-	collectionPlan.stageChunk = func(ctx context.Context, paths []string, _ int, _ string) error {
-		return b.prepareCollectionPaths(ctx, collectionPlan, paths, format, status)
-	}
-	rctx = context.WithValue(rctx, collectionDeliveryKey{}, collectionPlan)
 	err = fn(rctx)
-	// Download phase done (success or not): free the head slot so the scheduler can
-	// promote the next head while this rip proceeds to deliver/upload. No-op on the
-	// serial path, where onDownloadComplete is never set.
-	if req.onDownloadComplete != nil {
-		req.onDownloadComplete()
-	}
 	if err != nil {
 		fmt.Printf("rip failed (chat %d, task %s): %v\n", chatID, req.taskID, err)
 		status.UpdateSync(friendlyTaskError("Download failed", err), 0, 0)
@@ -2451,10 +2409,6 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 
 	// remainderPaths holds any tracks not already streamed 1-by-1.
 	paths := rs.remainderPaths()
-	if collectionPlan.info != nil {
-		b.deliverCatalogCollection(chatID, replyToID, format, status, rctx, collectionPlan, paths)
-		return
-	}
 	if rs != nil && rs.streamedTracks() > 0 {
 		for _, p := range paths {
 			if rctx.Err() != nil {
@@ -6070,30 +6024,6 @@ func (b *TelegramBot) clearPending(chatID int64) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
 	delete(b.pending, chatID)
-}
-
-func (b *TelegramBot) setPendingTransfer(chatID int64, albumID string, replyToID int, messageID int) {
-	b.transferMu.Lock()
-	defer b.transferMu.Unlock()
-	b.pendingTransfers[chatID] = &PendingTransfer{
-		AlbumID:          albumID,
-		ReplyToMessageID: replyToID,
-		MessageID:        messageID,
-		CreatedAt:        time.Now(),
-	}
-}
-
-func (b *TelegramBot) getPendingTransfer(chatID int64) (*PendingTransfer, bool) {
-	b.transferMu.Lock()
-	defer b.transferMu.Unlock()
-	pending, ok := b.pendingTransfers[chatID]
-	return pending, ok
-}
-
-func (b *TelegramBot) clearPendingTransfer(chatID int64) {
-	b.transferMu.Lock()
-	defer b.transferMu.Unlock()
-	delete(b.pendingTransfers, chatID)
 }
 
 // parseCommand splits a "/cmd@bot args..." message. It returns the lowercased command,

@@ -311,7 +311,7 @@ func (b *TelegramBot) runArtistMusicVideos(chatID, userID int64, storefront stri
 // delivering each track 1-by-1 directly to Telegram and freeing disk as it goes.
 func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac bool, label string) {
 	format := b.resolveFormat(chatID, forceFlac)
-	ok := b.enqueueDownload(chatID, userID, username, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, false, func(ctx context.Context) error {
+	b.enqueueDownload(chatID, userID, username, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, false, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos {
 			if rs != nil {
@@ -338,9 +338,6 @@ func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, a
 		}
 		return nil
 	})
-	if !ok {
-		return
-	}
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → Telegram).", label, len(albums)), nil, replyToID)
 }
 
