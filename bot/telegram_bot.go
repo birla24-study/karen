@@ -205,7 +205,8 @@ type TelegramBot struct {
 	// by default, toggled with /restrict, persisted.
 	restrictionMode bool
 	scheduledJobs []*scheduledJob      // pending sleeptime rips (persisted)
-	userPrefs     map[int64]*UserPrefs // saved per-user rip profiles (persisted, keyed by user ID)
+	globalProfile *UserPrefs           // single global profile managed by admin /profile (persisted)
+	userPrefs     map[int64]*UserPrefs // legacy per-user rip profiles (retained for migration/backup compatibility)
 	userStats     map[int64]*UserStats // per-user lifetime usage tally (persisted, keyed by user ID)
 
 	// Per-user bans (admin /unauth <id>): a user is blocked if their ID is in
@@ -1020,8 +1021,8 @@ func (b *TelegramBot) startTask(req *downloadRequest, borrower bool, budget int)
 	rip.NoCache = req.noCache
 	rip.Song = req.single
 	rip.WrapperBudget = budget
-	if req.userID != 0 && b.hasPrefs(req.userID) {
-		p := b.getPrefs(req.userID)
+	if b.hasGlobalPrefs() {
+		p := b.getGlobalPrefs()
 		rip.Prefs = &p
 	}
 	req.rip = rip
@@ -1918,36 +1919,12 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 			}
 		}
 
-		// Seed unset choices from the user's saved profile so /dl runs zero-prompt.
+		// Seed unset choices from the global admin profile so /dl runs zero-prompt.
 		// Explicit command flags ALWAYS win — this only fills what the user left
 		// blank, and never mutates the stored profile (one-off override). Codec maps
 		// to the force-flags; a concrete delivery target fills headlessMode, which
 		// already bypasses the transfer-mode prompt for every link type below.
-		if userID != 0 && b.hasPrefs(userID) {
-			prefs := b.getPrefs(userID)
-			if !forceAAC && !forceAtmos && !forceFlac {
-				switch prefs.Codec {
-				case "aac":
-					forceAAC = true
-				case "atmos":
-					forceAtmos = true
-				case "flac":
-					forceFlac = true
-				// "alac" / "" → default codec, no force flag needed.
-				}
-			}
-			if headlessMode == "" {
-				switch prefs.DeliveryTarget {
-				case "telegram":
-					headlessMode = transferModeTelegramIndividual
-				case "telegram_zip":
-					headlessMode = transferModeTelegramZip
-				case "gofile":
-					headlessMode = transferModeGofileZip
-				// "ask" / "" → keep the interactive transfer prompt.
-				}
-			}
-		}
+		forceAAC, forceAtmos, forceFlac, headlessMode = b.applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac, headlessMode)
 
 		// Bulk: two or more links in one command. Each becomes its own queue task,
 		// capped by the user's remaining quota and restricted to song/album/MV/station.
@@ -1996,7 +1973,7 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 			if headlessMode != "" {
 				format := b.resolveFormat(chatID, forceFlac)
 				// PHASE-MERGE: read-through — try the JSON cache then the catalog before ripping.
-				if forceNoCache || (!b.trySendCachedTrack(chatID, replyToID, songID, format) && !b.catalogTryServeTrack(chatID, replyToID, songID, effectiveCatalogFormat(format, forceAAC, forceAtmos))) {
+				if forceNoCache || ((forceAAC || forceAtmos || !b.trySendCachedTrack(chatID, replyToID, songID, format)) && !b.catalogTryServeTrack(chatID, replyToID, songID, effectiveCatalogFormat(format, forceAAC, forceAtmos))) {
 					b.enqueueDownload(chatID, userID, "", replyToID, 0, true, format, headlessMode, "", forceNoCache, func(ctx context.Context) error {
 						// Honor -atmos for headless single-song rips (see handleTransferMode).
 						if forceAtmos {
@@ -2323,12 +2300,63 @@ func (b *TelegramBot) handleSearch(chatID int64, userID int64, kind string, quer
 	b.setPending(chatID, userID, kind, query, offset, items, hasNext, replyToID, messageID, "")
 }
 
+func (b *TelegramBot) effectiveConfig() structs.ConfigSet {
+	cfg := Config
+	if b != nil && b.hasGlobalPrefs() {
+		p := b.getGlobalPrefs()
+		applyPrefsToConfig(&cfg, &p)
+	}
+	return cfg
+}
+
+func (b *TelegramBot) effectiveLanguage() string {
+	if b != nil {
+		if lang := strings.TrimSpace(b.getGlobalPrefs().Language); lang != "" {
+			return lang
+		}
+	}
+	return Config.Language
+}
+
 func (b *TelegramBot) searchLanguage() string {
+	if b != nil {
+		if lang := strings.TrimSpace(b.getGlobalPrefs().Language); lang != "" {
+			return lang
+		}
+	}
 	lang := strings.TrimSpace(Config.TelegramSearchLanguage)
 	if lang == "" {
 		lang = strings.TrimSpace(Config.Language)
 	}
 	return lang
+}
+
+func (b *TelegramBot) applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac bool, headlessMode string) (bool, bool, bool, string) {
+	if b == nil || !b.hasGlobalPrefs() {
+		return forceAAC, forceAtmos, forceFlac, headlessMode
+	}
+	prefs := b.getGlobalPrefs()
+	if !forceAAC && !forceAtmos && !forceFlac {
+		switch prefs.Codec {
+		case "aac":
+			forceAAC = true
+		case "atmos":
+			forceAtmos = true
+		case "flac":
+			forceFlac = true
+		}
+	}
+	if headlessMode == "" {
+		switch prefs.DeliveryTarget {
+		case "telegram":
+			headlessMode = transferModeTelegramIndividual
+		case "telegram_zip":
+			headlessMode = transferModeTelegramZip
+		case "gofile":
+			headlessMode = transferModeGofileZip
+		}
+	}
+	return forceAAC, forceAtmos, forceFlac, headlessMode
 }
 
 func (b *TelegramBot) fetchSearchPage(kind string, query string, offset int) ([]apputils.SearchResultItem, bool, error) {
@@ -2371,9 +2399,38 @@ func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int, c
 	switch pending.Kind {
 	case "song":
 		setSearchMeta(selected.ID, selected.Name, selected.Artist)
-		b.queueDownloadSongWithReply(chatID, owner, selected.ID, replyToID, false, false, false, false)
+		forceAAC, forceAtmos, forceFlac, headlessMode := b.applyGlobalProfileDefaults(false, false, false, "")
+		if headlessMode != "" {
+			format := b.resolveFormat(chatID, forceFlac)
+			jsonCacheHit := !forceAAC && !forceAtmos && b.trySendCachedTrack(chatID, replyToID, selected.ID, format)
+			if !jsonCacheHit &&
+				!b.catalogTryServeTrack(chatID, replyToID, selected.ID, effectiveCatalogFormat(format, forceAAC, forceAtmos)) {
+				songID := selected.ID
+				b.enqueueDownload(chatID, owner, "", replyToID, 0, true, format, headlessMode, "", false, func(ctx context.Context) error {
+					if forceAtmos {
+						if rs := ripStateFrom(ctx); rs != nil {
+							rs.Atmos = true
+						} else {
+							dl_atmos = true
+						}
+					}
+					return ripSong(songID, b.appleToken, Config.Storefront, forceAAC, ctx)
+				})
+			}
+		} else {
+			b.queueDownloadSongWithReply(chatID, owner, selected.ID, replyToID, forceAAC, forceAtmos, forceFlac, false)
+		}
 	case "album", "artist_album":
-		b.queueDownloadAlbumWithReply(chatID, owner, selected.ID, replyToID, false, false, false, false)
+		forceAAC, forceAtmos, forceFlac, headlessMode := b.applyGlobalProfileDefaults(false, false, false, "")
+		if headlessMode != "" {
+			format := b.resolveFormat(chatID, forceFlac)
+			if headlessMode == transferModeGofileZip && !forceAAC && !forceAtmos && b.trySendCachedAlbumZipQuota(chatID, selected.ID, replyToID, format, owner, "") {
+				break
+			}
+			b.enqueueAlbumDownload(chatID, selected.ID, replyToID, 0, headlessMode, forceAAC, forceAtmos, forceFlac, false, owner, "")
+		} else {
+			b.queueDownloadAlbumWithReply(chatID, owner, selected.ID, replyToID, forceAAC, forceAtmos, forceFlac, false)
+		}
 	case "artist":
 		b.showArtistAlbums(chatID, owner, selected.ID, selected.Name, replyToID)
 	default:
@@ -2494,7 +2551,7 @@ func (b *TelegramBot) handleTransferMode(chatID int64, messageID int, mode strin
 		b.enqueueStationDownload(chatID, pending.StationID, replyToID, messageID, mode, pending.ForceAAC, pending.ForceAtmos, pending.ForceFlac, pending.NoCache, userID, username)
 	} else if pending.AlbumID != "" {
 		format := b.resolveFormat(chatID, pending.ForceFlac)
-		if mode == transferModeGofileZip && !pending.NoCache {
+		if mode == transferModeGofileZip && !pending.NoCache && !pending.ForceAAC && !pending.ForceAtmos {
 			// JSON-cache zip short-circuit. The catalog deliberately does not cache
 			// zips (see deliverTelegramZip) — track-level caching covers individual
 			// delivery instead.
@@ -2569,10 +2626,18 @@ func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int, clicker
 }
 
 // resolveFormat returns the delivery format for a download: a one-off -flac flag
-// overrides the persistent per-chat setting without mutating it.
+// overrides the global profile, which in turn overrides the per-chat setting.
 func (b *TelegramBot) resolveFormat(chatID int64, forceFlac bool) string {
 	if forceFlac {
 		return telegramFormatFlac
+	}
+	if b != nil {
+		switch b.getGlobalPrefs().Codec {
+		case "flac":
+			return telegramFormatFlac
+		case "alac":
+			return telegramFormatAlac
+		}
 	}
 	return b.getChatFormat(chatID)
 }
@@ -2589,7 +2654,8 @@ func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, userID int64, son
 	format := b.resolveFormat(chatID, forceFlac)
 	// --no-cache bypasses the file_id cache so the track is genuinely re-ripped.
 	// PHASE-MERGE: read-through — JSON cache then catalog before prompting/ripping.
-	if !noCache && (b.trySendCachedTrack(chatID, replyToID, songID, format) ||
+	jsonCacheHit := !forceAAC && !forceAtmos && b.trySendCachedTrack(chatID, replyToID, songID, format)
+	if !noCache && (jsonCacheHit ||
 		b.catalogTryServeTrack(chatID, replyToID, songID, effectiveCatalogFormat(format, forceAAC, forceAtmos))) {
 		return
 	}
@@ -2601,8 +2667,9 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 		_ = b.sendMessage(chatID, "Song ID is empty.", nil)
 		return
 	}
-	format := b.getChatFormat(chatID)
-	if inlineMessageID != "" && b.tryEditInlineCachedTrack(inlineMessageID, songID, format) {
+	forceAAC, forceAtmos, forceFlac, _ := b.applyGlobalProfileDefaults(false, false, false, "")
+	format := b.resolveFormat(chatID, forceFlac)
+	if inlineMessageID != "" && !forceAAC && !forceAtmos && b.tryEditInlineCachedTrack(inlineMessageID, songID, format) {
 		return
 	}
 	uploadChatID := chatID
@@ -2623,7 +2690,14 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 		_ = b.editInlineMessageText(inlineMessageID, "Download failed. Please check bot logs or cache chat permissions.")
 	}
 	ok := b.enqueueDownloadWithAfter(uploadChatID, 0, "", 0, 0, true, format, transferModeOneByOne, "", false, func(ctx context.Context) error {
-		return ripSong(songID, b.appleToken, Config.Storefront, false, ctx)
+		if forceAtmos {
+			if rs := ripStateFrom(ctx); rs != nil {
+				rs.Atmos = true
+			} else {
+				dl_atmos = true
+			}
+		}
+		return ripSong(songID, b.appleToken, Config.Storefront, forceAAC, ctx)
 	}, after, "", nil)
 	if !ok && inlineMessageID != "" {
 		_ = b.editInlineMessageText(inlineMessageID, "Download queue is full. Please try again later.")
@@ -2737,7 +2811,7 @@ func (b *TelegramBot) enqueueBulkItem(item bulkItem, mode string, fl dlFlags, ch
 		b.bumpStats(userID, func(s *UserStats) { s.SongRips++ })
 		format := b.resolveFormat(chatID, fl.flac)
 		// PHASE-MERGE: read-through — JSON cache then catalog before queuing the rip.
-		if fl.noCache || (!b.trySendCachedTrack(chatID, replyToID, item.id, format) &&
+		if fl.noCache || ((fl.aac || fl.atmos || !b.trySendCachedTrack(chatID, replyToID, item.id, format)) &&
 			!b.catalogTryServeTrack(chatID, replyToID, item.id, effectiveCatalogFormat(format, fl.aac, fl.atmos))) {
 			songID, forceAAC, forceAtmos := item.id, fl.aac, fl.atmos
 			b.enqueueDownload(chatID, userID, username, replyToID, 0, true, format, mode, "", fl.noCache, func(ctx context.Context) error {
@@ -2755,7 +2829,7 @@ func (b *TelegramBot) enqueueBulkItem(item bulkItem, mode string, fl dlFlags, ch
 		b.bumpStats(userID, func(s *UserStats) { s.AlbumRips++ })
 		format := b.resolveFormat(chatID, fl.flac)
 		// JSON-cache zip short-circuit only; the catalog does not cache zips.
-		if mode == transferModeGofileZip && !fl.noCache &&
+		if mode == transferModeGofileZip && !fl.noCache && !fl.aac && !fl.atmos &&
 			b.trySendCachedAlbumZipQuota(chatID, item.id, replyToID, format, userID, username) {
 			return
 		}
@@ -3490,10 +3564,11 @@ type playlistCollectionKey struct{}
 func (b *TelegramBot) fetchCollection(kind, id string) (*collectionMeta, bool) {
 	var tracks []ampapi.TrackRespData
 	m := &collectionMeta{}
+	lang := b.effectiveLanguage()
 	switch kind {
 	case "playlist":
 		pl := task.NewPlaylist(Config.Storefront, id)
-		if err := pl.GetResp(b.appleToken, Config.Language); err != nil || len(pl.Resp.Data) == 0 {
+		if err := pl.GetResp(b.appleToken, lang); err != nil || len(pl.Resp.Data) == 0 {
 			return nil, false
 		}
 		a := pl.Resp.Data[0].Attributes
@@ -3504,7 +3579,7 @@ func (b *TelegramBot) fetchCollection(kind, id string) (*collectionMeta, bool) {
 		tracks = pl.Resp.Data[0].Relationships.Tracks.Data
 	default: // "album"
 		al := task.NewAlbum(Config.Storefront, id)
-		if err := al.GetResp(b.appleToken, Config.Language); err != nil || len(al.Resp.Data) == 0 {
+		if err := al.GetResp(b.appleToken, lang); err != nil || len(al.Resp.Data) == 0 {
 			return nil, false
 		}
 		a := al.Resp.Data[0].Attributes
@@ -3543,11 +3618,24 @@ func (b *TelegramBot) sendCollectionCover(chatID int64, m *collectionMeta, forma
 		return
 	}
 	defer os.RemoveAll(dir)
-	coverPath, err := writeCover(dir, "cover", m.artworkURL)
+	cfg := b.effectiveConfig()
+	coverPath, err := writeCoverWithConfig(&cfg, dir, "cover", m.artworkURL)
 	if err != nil || coverPath == "" {
 		return
 	}
-	_ = b.sendPhotoWithReply(chatID, coverPath, buildCachedCoverCaption(m, format, totalTracks), replyToID)
+	b.sendCoverWithPref(chatID, coverPath, buildCachedCoverCaption(m, format, totalTracks), replyToID)
+}
+
+func (b *TelegramBot) sendCoverWithPref(chatID int64, coverPath, caption string, replyToID int) {
+	if b != nil && b.getGlobalPrefs().CoverDelivery == "document" {
+		if err := b.sendDocumentFile(chatID, coverPath, filepath.Base(coverPath), replyToID, nil, ""); err == nil {
+			if strings.TrimSpace(caption) != "" {
+				_ = b.sendMessageWithReply(chatID, caption, nil, replyToID)
+			}
+			return
+		}
+	}
+	_ = b.sendPhotoWithReply(chatID, coverPath, caption, replyToID)
 }
 
 // buildCachedCoverCaption renders the cover caption from catalog/API metadata (the
@@ -3731,8 +3819,8 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 			rs = newRipState()
 			rs.NoCache = req.noCache
 			rs.Song = single
-			if req.userID != 0 && b.hasPrefs(req.userID) {
-				p := b.getPrefs(req.userID)
+			if b.hasGlobalPrefs() {
+				p := b.getGlobalPrefs()
 				rs.Prefs = &p
 			}
 		}
@@ -8322,7 +8410,7 @@ func (b *TelegramBot) sendDownloadedCollectionCover(ctx context.Context, chatID 
 		}
 	}
 	if coverPath := findCoverFile(filepath.Dir(paths[0])); coverPath != "" {
-		_ = b.sendPhotoWithReply(chatID, coverPath, buildCoverCaption(ctx, paths), replyToID)
+		b.sendCoverWithPref(chatID, coverPath, buildCoverCaption(ctx, paths), replyToID)
 	}
 }
 

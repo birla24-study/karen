@@ -403,13 +403,17 @@ func applyPrefsToConfig(cfg *structs.ConfigSet, p *UserPrefs) {
 	}
 
 	// Quality tier caps the lossless stream: Red Book = 16-bit/44.1kHz, Hi-Res =
-	// 24-bit up to 192kHz. AlacMax is a sample-rate cap (Hz); AtmosMax is a bitrate.
+	// 24-bit up to 192kHz. AlacMax is a sample-rate cap (Hz); AlacMaxBitDepth
+	// caps bit depth so Red Book ignores 24-bit streams when 16-bit is available;
+	// AtmosMax is a bitrate.
 	switch p.Quality {
 	case "redbook":
 		cfg.AlacMax = 44100
+		cfg.AlacMaxBitDepth = 16
 		cfg.AtmosMax = 2448
 	case "hires":
 		cfg.AlacMax = 192000
+		cfg.AlacMaxBitDepth = 24
 		cfg.AtmosMax = 2768
 	}
 

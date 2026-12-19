@@ -109,7 +109,8 @@ type telegramStateFile struct {
 	AdminLock        bool                 `json:"admin_lock"`
 	LockReason       string               `json:"lock_reason,omitempty"`
 	RestrictionMode  bool                 `json:"restriction_mode,omitempty"`
-	ScheduledJobs   []*scheduledJob      `json:"scheduled_jobs,omitempty"`
+	ScheduledJobs    []*scheduledJob      `json:"scheduled_jobs,omitempty"`
+	GlobalProfile    *UserPrefs           `json:"global_profile,omitempty"`
 	UserPrefs        map[int64]*UserPrefs `json:"user_prefs"`
 	UserStats        map[int64]*UserStats `json:"user_stats,omitempty"`
 	BlockedUserIDs   []int64              `json:"blocked_user_ids,omitempty"`
@@ -128,6 +129,7 @@ func (b *TelegramBot) stateFilePayloadLocked() telegramStateFile {
 		AdminLock:       b.adminLock,
 		LockReason:      b.lockReason,
 		RestrictionMode: b.restrictionMode,
+		GlobalProfile:   b.globalProfile,
 		UserPrefs:       b.userPrefs,
 		UserStats:       b.userStats,
 	}
@@ -163,6 +165,7 @@ func (b *TelegramBot) loadState() {
 	b.lockReason = ""
 	b.restrictionMode = false
 	b.scheduledJobs = nil
+	b.globalProfile = nil
 	b.userPrefs = make(map[int64]*UserPrefs)
 	b.userStats = make(map[int64]*UserStats)
 	b.blockedUserIDs = make(map[int64]bool)
@@ -193,8 +196,41 @@ func (b *TelegramBot) loadState() {
 	b.lockReason = payload.LockReason
 	b.restrictionMode = payload.RestrictionMode
 	b.scheduledJobs = payload.ScheduledJobs
+	if payload.GlobalProfile != nil {
+		p := *payload.GlobalProfile
+		b.globalProfile = &p
+	}
 	if payload.UserPrefs != nil {
 		b.userPrefs = payload.UserPrefs
+	}
+	// Migrate legacy per-admin UserPrefs into the single global profile once.
+	if b.globalProfile == nil && len(b.userPrefs) > 0 {
+		var migrated *UserPrefs
+		for _, adminID := range Config.TelegramAdminIDs {
+			if p := b.userPrefs[adminID]; p != nil {
+				migrated = p
+				break
+			}
+		}
+		if migrated == nil {
+			for id, p := range b.userPrefs {
+				if p == nil || !b.admins[id] {
+					continue
+				}
+				if migrated == nil || p.UpdatedAtUnix > migrated.UpdatedAtUnix {
+					migrated = p
+				}
+			}
+		}
+		if migrated == nil && len(b.userPrefs) == 1 {
+			for _, p := range b.userPrefs {
+				migrated = p
+			}
+		}
+		if migrated != nil {
+			p := *migrated
+			b.globalProfile = &p
+		}
 	}
 	if payload.UserStats != nil {
 		b.userStats = payload.UserStats
@@ -324,47 +360,48 @@ func (b *TelegramBot) saveScheduleLocked() {
 	_ = os.Rename(tmp, b.scheduleFile)
 }
 
-// getPrefs returns a copy of userID's saved profile, or a zero-value UserPrefs
-// (every field "unset" → inherit global config) when the user has none. A copy is
-// returned so callers can read it without holding stateMu; the tri-state *bool
-// pointers are shared, but callers only ever read through them.
-func (b *TelegramBot) getPrefs(userID int64) UserPrefs {
+// getGlobalPrefs returns a copy of the global admin profile, or a zero-value
+// UserPrefs (every field "unset" → inherit global config) when unset.
+func (b *TelegramBot) getGlobalPrefs() UserPrefs {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
-	if p, ok := b.userPrefs[userID]; ok && p != nil {
-		return *p
+	if b.globalProfile != nil {
+		return *b.globalProfile
 	}
 	return UserPrefs{}
 }
 
-// hasPrefs reports whether userID has any saved profile row at all (used to skip
-// work for the common no-profile case).
-func (b *TelegramBot) hasPrefs(userID int64) bool {
+// hasGlobalPrefs reports whether a global profile has been saved.
+func (b *TelegramBot) hasGlobalPrefs() bool {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
-	_, ok := b.userPrefs[userID]
-	return ok
+	return b.globalProfile != nil
 }
 
-// setPrefs mutates userID's profile under stateMu via the supplied callback,
-// stamps UpdatedAtUnix, and persists the whole state file. The row is created on
-// first use. A nil mutate is a no-op.
-func (b *TelegramBot) setPrefs(userID int64, mutate func(*UserPrefs)) {
+// getPrefs returns the single global profile regardless of userID so all
+// requests follow the admin's saved /profile.
+func (b *TelegramBot) getPrefs(_ int64) UserPrefs {
+	return b.getGlobalPrefs()
+}
+
+// hasPrefs reports whether the global profile is configured.
+func (b *TelegramBot) hasPrefs(_ int64) bool {
+	return b.hasGlobalPrefs()
+}
+
+// setPrefs mutates the single global profile under stateMu via the supplied
+// callback, stamps UpdatedAtUnix, and persists the whole state file.
+func (b *TelegramBot) setPrefs(_ int64, mutate func(*UserPrefs)) {
 	if mutate == nil {
 		return
 	}
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
-	if b.userPrefs == nil {
-		b.userPrefs = make(map[int64]*UserPrefs)
+	if b.globalProfile == nil {
+		b.globalProfile = &UserPrefs{}
 	}
-	p := b.userPrefs[userID]
-	if p == nil {
-		p = &UserPrefs{}
-		b.userPrefs[userID] = p
-	}
-	mutate(p)
-	p.UpdatedAtUnix = time.Now().Unix()
+	mutate(b.globalProfile)
+	b.globalProfile.UpdatedAtUnix = time.Now().Unix()
 	b.saveStateLocked()
 }
 
@@ -404,15 +441,15 @@ func (b *TelegramBot) bumpStats(userID int64, mutate func(*UserStats)) {
 	b.saveStateLocked()
 }
 
-// resetPrefs drops userID's entire profile (every field back to inherit-global)
-// and persists. A no-op if the user had none.
-func (b *TelegramBot) resetPrefs(userID int64) {
+// resetPrefs clears the global profile (every field back to inherit-global)
+// and persists. A no-op if already unset.
+func (b *TelegramBot) resetPrefs(_ int64) {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
-	if _, ok := b.userPrefs[userID]; !ok {
+	if b.globalProfile == nil {
 		return
 	}
-	delete(b.userPrefs, userID)
+	b.globalProfile = nil
 	b.saveStateLocked()
 }
 
@@ -1024,7 +1061,10 @@ func (b *TelegramBot) startBackupRoutine() {
 func (b *TelegramBot) performBackup() {
 	b.stateMu.Lock()
 	payload := b.stateFilePayloadLocked()
-	profileCount := len(b.userPrefs)
+	profileCount := 0
+	if b.globalProfile != nil {
+		profileCount = 1
+	}
 	blockedCount := len(b.blockedUserIDs) + len(b.blockedUsernames)
 	donorCount := len(b.donorUserIDs) + len(b.donorUsernames)
 	locked := b.adminLock
@@ -1138,7 +1178,7 @@ func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefr
 	// fan-out, which was the source of the 02:30 flood + silent drops. The user's
 	// ArtistZip pref now only picks the delivery shape: "combined" = one ZIP for the
 	// whole discography; anything else (the default) = one ZIP per release.
-	perRelease := !(userID != 0 && b.getPrefs(userID).ArtistZip == "combined")
+	perRelease := b.getGlobalPrefs().ArtistZip != "combined"
 	b.runArtistRip(chatID, userID, username, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, scope.label, perRelease, quotaChargeID)
 }
 

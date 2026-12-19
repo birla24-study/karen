@@ -30,6 +30,7 @@ type ConfigSet struct {
 	MaxMemoryLimit             int     `yaml:"max-memory-limit"`
 	AacType                    string  `yaml:"aac-type"`
 	AlacMax                    int     `yaml:"alac-max"`
+	AlacMaxBitDepth            int     `yaml:"alac-max-bit-depth"`
 	AtmosMax                   int     `yaml:"atmos-max"`
 	LimitMax                   int     `yaml:"limit-max"`
 	UseSongInfoForPlaylist     bool    `yaml:"use-songinfo-for-playlist"`

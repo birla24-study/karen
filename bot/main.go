@@ -642,14 +642,22 @@ func checkArtist(artistUrl string, token string, relationship string) ([]string,
 }
 
 func writeCover(sanAlbumFolder, name string, rawURL string) (string, error) {
+	return writeCoverWithConfig(&Config, sanAlbumFolder, name, rawURL)
+}
+
+func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, rawURL string) (string, error) {
 	if rawURL == "" {
 		return "", errors.New("empty cover artwork URL")
 	}
-	coverFormat := Config.CoverFormat
+	if cfg == nil {
+		c := Config
+		cfg = &c
+	}
+	coverFormat := cfg.CoverFormat
 	if coverFormat == "" {
 		coverFormat = "jpg"
 	}
-	coverSize := Config.CoverSize
+	coverSize := cfg.CoverSize
 	if coverSize == "" {
 		coverSize = "5000x5000"
 	}
@@ -825,7 +833,7 @@ func handleSearch(searchType string, queryParts []string, token string) (string,
 
 func convertIfNeeded(cfg *structs.ConfigSet, track *task.Track, lrc string, progress apputils.ProgressFunc) {
 	coverPath := ""
-	if strings.EqualFold(cfg.ConvertFormat, "flac") {
+	if cfg != nil && cfg.EmbedCover && strings.EqualFold(cfg.ConvertFormat, "flac") {
 		if track.CoverPath != "" {
 			if _, err := os.Stat(track.CoverPath); err == nil {
 				coverPath = track.CoverPath
@@ -1069,7 +1077,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	}
 	fmt.Printf("Track %d of %d: %s\n", track.TaskNum, track.TaskTotal, track.Type)
 
-	if track.PreType == "playlists" && Config.UseSongInfoForPlaylist {
+	if track.PreType == "playlists" && cfg.UseSongInfoForPlaylist {
 		track.GetAlbumData(token)
 	}
 
@@ -1086,7 +1094,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	}
 
 	needDlAacLc := false
-	if (rs.aac() || track.Codec == "AAC") && (cfg.AacType == "aac-lc" || track.Codec == "AAC") {
+	if (rs.aac() || track.Codec == "AAC") && (cfg.AacType == "" || cfg.AacType == "aac-lc") {
 		needDlAacLc = true
 	}
 	if track.WebM3u8 == "" && !needDlAacLc {
@@ -1138,7 +1146,12 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 
 	var Quality string
 	if rs.atmos() {
-		Quality = fmt.Sprintf("%dKbps", cfg.AtmosMax-2000)
+		if variantURL, q, mErr := extractMedia(ctx, downloadM3u8, true); mErr == nil && variantURL != "" {
+			downloadM3u8 = variantURL
+			Quality = q
+		} else {
+			Quality = fmt.Sprintf("%dKbps", cfg.AtmosMax-2000)
+		}
 	} else if needDlAacLc {
 		Quality = "256Kbps"
 	} else {
@@ -1184,7 +1197,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		"{Quality}", Quality,
 		"{Tag}", Tag_string,
 		"{Codec}", track.Codec,
-	).Replace(Config.SongFileFormat)
+	).Replace(cfg.SongFileFormat)
 	fmt.Println(songName)
 	filename := fmt.Sprintf("%s.m4a", forbiddenNames.ReplaceAllString(songName, "_"))
 	track.SaveName = filename
@@ -1380,8 +1393,8 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 
 	// Download per-track cover for playlist/station entries if needed.
 	if cfg.EmbedCover {
-		if (strings.Contains(track.PreID, "pl.") || strings.Contains(track.PreID, "ra.")) && Config.DlAlbumcoverForPlaylist {
-			track.CoverPath, err = writeCover(track.SaveDir, track.ID, track.Resp.Attributes.Artwork.URL)
+		if (strings.Contains(track.PreID, "pl.") || strings.Contains(track.PreID, "ra.")) && cfg.DlAlbumcoverForPlaylist {
+			track.CoverPath, err = writeCoverWithConfig(&cfg, track.SaveDir, track.ID, track.Resp.Attributes.Artwork.URL)
 			if err != nil {
 				fmt.Println("Failed to write cover.")
 			}
@@ -1389,7 +1402,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	}
 
 	track.SavePath = trackPath
-	err = writeMP4Tags(track, lrc)
+	err = writeMP4Tags(track, lrc, &cfg)
 	if err != nil {
 		fmt.Println("\u26A0 Failed to write tags in media:", err)
 		recordDownloadFailure(ctx, "%s: failed to write MP4 tags: %v", track.Name, err)
@@ -1400,7 +1413,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	convertIfNeeded(&cfg, track, lrc, trackProgress)
 
 	// Clean up per-track cover written above (not the shared album cover).
-	if cfg.EmbedCover && (strings.Contains(track.PreID, "pl.") || strings.Contains(track.PreID, "ra.")) && Config.DlAlbumcoverForPlaylist {
+	if cfg.EmbedCover && (strings.Contains(track.PreID, "pl.") || strings.Contains(track.PreID, "ra.")) && cfg.DlAlbumcoverForPlaylist {
 		_ = os.Remove(track.CoverPath)
 	}
 
@@ -1416,8 +1429,9 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 	}
 	rs := ripStateFrom(ctx)
 	ctr := rs.ctr()
+	cfg := rs.ripConfig()
 	station := task.NewStation(storefront, albumId)
-	err := station.GetResp(mediaUserToken(), token, Config.Language)
+	err := station.GetResp(mediaUserToken(), token, cfg.Language)
 	if err != nil {
 		return err
 	}
@@ -1441,24 +1455,24 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 	}
 	station.Codec = Codec
 	var singerFoldername string
-	if Config.ArtistFolderFormat != "" {
+	if cfg.ArtistFolderFormat != "" {
 		singerFoldername = strings.NewReplacer(
 			"{ArtistName}", "Apple Music Station",
 			"{ArtistId}", "",
 			"{UrlArtistName}", "Apple Music Station",
-		).Replace(Config.ArtistFolderFormat)
+		).Replace(cfg.ArtistFolderFormat)
 		if strings.HasSuffix(singerFoldername, ".") {
 			singerFoldername = strings.ReplaceAll(singerFoldername, ".", "")
 		}
 		singerFoldername = strings.TrimSpace(singerFoldername)
 		fmt.Println(singerFoldername)
 	}
-	singerFolder := filepath.Join(Config.AlacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+	singerFolder := filepath.Join(cfg.AlacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	if rs.atmos() {
-		singerFolder = filepath.Join(Config.AtmosSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+		singerFolder = filepath.Join(cfg.AtmosSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	}
 	if rs.aac() {
-		singerFolder = filepath.Join(Config.AacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+		singerFolder = filepath.Join(cfg.AacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	}
 	os.MkdirAll(singerFolder, os.ModePerm)
 	station.SaveDir = singerFolder
@@ -1470,7 +1484,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 		"{Quality}", "",
 		"{Codec}", Codec,
 		"{Tag}", "",
-	).Replace(Config.PlaylistFolderFormat)
+	).Replace(cfg.PlaylistFolderFormat)
 	if strings.HasSuffix(playlistFolder, ".") {
 		playlistFolder = strings.ReplaceAll(playlistFolder, ".", "")
 	}
@@ -1480,7 +1494,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 	station.SaveName = playlistFolder
 	fmt.Println(playlistFolder)
 
-	covPath, err := writeCover(playlistFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
+	covPath, err := writeCoverWithConfig(&cfg, playlistFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
 	if err != nil {
 		fmt.Println("Failed to write cover.")
 	}
@@ -1513,7 +1527,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			}
 		}
 
-		if Config.EmbyAnimatedArtwork {
+		if cfg.EmbyAnimatedArtwork {
 			cmd3 := exec.CommandContext(ctx, "ffmpeg", "-i", filepath.Join(playlistFolderPath, "square_animated_artwork.mp4"), "-vf", "scale=440:-1", "-r", "24", "-f", "gif", filepath.Join(playlistFolderPath, "folder.jpg"))
 			if err := cmd3.Run(); err != nil {
 				fmt.Printf("animated artwork square to gif err: %v\n", err)
@@ -1536,7 +1550,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			"{Quality}", "256Kbps",
 			"{Tag}", "",
 			"{Codec}", "AAC",
-		).Replace(Config.SongFileFormat)
+		).Replace(cfg.SongFileFormat)
 		fmt.Println(songName)
 		trackPath := filepath.Join(playlistFolderPath, fmt.Sprintf("%s.m4a", forbiddenNames.ReplaceAllString(songName, "_")))
 		exists, _ := fileExists(trackPath)
@@ -1571,7 +1585,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			fmt.Sprintf("album=%s", station.Name),
 			fmt.Sprintf("title=%s", station.Name),
 		}
-		if Config.EmbedCover {
+		if cfg.EmbedCover {
 			tags = append(tags, fmt.Sprintf("cover=%s", station.CoverPath))
 		}
 		tagsString := strings.Join(tags, ":")
@@ -1653,6 +1667,7 @@ func firstNonEmpty(vals ...string) string {
 // photo and the motion artwork as a video. Unlike the per-track rips, this ignores
 // Config.SaveAnimatedArtwork — the user asked for artwork explicitly via -art.
 func ripArtwork(link string, token string, storefront string, ctx context.Context) error {
+	cfg := ripStateFrom(ctx).ripConfig()
 	var artworkURL, motionURL, name, idForDir string
 
 	if sf, id := checkUrlPlaylist(link); id != "" {
@@ -1660,7 +1675,7 @@ func ripArtwork(link string, token string, storefront string, ctx context.Contex
 			storefront = sf
 		}
 		pl := task.NewPlaylist(storefront, id)
-		if err := pl.GetResp(token, Config.Language); err != nil {
+		if err := pl.GetResp(token, cfg.Language); err != nil {
 			return err
 		}
 		if len(pl.Resp.Data) == 0 {
@@ -1676,7 +1691,7 @@ func ripArtwork(link string, token string, storefront string, ctx context.Contex
 			storefront = sf
 		}
 		st := task.NewStation(storefront, id)
-		if err := st.GetResp(mediaUserToken(), token, Config.Language); err != nil {
+		if err := st.GetResp(mediaUserToken(), token, cfg.Language); err != nil {
 			return err
 		}
 		if len(st.Resp.Data) == 0 {
@@ -1692,7 +1707,7 @@ func ripArtwork(link string, token string, storefront string, ctx context.Contex
 			storefront = sf
 		}
 		al := task.NewAlbum(storefront, id)
-		if err := al.GetResp(token, Config.Language); err != nil {
+		if err := al.GetResp(token, cfg.Language); err != nil {
 			return err
 		}
 		if len(al.Resp.Data) == 0 {
@@ -1712,7 +1727,7 @@ func ripArtwork(link string, token string, storefront string, ctx context.Contex
 	}
 
 	// Dedicated output dir keyed by ID so cover.jpg never collides with a real download.
-	baseDir := Config.AlacSaveFolder
+	baseDir := cfg.AlacSaveFolder
 	if baseDir == "" {
 		baseDir = "."
 	}
@@ -1725,7 +1740,7 @@ func ripArtwork(link string, token string, storefront string, ctx context.Contex
 	if name != "" {
 		coverName = forbiddenNames.ReplaceAllString(LimitString(name), "_")
 	}
-	coverPath, err := writeCover(outDir, coverName, artworkURL)
+	coverPath, err := writeCoverWithConfig(&cfg, outDir, coverName, artworkURL)
 	if err != nil {
 		return fmt.Errorf("failed to download cover: %w", err)
 	}
@@ -1753,9 +1768,13 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 		ctx = context.Background()
 	}
 	rs := ripStateFrom(ctx)
+	if rs != nil && forceAAC {
+		rs.AAC = true
+	}
 	ctr := rs.ctr()
+	cfg := rs.ripConfig()
 	album := task.NewAlbum(storefront, albumId)
-	err := album.GetResp(token, Config.Language)
+	err := album.GetResp(token, cfg.Language)
 	if err != nil {
 		fmt.Printf("Failed to get album response: %v\n", err)
 		return err
@@ -1799,19 +1818,19 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 	}
 	album.Codec = Codec
 	var singerFoldername string
-	if Config.ArtistFolderFormat != "" {
+	if cfg.ArtistFolderFormat != "" {
 		if len(meta.Data[0].Relationships.Artists.Data) > 0 {
 			singerFoldername = strings.NewReplacer(
 				"{UrlArtistName}", LimitString(meta.Data[0].Attributes.ArtistName),
 				"{ArtistName}", LimitString(meta.Data[0].Attributes.ArtistName),
 				"{ArtistId}", meta.Data[0].Relationships.Artists.Data[0].ID,
-			).Replace(Config.ArtistFolderFormat)
+			).Replace(cfg.ArtistFolderFormat)
 		} else {
 			singerFoldername = strings.NewReplacer(
 				"{UrlArtistName}", LimitString(meta.Data[0].Attributes.ArtistName),
 				"{ArtistName}", LimitString(meta.Data[0].Attributes.ArtistName),
 				"{ArtistId}", "",
-			).Replace(Config.ArtistFolderFormat)
+			).Replace(cfg.ArtistFolderFormat)
 		}
 		if strings.HasSuffix(singerFoldername, ".") {
 			singerFoldername = strings.ReplaceAll(singerFoldername, ".", "")
@@ -1819,19 +1838,19 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 		singerFoldername = strings.TrimSpace(singerFoldername)
 		fmt.Println(singerFoldername)
 	}
-	singerFolder := filepath.Join(Config.AlacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+	singerFolder := filepath.Join(cfg.AlacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	if rs.atmos() {
-		singerFolder = filepath.Join(Config.AtmosSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+		singerFolder = filepath.Join(cfg.AtmosSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	} else if rs.aac() || forceAAC {
-		singerFolder = filepath.Join(Config.AacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+		singerFolder = filepath.Join(cfg.AacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	}
 	os.MkdirAll(singerFolder, os.ModePerm)
 	album.SaveDir = singerFolder
 	var Quality string
-	if strings.Contains(Config.AlbumFolderFormat, "Quality") {
+	if strings.Contains(cfg.AlbumFolderFormat, "Quality") {
 		if rs.atmos() {
-			Quality = fmt.Sprintf("%dKbps", Config.AtmosMax-2000)
-		} else if (rs.aac() || forceAAC) && (Config.AacType == "aac-lc" || forceAAC) {
+			Quality = fmt.Sprintf("%dKbps", cfg.AtmosMax-2000)
+		} else if (rs.aac() || forceAAC) && (cfg.AacType == "" || cfg.AacType == "aac-lc") {
 			Quality = "256Kbps"
 		} else {
 			manifest1, err := ampapi.GetSongResp(storefront, meta.Data[0].Relationships.Tracks.Data[0].ID, album.Language, token)
@@ -1839,7 +1858,6 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 				fmt.Println("Failed to get manifest.\n", err)
 			} else {
 				if manifest1.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls == "" {
-					Codec = "AAC"
 					Quality = "256Kbps"
 				} else {
 					_, Quality, err = extractMedia(ctx, manifest1.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls, true)
@@ -1852,18 +1870,18 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 	}
 	stringsToJoin := []string{}
 	if meta.Data[0].Attributes.IsAppleDigitalMaster || meta.Data[0].Attributes.IsMasteredForItunes {
-		if Config.AppleMasterChoice != "" {
-			stringsToJoin = append(stringsToJoin, Config.AppleMasterChoice)
+		if cfg.AppleMasterChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.AppleMasterChoice)
 		}
 	}
 	if meta.Data[0].Attributes.ContentRating == "explicit" {
-		if Config.ExplicitChoice != "" {
-			stringsToJoin = append(stringsToJoin, Config.ExplicitChoice)
+		if cfg.ExplicitChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.ExplicitChoice)
 		}
 	}
 	if meta.Data[0].Attributes.ContentRating == "clean" {
-		if Config.CleanChoice != "" {
-			stringsToJoin = append(stringsToJoin, Config.CleanChoice)
+		if cfg.CleanChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.CleanChoice)
 		}
 	}
 	Tag_string := strings.Join(stringsToJoin, " ")
@@ -1887,7 +1905,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 		"{Quality}", Quality,
 		"{Codec}", Codec,
 		"{Tag}", Tag_string,
-	).Replace(Config.AlbumFolderFormat)
+	).Replace(cfg.AlbumFolderFormat)
 
 	if strings.HasSuffix(albumFolderName, ".") {
 		albumFolderName = strings.ReplaceAll(albumFolderName, ".", "")
@@ -1897,15 +1915,15 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 	os.MkdirAll(albumFolderPath, os.ModePerm)
 	album.SaveName = albumFolderName
 	fmt.Println(albumFolderName)
-	if Config.SaveArtistCover && len(meta.Data[0].Relationships.Artists.Data) > 0 {
+	if cfg.SaveArtistCover && len(meta.Data[0].Relationships.Artists.Data) > 0 {
 		if meta.Data[0].Relationships.Artists.Data[0].Attributes.Artwork.Url != "" {
-			_, err = writeCover(singerFolder, "folder", meta.Data[0].Relationships.Artists.Data[0].Attributes.Artwork.Url)
+			_, err = writeCoverWithConfig(&cfg, singerFolder, "folder", meta.Data[0].Relationships.Artists.Data[0].Attributes.Artwork.Url)
 			if err != nil {
 				fmt.Println("Failed to write artist cover.")
 			}
 		}
 	}
-	covPath, err := writeCover(albumFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
+	covPath, err := writeCoverWithConfig(&cfg, albumFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
 	if err != nil {
 		fmt.Println("Failed to write cover.")
 	}
@@ -1936,7 +1954,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 			}
 		}
 
-		if Config.EmbyAnimatedArtwork {
+		if cfg.EmbyAnimatedArtwork {
 			cmd3 := exec.CommandContext(ctx, "ffmpeg", "-i", filepath.Join(albumFolderPath, "square_animated_artwork.mp4"), "-vf", "scale=440:-1", "-r", "24", "-f", "gif", filepath.Join(albumFolderPath, "folder.jpg"))
 			if err := cmd3.Run(); err != nil {
 				fmt.Printf("animated artwork square to gif err: %v\n", err)
@@ -2047,9 +2065,13 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		ctx = context.Background()
 	}
 	rs := ripStateFrom(ctx)
+	if rs != nil && forceAAC {
+		rs.AAC = true
+	}
 	ctr := rs.ctr()
+	cfg := rs.ripConfig()
 	playlist := task.NewPlaylist(storefront, playlistId)
-	err := playlist.GetResp(token, Config.Language)
+	err := playlist.GetResp(token, cfg.Language)
 	if err != nil {
 		fmt.Printf("Failed to get playlist response: %v\n", err)
 		return err
@@ -2093,32 +2115,32 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 	}
 	playlist.Codec = Codec
 	var singerFoldername string
-	if Config.ArtistFolderFormat != "" {
+	if cfg.ArtistFolderFormat != "" {
 		singerFoldername = strings.NewReplacer(
 			"{ArtistName}", "Apple Music",
 			"{ArtistId}", "",
 			"{UrlArtistName}", "Apple Music",
-		).Replace(Config.ArtistFolderFormat)
+		).Replace(cfg.ArtistFolderFormat)
 		if strings.HasSuffix(singerFoldername, ".") {
 			singerFoldername = strings.ReplaceAll(singerFoldername, ".", "")
 		}
 		singerFoldername = strings.TrimSpace(singerFoldername)
 		fmt.Println(singerFoldername)
 	}
-	singerFolder := filepath.Join(Config.AlacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+	singerFolder := filepath.Join(cfg.AlacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	if rs.atmos() {
-		singerFolder = filepath.Join(Config.AtmosSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+		singerFolder = filepath.Join(cfg.AtmosSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	} else if rs.aac() || forceAAC {
-		singerFolder = filepath.Join(Config.AacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
+		singerFolder = filepath.Join(cfg.AacSaveFolder, forbiddenNames.ReplaceAllString(singerFoldername, "_"))
 	}
 	os.MkdirAll(singerFolder, os.ModePerm)
 	playlist.SaveDir = singerFolder
 
 	var Quality string
-	if strings.Contains(Config.AlbumFolderFormat, "Quality") {
+	if strings.Contains(cfg.PlaylistFolderFormat, "Quality") {
 		if rs.atmos() {
-			Quality = fmt.Sprintf("%dKbps", Config.AtmosMax-2000)
-		} else if (rs.aac() || forceAAC) && (Config.AacType == "aac-lc" || forceAAC) {
+			Quality = fmt.Sprintf("%dKbps", cfg.AtmosMax-2000)
+		} else if (rs.aac() || forceAAC) && (cfg.AacType == "" || cfg.AacType == "aac-lc") {
 			Quality = "256Kbps"
 		} else {
 			manifest1, err := ampapi.GetSongResp(storefront, meta.Data[0].Relationships.Tracks.Data[0].ID, playlist.Language, token)
@@ -2126,7 +2148,6 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 				fmt.Println("Failed to get manifest.\n", err)
 			} else {
 				if manifest1.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls == "" {
-					Codec = "AAC"
 					Quality = "256Kbps"
 				} else {
 					_, Quality, err = extractMedia(ctx, manifest1.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls, true)
@@ -2139,18 +2160,18 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 	}
 	stringsToJoin := []string{}
 	if meta.Data[0].Attributes.IsAppleDigitalMaster || meta.Data[0].Attributes.IsMasteredForItunes {
-		if Config.AppleMasterChoice != "" {
-			stringsToJoin = append(stringsToJoin, Config.AppleMasterChoice)
+		if cfg.AppleMasterChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.AppleMasterChoice)
 		}
 	}
 	if meta.Data[0].Attributes.ContentRating == "explicit" {
-		if Config.ExplicitChoice != "" {
-			stringsToJoin = append(stringsToJoin, Config.ExplicitChoice)
+		if cfg.ExplicitChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.ExplicitChoice)
 		}
 	}
 	if meta.Data[0].Attributes.ContentRating == "clean" {
-		if Config.CleanChoice != "" {
-			stringsToJoin = append(stringsToJoin, Config.CleanChoice)
+		if cfg.CleanChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.CleanChoice)
 		}
 	}
 	Tag_string := strings.Join(stringsToJoin, " ")
@@ -2161,7 +2182,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		"{Quality}", Quality,
 		"{Codec}", Codec,
 		"{Tag}", Tag_string,
-	).Replace(Config.PlaylistFolderFormat)
+	).Replace(cfg.PlaylistFolderFormat)
 	if strings.HasSuffix(playlistFolder, ".") {
 		playlistFolder = strings.ReplaceAll(playlistFolder, ".", "")
 	}
@@ -2170,7 +2191,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 	os.MkdirAll(playlistFolderPath, os.ModePerm)
 	playlist.SaveName = playlistFolder
 	fmt.Println(playlistFolder)
-	covPath, err := writeCover(playlistFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
+	covPath, err := writeCoverWithConfig(&cfg, playlistFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
 	if err != nil {
 		fmt.Println("Failed to write cover.")
 	}
@@ -2208,7 +2229,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 			}
 		}
 
-		if Config.EmbyAnimatedArtwork {
+		if cfg.EmbyAnimatedArtwork {
 			cmd3 := exec.CommandContext(ctx, "ffmpeg", "-i", filepath.Join(playlistFolderPath, "square_animated_artwork.mp4"), "-vf", "scale=440:-1", "-r", "24", "-f", "gif", filepath.Join(playlistFolderPath, "folder.jpg"))
 			if err := cmd3.Run(); err != nil {
 				fmt.Printf("animated artwork square to gif err: %v\n", err)
@@ -2294,7 +2315,11 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 	return nil
 }
 
-func writeMP4Tags(track *task.Track, lrc string) error {
+func writeMP4Tags(track *task.Track, lrc string, cfg *structs.ConfigSet) error {
+	if cfg == nil {
+		c := Config
+		cfg = &c
+	}
 	// GenreNames is absent for many tracks (region-locked, pre-release); indexing [0]
 	// unconditionally would panic and — since ripTrack runs in a recover-less goroutine
 	// — crash the whole bot. Default to no genre instead.
@@ -2334,7 +2359,7 @@ func writeMP4Tags(track *task.Track, lrc string) error {
 		t.ItunesArtistID = int32(artistID)
 	}
 
-	if (track.PreType == "playlists" || track.PreType == "stations") && !Config.UseSongInfoForPlaylist {
+	if (track.PreType == "playlists" || track.PreType == "stations") && !cfg.UseSongInfoForPlaylist {
 		t.DiscNumber = 1
 		t.DiscTotal = 1
 		t.TrackNumber = int16(track.TaskNum)
@@ -2343,7 +2368,7 @@ func writeMP4Tags(track *task.Track, lrc string) error {
 		t.AlbumSort = track.PlaylistData.Attributes.Name
 		t.AlbumArtist = track.PlaylistData.Attributes.ArtistName
 		t.AlbumArtistSort = track.PlaylistData.Attributes.ArtistName
-	} else if (track.PreType == "playlists" || track.PreType == "stations") && Config.UseSongInfoForPlaylist {
+	} else if (track.PreType == "playlists" || track.PreType == "stations") && cfg.UseSongInfoForPlaylist {
 		t.DiscTotal = int16(track.DiscTotal)
 		t.TrackTotal = int16(track.AlbumData.Attributes.TrackCount)
 		t.AlbumArtist = track.AlbumData.Attributes.ArtistName
@@ -2372,7 +2397,7 @@ func writeMP4Tags(track *task.Track, lrc string) error {
 		t.ItunesAdvisory = mp4tag.ItunesAdvisoryNone
 	}
 
-	if track.CoverPath != "" && Config.EmbedCover {
+	if track.CoverPath != "" && cfg.EmbedCover {
 		if coverData, err := os.ReadFile(track.CoverPath); err == nil {
 			t.Pictures = []*mp4tag.MP4Picture{
 				{Data: coverData},
@@ -2637,7 +2662,8 @@ func main() {
 }
 
 func mvDownloader(ctx context.Context, adamID string, saveDir string, token string, storefront string, track *task.Track, progress apputils.ProgressFunc) error {
-	MVInfo, err := ampapi.GetMusicVideoResp(storefront, adamID, Config.Language, token)
+	cfg := ripStateFrom(ctx).ripConfig()
+	MVInfo, err := ampapi.GetMusicVideoResp(storefront, adamID, cfg.Language, token)
 	if err != nil {
 		fmt.Println("\u26A0 Failed to get MV manifest:", err)
 		// Returning nil here previously reported a hard failure as a successful rip,
@@ -2725,7 +2751,7 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	if err := runv3.ExtMvData(ctx, videokeyAndUrls, vidPath, runv3.ProgressFunc(progress)); err != nil {
 		return fmt.Errorf("video track download failed: %w", err)
 	}
-	audiom3u8url, err := extractMvAudio(mvm3u8url)
+	audiom3u8url, err := extractMvAudio(mvm3u8url, cfg.MVAudioType)
 	if err != nil {
 		return fmt.Errorf("extract audio manifest: %w", err)
 	}
@@ -2759,14 +2785,14 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	}
 
 	if track != nil {
-		if track.PreType == "playlists" && !Config.UseSongInfoForPlaylist {
+		if track.PreType == "playlists" && !cfg.UseSongInfoForPlaylist {
 			tags = append(tags, "disk=1/1")
 			tags = append(tags, fmt.Sprintf("album=%s", track.PlaylistData.Attributes.Name))
 			tags = append(tags, fmt.Sprintf("track=%d", track.TaskNum))
 			tags = append(tags, fmt.Sprintf("tracknum=%d/%d", track.TaskNum, track.TaskTotal))
 			tags = append(tags, fmt.Sprintf("album_artist=%s", track.PlaylistData.Attributes.ArtistName))
 			tags = append(tags, fmt.Sprintf("performer=%s", track.Resp.Attributes.ArtistName))
-		} else if track.PreType == "playlists" && Config.UseSongInfoForPlaylist {
+		} else if track.PreType == "playlists" && cfg.UseSongInfoForPlaylist {
 			tags = append(tags, fmt.Sprintf("album=%s", track.AlbumData.Attributes.Name))
 			tags = append(tags, fmt.Sprintf("disk=%d/%d", track.Resp.Attributes.DiscNumber, track.DiscTotal))
 			tags = append(tags, fmt.Sprintf("track=%d", track.Resp.Attributes.TrackNumber))
@@ -2794,10 +2820,10 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	}
 
 	var covPath string
-	if true {
+	if cfg.EmbedCover {
 		thumbURL := MVInfo.Data[0].Attributes.Artwork.URL
 		baseThumbName := forbiddenNames.ReplaceAllString(mvSaveName, "_") + "_thumbnail"
-		covPath, err = writeCover(saveDir, baseThumbName, thumbURL)
+		covPath, err = writeCoverWithConfig(&cfg, saveDir, baseThumbName, thumbURL)
 		if err != nil {
 			fmt.Println("Failed to save MV thumbnail:", err)
 		} else {
@@ -2824,7 +2850,7 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	return nil
 }
 
-func extractMvAudio(c string) (string, error) {
+func extractMvAudio(c, mvAudioType string) (string, error) {
 	MediaUrl, err := url.Parse(c)
 	if err != nil {
 		return "", err
@@ -2870,7 +2896,7 @@ func extractMvAudio(c string) (string, error) {
 				continue
 			}
 			seenGroups[audiov.GroupId] = true
-			score := mvAudioScore(audiov.GroupId, Config.MVAudioType)
+			score := mvAudioScore(audiov.GroupId, mvAudioType)
 			if score < 0 {
 				continue
 			}
@@ -3085,6 +3111,8 @@ func extractMedia(ctx context.Context, b string, more_mode bool) (string, string
 		return "", "", nil
 	}
 	var Quality string
+	var alacFallbackURL *url.URL
+	var alacFallbackQuality, alacFallbackBitDepth, alacFallbackSampleRate string
 	for _, variant := range master.Variants {
 		if rs.atmos() {
 			if variant.Codecs == "ec-3" && strings.Contains(variant.Audio, "atmos") {
@@ -3149,25 +3177,50 @@ func extractMedia(ctx context.Context, b string, more_mode bool) (string, string
 			if variant.Codecs == "alac" {
 				split := strings.Split(variant.Audio, "-")
 				length := len(split)
+				if length < 3 {
+					continue
+				}
 				length_int, err := strconv.Atoi(split[length-2])
 				if err != nil {
 					return "", "", err
 				}
+				bitDepthStr := split[length-1]
+				bitDepth, err := strconv.Atoi(bitDepthStr)
+				if err != nil {
+					return "", "", err
+				}
 				if length_int <= cfg.AlacMax {
-					if !debug_mode && !more_mode {
-						fmt.Printf("%s-bit / %s Hz\n", split[length-1], split[length-2])
-					}
 					streamUrlTemp, err := masterUrl.Parse(variant.URI)
 					if err != nil {
 						return "", "", err
 					}
-					streamUrl = streamUrlTemp
 					KHZ := float64(length_int) / 1000.0
-					Quality = fmt.Sprintf("%sB-%.1fkHz", split[length-1], KHZ)
+					qualityStr := fmt.Sprintf("%sB-%.1fkHz", bitDepthStr, KHZ)
+					if cfg.AlacMaxBitDepth > 0 && bitDepth > cfg.AlacMaxBitDepth {
+						if alacFallbackURL == nil {
+							alacFallbackURL = streamUrlTemp
+							alacFallbackQuality = qualityStr
+							alacFallbackBitDepth = bitDepthStr
+							alacFallbackSampleRate = split[length-2]
+						}
+						continue
+					}
+					if !debug_mode && !more_mode {
+						fmt.Printf("%s-bit / %s Hz\n", bitDepthStr, split[length-2])
+					}
+					streamUrl = streamUrlTemp
+					Quality = qualityStr
 					break
 				}
 			}
 		}
+	}
+	if streamUrl == nil && alacFallbackURL != nil {
+		if !debug_mode && !more_mode {
+			fmt.Printf("%s-bit / %s Hz\n", alacFallbackBitDepth, alacFallbackSampleRate)
+		}
+		streamUrl = alacFallbackURL
+		Quality = alacFallbackQuality
 	}
 	if streamUrl == nil {
 		return "", "", errors.New("no codec found")
@@ -3284,8 +3337,9 @@ func ripSong(songId string, token string, storefront string, forceAAC bool, ctx 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	cfg := ripStateFrom(ctx).ripConfig()
 	// Get song info to find album ID
-	manifest, err := ampapi.GetSongResp(storefront, songId, Config.Language, token)
+	manifest, err := ampapi.GetSongResp(storefront, songId, cfg.Language, token)
 	if err != nil {
 		fmt.Printf("Failed to get song response: %v\n", err)
 		return err

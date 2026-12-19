@@ -70,7 +70,11 @@ func profileKey(chatID int64, messageID int) string {
 // handleProfileCommand renders the root profile card and records its owner so only
 // they can operate its buttons.
 func (b *TelegramBot) handleProfileCommand(chatID int64, userID int64, replyToID int) {
-	prefs := b.getPrefs(userID)
+	if len(b.admins) > 0 && !b.isAdmin(userID) {
+		_ = b.sendMessageWithReply(chatID, "Only an admin can access the global profile.", nil, replyToID)
+		return
+	}
+	prefs := b.getGlobalPrefs()
 	rich, plain := b.renderProfile("root", prefs, b.getStats(userID), b.isUserDonor(userID, ""))
 	tasks, maxTasks, artist, artistMax, playlist, playlistMax := b.userQuota(userID, "")
 	rich += quotaLineRich(tasks, maxTasks, artist, artistMax, playlist, playlistMax)
@@ -182,6 +186,9 @@ func (b *TelegramBot) handleAdminProfileView(chatID int64, ref string, replyToID
 func (b *TelegramBot) handleProfileCallback(cb *CallbackQuery, data string, clickerID int64) string {
 	chatID := cb.Message.Chat.ID
 	messageID := cb.Message.MessageID
+	if len(b.admins) > 0 && !b.isAdmin(clickerID) {
+		return "Only an admin can edit the global profile."
+	}
 
 	b.profileMu.Lock()
 	owner, known := b.profileOwners[profileKey(chatID, messageID)]
@@ -244,7 +251,7 @@ func panelForField(parts []string) string {
 	switch parts[1] {
 	case "codec", "quality", "aac_type":
 		return "audio"
-	case "lyric_mode":
+	case "lyric_mode", "lyric_provider":
 		return "lyrics"
 	case "cover_delivery":
 		return "artwork"
@@ -356,15 +363,15 @@ func (b *TelegramBot) renderProfile(panel string, p UserPrefs, stats UserStats, 
 		writeProfilePanelHeader(&rb, &pb, "📤 Delivery", deliverySummaryRows(p))
 		return rb.String(), pb.String()
 	default: // root
-		rb.WriteString("# ⚙︎ Your rip profile\n")
-		rb.WriteString("Tap a category to change it. Unset values follow the bot defaults.\n")
+		rb.WriteString("# ⚙︎ Global rip profile\n")
+		rb.WriteString("Applies globally to all downloads. Tap a category to change it; unset values follow the bot defaults.\n")
 		if donor {
 			rb.WriteString("\n⭐ **Donor** — thanks for supporting!\n")
 		}
 		rb.WriteString(profileCompactRich(p))
 		rb.WriteString(usageBoxRich(stats))
-		pb.WriteString("⚙︎ Your rip profile\n")
-		pb.WriteString("Tap a category to change it. Unset values follow the bot defaults.\n")
+		pb.WriteString("⚙︎ Global rip profile\n")
+		pb.WriteString("Applies globally to all downloads. Tap a category to change it; unset values follow the bot defaults.\n")
 		if donor {
 			pb.WriteString("\n⭐ Donor — thanks for supporting!\n")
 		}
