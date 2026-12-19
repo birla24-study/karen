@@ -20,14 +20,14 @@ func TestExtractDirectDownloadArgs(t *testing.T) {
 		},
 		{
 			name:     "album link with hyphenated flags",
-			input:    "https://music.apple.com/us/album/1989/1440933849 -atmos -tgz",
-			wantArgs: []string{"https://music.apple.com/us/album/1989/1440933849", "-atmos", "-tgz"},
+			input:    "https://music.apple.com/us/album/1989/1440933849 -atmos -tgu",
+			wantArgs: []string{"https://music.apple.com/us/album/1989/1440933849", "-atmos", "-tgu"},
 			wantOk:   true,
 		},
 		{
 			name:     "album link with bare flags",
-			input:    "https://music.apple.com/us/album/1989/1440933849 aac go",
-			wantArgs: []string{"https://music.apple.com/us/album/1989/1440933849", "aac", "go"},
+			input:    "https://music.apple.com/us/album/1989/1440933849 aac alac",
+			wantArgs: []string{"https://music.apple.com/us/album/1989/1440933849", "aac", "alac"},
 			wantOk:   true,
 		},
 		{

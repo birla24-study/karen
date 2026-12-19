@@ -56,41 +56,12 @@ type ConfigSet struct {
 	TelegramCacheFile          string  `yaml:"telegram-cache-file"`
 	TelegramAPIURL             string  `yaml:"telegram-api-url"`
 	TelegramDownloadMaxGB         int `yaml:"telegram-download-max-gb"`
-	RipFlushThresholdGB           int `yaml:"rip-flush-threshold-gb"`
 	TelegramRequestTimeoutSeconds int `yaml:"telegram-request-timeout-seconds"`
 	TelegramApiID                 int    `yaml:"telegram-api-id"`
 	TelegramApiHash               string `yaml:"telegram-api-hash"`
-	GofileToken                   string  `yaml:"gofile-token"`
 	MediaUserToken                string  `yaml:"media-user-token"`
 	WrapperManagerURL             string `yaml:"wrapper-manager-url"`
 	TemariLibraryPath             string `yaml:"temari-library-path"`
-
-	// DatabaseURL is the Supabase (Singapore) pooled Postgres connection string for
-	// the Phase 2 read-through catalog. Empty → catalog runs disabled (every request
-	// is a MISS → rip as today); the catalog never hard-blocks the bot. Secret: lives
-	// in .env only, injected via generate.sh.
-	DatabaseURL string `yaml:"database-url"`
-
-	// HelperBotTokens is the pool of additional bot tokens used to parallelize
-	// uploads to the dump channel (Phase 1 multi-account upload). Empty disables
-	// the pool and the bot falls back to the single-client upload path.
-	HelperBotTokens []string `yaml:"helper-bot-tokens"`
-	// DumpChannelID is the private channel that physically stores uploaded media.
-	// All helper bots and the main bot must be admins of it. 0 disables the pool.
-	DumpChannelID int64 `yaml:"dump-channel-id"`
-
-	// TaskConcurrency enables running more than one queued rip at a time: a head
-	// task downloads with the full wrapper pool while an eligible queued gofile
-	// task borrows a few wrappers, and a finished rip's upload runs detached so the
-	// next download starts immediately. Off (default) preserves the strictly serial
-	// one-task-at-a-time worker.
-	TaskConcurrency bool `yaml:"task-concurrency"`
-	// LendHeadRemainingThreshold: a borrower may take wrappers only while the head
-	// task still has more than this many tracks left to download. Default 50.
-	LendHeadRemainingThreshold int `yaml:"lend-head-remaining-threshold"`
-	// BorrowerMaxTracks: only a queued gofile task with fewer than this many total
-	// tracks is eligible to borrow. Default 30.
-	BorrowerMaxTracks int `yaml:"borrower-max-tracks"`
 }
 
 type Counter struct {

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,61 +14,27 @@ import (
 )
 
 // =============================================================================
-// Persistent bot state (admin lock + scheduled sleeptime jobs)
+// Persistent bot state (global /profile)
 //
-// Lives in telegram-state.json next to the media cache, but kept separate so a
-// cache migration/corruption can't take down the admin lock and vice versa. The
-// file MUST be bind-mounted into the container (docker-compose.yml) or it is
-// wiped on every --build deploy, exactly like the mtproto-session.json gap.
+// Lives in telegram-state.json next to the media cache inside the bind-mounted
+// ./bot/state directory so atomic saves persist across deploys.
 // =============================================================================
 
-// scheduledJob is a heavy rip (artist discography or >100-track playlist)
-// submitted by a non-admin outside the Dhaka sleeptime window. It is persisted
-// and re-armed on restart. Times are stored as unix seconds to dodge any
-// timezone-in-JSON ambiguity.
-type scheduledJob struct {
-	ID            string `json:"id"`
-	Kind          string `json:"kind"`              // "artist" | "playlist"
-	Section       string `json:"section,omitempty"` // artist scope: "" (all) | full-albums | singles | music-videos
-	ChatID        int64  `json:"chat_id"`
-	UserID        int64  `json:"user_id"`
-	Username      string `json:"username"`
-	ReplyToID     int    `json:"reply_to_id"`
-	Link          string `json:"link"`
-	Storefront    string `json:"storefront"`
-	ResourceID    string `json:"resource_id"`
-	ForceAAC      bool   `json:"force_aac"`
-	ForceAtmos    bool   `json:"force_atmos"`
-	ForceFlac     bool   `json:"force_flac"`
-	ReleaseAtUnix int64  `json:"release_at_unix"`
-	CreatedAtUnix int64  `json:"created_at_unix"`
-	// QuotaChargeID ties this job to its per-day quota slot (see quota.go). Charged at
-	// submission (scheduleOrRun); refunded if the rip doesn't finish. Persisted so a
-	// deferred job's charge survives a restart and is still finalized when it runs or
-	// is cancelled. "" for admin/headless jobs that aren't charged.
-	QuotaChargeID string `json:"quota_charge_id,omitempty"`
-}
-
-func (j *scheduledJob) releaseTime() time.Time { return time.Unix(j.ReleaseAtUnix, 0) }
-
-// UserPrefs is a single user's saved rip profile. Every field is "unset" at its
+// UserPrefs stores the global saved rip profile. Every field is "unset" at its
 // zero value (empty string, nil pointer, or 0), and an unset field means "inherit
-// the global config default" — so a user who has never touched /profile sees the
-// exact same behavior as before this feature existed. Pointers are used for the
-// tri-state booleans (nil = inherit, &true / &false = explicit) so a saved "off"
-// is distinguishable from "never set". Keyed by Telegram user ID so a profile
-// follows the person across chats.
+// the global config default". Pointers are used for tri-state booleans (nil =
+// inherit, &true / &false = explicit) so a saved "off" is distinguishable from
+// "never set".
 type UserPrefs struct {
 	// Core
-	Codec          string `json:"codec"`           // "" | alac | flac | aac | atmos
-	Quality        string `json:"quality"`         // "" | redbook | hires  (AlacMax/AtmosMax)
-	LyricMode      string `json:"lyric_mode"`      // "" | off | static | synced | word
-	LyricProvider  string `json:"lyric_provider,omitempty"` // "" | lrclib | netease
-	EmbedLrc       *bool  `json:"embed_lrc"`       // nil = inherit config default
-	CoverDelivery  string `json:"cover_delivery"`  // "" | photo | document
-	AnimatedArt    *bool  `json:"animated_art"`    // include motion artwork
-	EmbedCover     *bool  `json:"embed_cover"`     // embed cover in the audio file
-	DeliveryTarget string `json:"delivery_target"` // "" | ask | telegram
+	Codec          string `json:"codec"`                     // "" | alac | flac | aac | atmos
+	Quality        string `json:"quality"`                   // "" | redbook | hires  (AlacMax/AtmosMax)
+	LyricMode      string `json:"lyric_mode"`                // "" | off | static | synced | word
+	LyricProvider  string `json:"lyric_provider,omitempty"`  // "" | lrclib | netease
+	EmbedLrc       *bool  `json:"embed_lrc"`                 // nil = inherit config default
+	CoverDelivery  string `json:"cover_delivery"`            // "" | photo | document
+	AnimatedArt    *bool  `json:"animated_art"`              // include motion artwork
+	EmbedCover     *bool  `json:"embed_cover"`               // embed cover in the audio file
 	// Selected extras
 	AacType        string `json:"aac_type"`        // "" | aac-lc | aac | he-aac | binaural | downmix
 	ExplicitChoice string `json:"explicit_choice"` // "" | explicit | clean
@@ -82,137 +47,55 @@ type UserPrefs struct {
 	UpdatedAtUnix  int64  `json:"updated_at_unix"`
 }
 
-// UserStats is a single user's lifetime usage tally, kept alongside (but separate
-// from) their UserPrefs so that tapping "Reset" in /profile wipes preferences
-// without erasing the usage history. Every field is a monotonic counter that only
-// ever grows; zero values mean "never did that yet". Keyed by Telegram user ID,
-// persisted in telegram-state.json and swept into the daily admin backup.
-type UserStats struct {
-	TotalCommands int64 `json:"total_commands"` // every recognized command issued
-	AlbumRips     int64 `json:"album_rips"`     // /dl album links
-	ArtistRips    int64 `json:"artist_rips"`    // /dl artist links (any scope)
-	PlaylistRips  int64 `json:"playlist_rips"`  // /dl playlist links
-	SongRips      int64 `json:"song_rips"`      // /dl single-song links
-	Cancels       int64  `json:"cancels"`            // /stop_* + /cancel_* they issued
-	Username      string `json:"username,omitempty"` // last-seen @username, for /profile @user lookup
-	FirstSeenUnix int64  `json:"first_seen_unix"`
-	LastSeenUnix  int64  `json:"last_seen_unix"`
-}
-
-// telegramStateFile is the IMPORTANT, DM-backed-up state: the admin lock and
-// every user's saved /profile. ScheduledJobs is retained only for one-time
-// backward-compat reading of pre-split telegram-state.json files (it is no
-// longer written here — see scheduleStateFile).
+// telegramStateFile persists the single global /profile. UserPrefs is kept only
+// for one-time backward-compatible migration of legacy per-admin profiles.
 type telegramStateFile struct {
-	Version          int                  `json:"version"`
-	AdminLock        bool                 `json:"admin_lock"`
-	LockReason       string               `json:"lock_reason,omitempty"`
-	RestrictionMode  bool                 `json:"restriction_mode,omitempty"`
-	ScheduledJobs    []*scheduledJob      `json:"scheduled_jobs,omitempty"`
-	GlobalProfile    *UserPrefs           `json:"global_profile,omitempty"`
-	UserPrefs        map[int64]*UserPrefs `json:"user_prefs"`
-	UserStats        map[int64]*UserStats `json:"user_stats,omitempty"`
-	BlockedUserIDs   []int64              `json:"blocked_user_ids,omitempty"`
-	BlockedUsernames []string             `json:"blocked_usernames,omitempty"`
-	DonorUserIDs     []int64              `json:"donor_user_ids,omitempty"`
-	DonorUsernames   []string             `json:"donor_usernames,omitempty"`
+	Version       int                  `json:"version"`
+	GlobalProfile *UserPrefs           `json:"global_profile,omitempty"`
+	UserPrefs     map[int64]*UserPrefs `json:"user_prefs,omitempty"`
 }
 
-// stateFilePayloadLocked snapshots the persistable state (admin lock, profiles,
-// per-user bans) into a serializable struct. Caller must hold stateMu. Shared by
-// saveStateLocked and the daily backup so all three stay in sync. The block sets
-// are stored as sorted-free slices; key order is irrelevant on reload.
+// stateFilePayloadLocked snapshots the persistable global profile. Caller must
+// hold stateMu.
 func (b *TelegramBot) stateFilePayloadLocked() telegramStateFile {
-	payload := telegramStateFile{
-		Version:         1,
-		AdminLock:       b.adminLock,
-		LockReason:      b.lockReason,
-		RestrictionMode: b.restrictionMode,
-		GlobalProfile:   b.globalProfile,
-		UserPrefs:       b.userPrefs,
-		UserStats:       b.userStats,
+	return telegramStateFile{
+		Version:       1,
+		GlobalProfile: b.globalProfile,
 	}
-	for id := range b.blockedUserIDs {
-		payload.BlockedUserIDs = append(payload.BlockedUserIDs, id)
-	}
-	for name := range b.blockedUsernames {
-		payload.BlockedUsernames = append(payload.BlockedUsernames, name)
-	}
-	for id := range b.donorUserIDs {
-		payload.DonorUserIDs = append(payload.DonorUserIDs, id)
-	}
-	for name := range b.donorUsernames {
-		payload.DonorUsernames = append(payload.DonorUsernames, name)
-	}
-	return payload
 }
 
-// scheduleStateFile is the ephemeral sleeptime-rip queue, kept in its own file
-// (telegram-schedule.json) so it is NOT swept into the daily admin backup — it
-// is best-effort working state, not user data worth preserving across a VPS loss.
-type scheduleStateFile struct {
-	Version       int             `json:"version"`
-	ScheduledJobs []*scheduledJob `json:"scheduled_jobs"`
-}
-
-// loadState reads telegram-state.json into adminLock + scheduledJobs. A missing
-// file means defaults (lock open, no jobs) — the zero values already give that.
+// loadState reads telegram-state.json into globalProfile.
 func (b *TelegramBot) loadState() {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
-	b.adminLock = false
-	b.lockReason = ""
-	b.restrictionMode = false
-	b.scheduledJobs = nil
 	b.globalProfile = nil
-	b.userPrefs = make(map[int64]*UserPrefs)
-	b.userStats = make(map[int64]*UserStats)
-	b.blockedUserIDs = make(map[int64]bool)
-	b.blockedUsernames = make(map[string]bool)
-	b.donorUserIDs = make(map[int64]bool)
-	b.donorUsernames = make(map[string]bool)
 	if b.stateFile == "" {
 		return
 	}
 	data, err := os.ReadFile(b.stateFile)
 	if err != nil || len(data) == 0 {
-		// No live state file yet. On a fresh box (a VPS migration), auto-restore from
-		// the newest daily backup if one was dropped in the state dir — the backups
-		// are named karen-state-YYYY-MM-DD.json and DM'd to admins. This removes the
-		// easy-to-miss manual rename to telegram-state.json. If none is found, fall
-		// back to defaults (lock open, no jobs).
-		data = b.restoreFromBackupLocked()
-		if len(data) == 0 {
-			return
-		}
+		return
 	}
 	var payload telegramStateFile
 	if err := json.Unmarshal(data, &payload); err != nil {
 		fmt.Println("state load: corrupt telegram-state.json, starting fresh:", err)
 		return
 	}
-	b.adminLock = payload.AdminLock
-	b.lockReason = payload.LockReason
-	b.restrictionMode = payload.RestrictionMode
-	b.scheduledJobs = payload.ScheduledJobs
 	if payload.GlobalProfile != nil {
 		p := *payload.GlobalProfile
 		b.globalProfile = &p
 	}
-	if payload.UserPrefs != nil {
-		b.userPrefs = payload.UserPrefs
-	}
 	// Migrate legacy per-admin UserPrefs into the single global profile once.
-	if b.globalProfile == nil && len(b.userPrefs) > 0 {
+	if b.globalProfile == nil && len(payload.UserPrefs) > 0 {
 		var migrated *UserPrefs
 		for _, adminID := range Config.TelegramAdminIDs {
-			if p := b.userPrefs[adminID]; p != nil {
+			if p := payload.UserPrefs[adminID]; p != nil {
 				migrated = p
 				break
 			}
 		}
 		if migrated == nil {
-			for id, p := range b.userPrefs {
+			for id, p := range payload.UserPrefs {
 				if p == nil || !b.admins[id] {
 					continue
 				}
@@ -221,8 +104,8 @@ func (b *TelegramBot) loadState() {
 				}
 			}
 		}
-		if migrated == nil && len(b.userPrefs) == 1 {
-			for _, p := range b.userPrefs {
+		if migrated == nil && len(payload.UserPrefs) == 1 {
+			for _, p := range payload.UserPrefs {
 				migrated = p
 			}
 		}
@@ -231,62 +114,10 @@ func (b *TelegramBot) loadState() {
 			b.globalProfile = &p
 		}
 	}
-	if payload.UserStats != nil {
-		b.userStats = payload.UserStats
-	}
-	for _, id := range payload.BlockedUserIDs {
-		if id != 0 {
-			b.blockedUserIDs[id] = true
-		}
-	}
-	for _, name := range payload.BlockedUsernames {
-		if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
-			b.blockedUsernames[name] = true
-		}
-	}
-	for _, id := range payload.DonorUserIDs {
-		if id != 0 {
-			b.donorUserIDs[id] = true
-		}
-	}
-	for _, name := range payload.DonorUsernames {
-		if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
-			b.donorUsernames[name] = true
-		}
-	}
 }
 
-// restoreFromBackupLocked looks in the state directory for daily-backup files
-// (karen-state-YYYY-MM-DD.json) and, if any exist, returns the bytes of the
-// newest one AND promotes it to the live state file so subsequent saves/backups
-// are normal. Returns nil when none are found. Caller must hold stateMu.
-//
-// The date suffix sorts lexicographically the same as chronologically, so the
-// last name after a plain sort is the most recent. The transient ".backup-…"
-// temp file the backup routine spills is excluded by the glob (it starts with a
-// dot, not "karen-state-").
-func (b *TelegramBot) restoreFromBackupLocked() []byte {
-	dir := filepath.Dir(b.stateFile)
-	matches, _ := filepath.Glob(filepath.Join(dir, "karen-state-*.json"))
-	if len(matches) == 0 {
-		return nil
-	}
-	sort.Strings(matches)
-	newest := matches[len(matches)-1]
-	data, err := os.ReadFile(newest)
-	if err != nil || len(data) == 0 {
-		return nil
-	}
-	if err := os.WriteFile(b.stateFile, data, 0644); err != nil {
-		fmt.Printf("state restore: read %s but could not promote it to %s: %v\n", filepath.Base(newest), filepath.Base(b.stateFile), err)
-	} else {
-		fmt.Printf("state restore: no live state — loaded newest backup %s\n", filepath.Base(newest))
-	}
-	return data
-}
-
-// saveStateLocked persists current state. Caller must hold stateMu. Mirrors
-// saveCacheLocked: atomic tmp + rename so a crash mid-write can't truncate it.
+// saveStateLocked persists current state. Caller must hold stateMu. Atomic tmp +
+// rename so a crash mid-write can't truncate it.
 func (b *TelegramBot) saveStateLocked() {
 	if b.stateFile == "" {
 		return
@@ -295,7 +126,6 @@ func (b *TelegramBot) saveStateLocked() {
 	if dir != "." && dir != "" {
 		_ = os.MkdirAll(dir, 0755)
 	}
-	// ScheduledJobs intentionally omitted — it now lives in telegram-schedule.json.
 	payload := b.stateFilePayloadLocked()
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -306,57 +136,6 @@ func (b *TelegramBot) saveStateLocked() {
 		return
 	}
 	_ = os.Rename(tmp, b.stateFile)
-}
-
-// loadSchedule reads telegram-schedule.json into scheduledJobs. It runs AFTER
-// loadState, so if the schedule file is absent but loadState parsed jobs out of a
-// pre-split telegram-state.json, those legacy jobs are migrated into the new file
-// here. A missing/empty file with no legacy jobs just means "no pending rips".
-func (b *TelegramBot) loadSchedule() {
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	if b.scheduleFile == "" {
-		return
-	}
-	data, err := os.ReadFile(b.scheduleFile)
-	if err != nil || len(data) == 0 {
-		if len(b.scheduledJobs) > 0 {
-			// Legacy jobs carried over by loadState → persist into the new file.
-			b.saveScheduleLocked()
-		}
-		return
-	}
-	var payload scheduleStateFile
-	if err := json.Unmarshal(data, &payload); err != nil {
-		fmt.Println("schedule load: corrupt telegram-schedule.json, starting fresh:", err)
-		return
-	}
-	b.scheduledJobs = payload.ScheduledJobs
-}
-
-// saveScheduleLocked persists the pending sleeptime-rip queue. Caller must hold
-// stateMu. Atomic tmp+rename like saveStateLocked.
-func (b *TelegramBot) saveScheduleLocked() {
-	if b.scheduleFile == "" {
-		return
-	}
-	dir := filepath.Dir(b.scheduleFile)
-	if dir != "." && dir != "" {
-		_ = os.MkdirAll(dir, 0755)
-	}
-	payload := scheduleStateFile{
-		Version:       1,
-		ScheduledJobs: b.scheduledJobs,
-	}
-	data, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := b.scheduleFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, b.scheduleFile)
 }
 
 // getGlobalPrefs returns a copy of the global admin profile, or a zero-value
@@ -404,42 +183,6 @@ func (b *TelegramBot) setPrefs(_ int64, mutate func(*UserPrefs)) {
 	b.saveStateLocked()
 }
 
-// getStats returns a copy of userID's lifetime usage tally, or a zero-value
-// UserStats (all counters 0) when the user has never been seen. A copy is returned
-// so callers can read it without holding stateMu.
-func (b *TelegramBot) getStats(userID int64) UserStats {
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	if s, ok := b.userStats[userID]; ok && s != nil {
-		return *s
-	}
-	return UserStats{}
-}
-
-// bumpStats mutates userID's usage tally under stateMu via the supplied callback,
-// stamps LastSeenUnix (and FirstSeenUnix on the row's first creation), and persists
-// the state file. The row is created on first use. A zero userID or nil mutate is a
-// no-op. CALLER MUST NOT hold stateMu or queueMu (this takes stateMu, the leaf lock).
-func (b *TelegramBot) bumpStats(userID int64, mutate func(*UserStats)) {
-	if userID == 0 || mutate == nil {
-		return
-	}
-	now := time.Now().Unix()
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	if b.userStats == nil {
-		b.userStats = make(map[int64]*UserStats)
-	}
-	s := b.userStats[userID]
-	if s == nil {
-		s = &UserStats{FirstSeenUnix: now}
-		b.userStats[userID] = s
-	}
-	mutate(s)
-	s.LastSeenUnix = now
-	b.saveStateLocked()
-}
-
 // resetPrefs clears the global profile (every field back to inherit-global)
 // and persists. A no-op if already unset.
 func (b *TelegramBot) resetPrefs(_ int64) {
@@ -456,289 +199,11 @@ func (b *TelegramBot) resetPrefs(_ int64) {
 // Admin helpers
 // =============================================================================
 
-// isAdmin reports whether userID is in the configured admin list. An empty admin
-// list means nobody is an admin: /auth /unauth /purge become inert and the /stop
-// override never applies — the safe default.
+// isAdmin reports whether userID is in the configured admin list (or allows the
+// single owner when no admin list is configured? — wait: keep strict match when
+// configured, see handleMessage).
 func (b *TelegramBot) isAdmin(userID int64) bool {
 	return userID != 0 && b.admins[userID]
-}
-
-// isLocked reports whether the bot is in admins-only mode.
-func (b *TelegramBot) isLocked() bool {
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	return b.adminLock
-}
-
-// setAdminLock toggles admins-only mode. reason is shown to users in the lock
-// notice; it is cleared when unlocking (on=false) regardless of what's passed.
-func (b *TelegramBot) setAdminLock(on bool, reason string) {
-	b.stateMu.Lock()
-	b.adminLock = on
-	if on {
-		b.lockReason = strings.TrimSpace(reason)
-	} else {
-		b.lockReason = ""
-	}
-	b.saveStateLocked()
-	b.stateMu.Unlock()
-}
-
-// lockedReason returns the optional reason set with the current lock ("" if none).
-func (b *TelegramBot) lockedReason() string {
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	return b.lockReason
-}
-
-// isBlockedUser reports whether a user has been banned via /unauth <id>. A user
-// matches by numeric ID OR by (case-insensitive) @username, so an admin can ban
-// someone they only know by handle. Admins are never blocked — this is the safety
-// net that stops an admin locking themselves out by username.
-func (b *TelegramBot) isBlockedUser(userID int64, username string) bool {
-	if b.isAdmin(userID) {
-		return false
-	}
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	if userID != 0 && b.blockedUserIDs[userID] {
-		return true
-	}
-	if username != "" && b.blockedUsernames[strings.ToLower(username)] {
-		return true
-	}
-	return false
-}
-
-// setUserBlocked bans (blocked=true) or unbans a user by ID and/or username, then
-// persists. Unbanning also clears the in-session "already notified" flag so a
-// re-banned user gets a fresh notice. Either id or username may be zero/empty.
-func (b *TelegramBot) setUserBlocked(id int64, username string, blocked bool) {
-	username = strings.ToLower(strings.TrimSpace(username))
-	b.stateMu.Lock()
-	if blocked {
-		if id != 0 {
-			b.blockedUserIDs[id] = true
-		}
-		if username != "" {
-			b.blockedUsernames[username] = true
-		}
-	} else {
-		if id != 0 {
-			delete(b.blockedUserIDs, id)
-			delete(b.blockNotified, id)
-		}
-		if username != "" {
-			delete(b.blockedUsernames, username)
-		}
-	}
-	b.saveStateLocked()
-	b.stateMu.Unlock()
-}
-
-// markBlockNotified records that a banned user has been told they lost access and
-// reports whether this was the first time. Used to send the notice once, then stay
-// silent. Keyed by user ID; username-only bans get notified once their ID is seen.
-func (b *TelegramBot) markBlockNotified(userID int64) bool {
-	if userID == 0 {
-		return false
-	}
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	if b.blockNotified[userID] {
-		return false
-	}
-	b.blockNotified[userID] = true
-	return true
-}
-
-// isUserDonor reports whether a user has been granted donor perks via /p <id>. A
-// user matches by numeric ID OR by (case-insensitive) @username, mirroring the ban
-// system so an admin can promote someone they only know by handle. Admins are not
-// implicitly donors — they already bypass the limits donors are exempted from, and
-// the ⭐ badge is reserved for actual supporters.
-func (b *TelegramBot) isUserDonor(userID int64, username string) bool {
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	if userID != 0 && b.donorUserIDs[userID] {
-		return true
-	}
-	if username != "" && b.donorUsernames[strings.ToLower(username)] {
-		return true
-	}
-	return false
-}
-
-// setUserDonor grants (donor=true) or revokes donor perks by ID and/or username,
-// then persists. Either id or username may be zero/empty.
-func (b *TelegramBot) setUserDonor(id int64, username string, donor bool) {
-	username = strings.ToLower(strings.TrimSpace(username))
-	b.stateMu.Lock()
-	if donor {
-		if id != 0 {
-			b.donorUserIDs[id] = true
-		}
-		if username != "" {
-			b.donorUsernames[username] = true
-		}
-	} else {
-		if id != 0 {
-			delete(b.donorUserIDs, id)
-		}
-		if username != "" {
-			delete(b.donorUsernames, username)
-		}
-	}
-	b.saveStateLocked()
-	b.stateMu.Unlock()
-}
-
-// donorStar returns a "⭐ " prefix for a donor (matched by ID or username), or ""
-// otherwise — used to badge a donor wherever their ID/handle is shown.
-func (b *TelegramBot) donorStar(userID int64, username string) string {
-	if b.isUserDonor(userID, username) {
-		return "⭐ "
-	}
-	return ""
-}
-
-// handleDonorsCommand lists every donor for an admin. Donors are stored as numeric
-// IDs and/or lowercased @usernames, so an ID is shown with its last-seen @username
-// when the bot has one, and a username-only grant (not yet seen by ID) is listed
-// by handle after the ID entries.
-func (b *TelegramBot) handleDonorsCommand(chatID int64, replyToID int) {
-	b.stateMu.Lock()
-	ids := make([]int64, 0, len(b.donorUserIDs))
-	known := make(map[string]bool)
-	lines := make(map[int64]string, len(b.donorUserIDs))
-	for id := range b.donorUserIDs {
-		ids = append(ids, id)
-		uname := ""
-		if s := b.userStats[id]; s != nil {
-			uname = strings.ToLower(s.Username)
-		}
-		if uname != "" {
-			known[uname] = true
-		}
-		lines[id] = formatUserRef(id, uname)
-		if uname != "" {
-			lines[id] += " (" + strconv.FormatInt(id, 10) + ")"
-		}
-	}
-	var handles []string
-	for name := range b.donorUsernames {
-		if !known[name] {
-			handles = append(handles, "@"+name)
-		}
-	}
-	b.stateMu.Unlock()
-
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	sort.Strings(handles)
-
-	total := len(ids) + len(handles)
-	if total == 0 {
-		_ = b.sendMessageWithReply(chatID, "No donors yet. Grant one with /p <telegram-id | @username>.", nil, replyToID)
-		return
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "⭐ Donors (%d)\n", total)
-	for _, id := range ids {
-		sb.WriteString("• " + lines[id] + "\n")
-	}
-	for _, h := range handles {
-		sb.WriteString("• " + h + "\n")
-	}
-	_ = b.sendMessageWithReply(chatID, strings.TrimRight(sb.String(), "\n"), nil, replyToID)
-}
-
-// heavyRipLimit is how many in-flight heavy rips of a kind a user may hold at once:
-// 1 artist / 2 huge-playlist for regular users, 2 / 3 for donors. Because non-admin
-// heavy rips defer to the nightly sleeptime window, this works out to ~that many per
-// day. Single source of truth for the cap (scheduleOrRun) and the /profile readout —
-// keep them from drifting.
-func heavyRipLimit(kind string, donor bool) int {
-	if kind == "playlist" {
-		if donor {
-			return 3
-		}
-		return 2
-	}
-	if donor { // artist
-		return 2
-	}
-	return 1
-}
-
-// countUserHeavyRips counts a user's heavy rips of the given kind ("artist" |
-// "playlist") across EVERY committed state: scheduled for a later window, waiting in
-// the download queue, actively downloading (head or sticky borrower), or uploading.
-//
-// This is the PROFILE-bound quota. The old countPendingScheduled only counted the
-// scheduled list, but inside the sleeptime window heavy rips bypass the scheduler
-// and go straight to the queue (scheduleOrRun → releaseJob), so that count stayed ~0
-// and the per-user cap never fired — letting one user flood the queue with dozens of
-// discographies overnight. Counting the queue/active/uploading states too closes
-// that hole regardless of which path a rip took.
-//
-// Lock discipline: stateMu and queueMu are taken in SEPARATE critical sections (never
-// nested), so this is safe to call from anywhere (stateMu is a leaf lock).
-func (b *TelegramBot) countUserHeavyRips(userID int64, kind string) int {
-	if userID == 0 {
-		return 0
-	}
-	match := func(albumID string) bool { return strings.HasPrefix(albumID, "artist:") }
-	if kind == "playlist" {
-		match = func(albumID string) bool { return strings.HasPrefix(albumID, "pl.") }
-	}
-
-	n := 0
-	b.stateMu.Lock()
-	for _, j := range b.scheduledJobs {
-		if j.UserID == userID && j.Kind == kind {
-			n++
-		}
-	}
-	b.stateMu.Unlock()
-
-	b.queueMu.Lock()
-	countReq := func(r *downloadRequest) {
-		if r != nil && r.userID == userID && match(r.albumID) {
-			n++
-		}
-	}
-	for _, r := range b.queuedReqs {
-		countReq(r)
-	}
-	for _, r := range b.uploadingReqs {
-		countReq(r)
-	}
-	countReq(b.activeReq)
-	countReq(b.schedBorrowReq)
-	b.queueMu.Unlock()
-	return n
-}
-
-// parseUserRef interprets an /auth|/unauth argument as either a numeric Telegram
-// user ID or an @username. A leading "@" is optional; usernames are lowercased for
-// case-insensitive matching. Returns (0, "") for empty/garbage input.
-func parseUserRef(s string) (id int64, username string) {
-	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "@"))
-	if s == "" {
-		return 0, ""
-	}
-	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return n, ""
-	}
-	return 0, strings.ToLower(s)
-}
-
-// formatUserRef renders a user reference for confirmation messages.
-func formatUserRef(id int64, username string) string {
-	if username != "" {
-		return "@" + username
-	}
-	return "user " + strconv.FormatInt(id, 10)
 }
 
 // adminPurge wipes the local download caches on demand. It refuses while a
@@ -760,334 +225,11 @@ func (b *TelegramBot) adminPurge(chatID int64, replyToID int) {
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Purged %d cached item(s) (%s freed).", removed, formatBytes(freed)), nil, replyToID)
 }
 
-// =============================================================================
-// Dhaka sleeptime window + scheduler
-// =============================================================================
-
-// dhakaZone is UTC+6. Bangladesh observes no DST, so a fixed zone avoids any
-// tzdata dependency in the container.
+// dhakaZone is UTC+6, used to format /sys timestamps.
 var dhakaZone = time.FixedZone("Asia/Dhaka", 6*3600)
 
-const (
-	sleepWindowStartMin = 2*60 + 30 // 02:30
-	sleepWindowEndMin   = 6 * 60    // 06:00
-)
-
-// scheduledReleaseStagger spaces out the dispatch of jobs that all come due in the
-// same tick (e.g. everything queued for the 02:30 window). Without it, N jobs fire
-// their "🌙 Sleeptime reached" message + enqueue in the same instant — a guaranteed
-// FloodWait once N grows. The rips themselves still run via the normal serialized
-// queue; this only trickles out the releases.
-const scheduledReleaseStagger = 5 * time.Second
-
-// inSleepWindow reports whether t (converted to Dhaka local) is within
-// [02:30, 06:00).
-func inSleepWindow(t time.Time) bool {
-	lt := t.In(dhakaZone)
-	mins := lt.Hour()*60 + lt.Minute()
-	return mins >= sleepWindowStartMin && mins < sleepWindowEndMin
-}
-
-// nextWindowStart returns the next 02:30 Dhaka strictly after t.
-func nextWindowStart(t time.Time) time.Time {
-	lt := t.In(dhakaZone)
-	start := time.Date(lt.Year(), lt.Month(), lt.Day(), 2, 30, 0, 0, dhakaZone)
-	if !start.After(lt) {
-		start = start.AddDate(0, 0, 1)
-	}
-	return start
-}
-
-// startScheduler launches the single-ticker scheduler. It catches up immediately
-// on boot (releasing any job whose window passed while the bot was down — e.g.
-// across a deploy) then polls once a minute. A coarse tick is fine for a 3.5h
-// window and, unlike per-job timers, reconstructs purely from persisted state.
-func (b *TelegramBot) startScheduler() {
-	go func() {
-		b.releaseDueJobs()
-		t := time.NewTicker(60 * time.Second)
-		defer t.Stop()
-		for range t.C {
-			b.releaseDueJobs()
-		}
-	}()
-}
-
-// releaseDueJobs removes every job whose release time has passed (under stateMu,
-// before releasing) and dispatches each onto the normal download queue. stateMu
-// is a leaf lock: it is dropped before releaseJob, which takes queueMu via the
-// enqueue* funcs — never the two locks nested.
-func (b *TelegramBot) releaseDueJobs() {
-	now := time.Now()
-	b.stateMu.Lock()
-	if len(b.scheduledJobs) == 0 {
-		b.stateMu.Unlock()
-		return
-	}
-	var due, remaining []*scheduledJob
-	for _, j := range b.scheduledJobs {
-		if j.releaseTime().After(now) {
-			remaining = append(remaining, j)
-		} else {
-			due = append(due, j)
-		}
-	}
-	if len(due) > 0 {
-		b.scheduledJobs = remaining
-		b.saveScheduleLocked()
-	}
-	b.stateMu.Unlock()
-	for i, j := range due {
-		if i > 0 {
-			time.Sleep(scheduledReleaseStagger) // trickle releases to dodge FloodWait
-		}
-		b.releaseJob(j)
-	}
-}
-
-// releaseJob dispatches a due job onto the download queue. Must be called WITHOUT
-// stateMu held.
-func (b *TelegramBot) releaseJob(j *scheduledJob) {
-	switch j.Kind {
-	case "playlist":
-		_ = b.sendMessageWithReply(j.ChatID, "🌙 Sleeptime reached — starting your scheduled playlist rip.", nil, j.ReplyToID)
-		b.enqueuePlaylistDownload(j.ChatID, j.ResourceID, j.ReplyToID, 0, transferModeTelegramIndividual, j.ForceAAC, j.ForceAtmos, j.ForceFlac, false, j.UserID, j.Username, j.QuotaChargeID)
-	case "artist":
-		_ = b.sendMessageWithReply(j.ChatID, "🌙 Sleeptime reached — starting your scheduled artist rip.", nil, j.ReplyToID)
-		b.runArtistRipScoped(j.ChatID, j.UserID, j.Username, j.Storefront, j.ResourceID, j.Section, j.ReplyToID, j.ForceAAC, j.ForceAtmos, j.ForceFlac, j.QuotaChargeID)
-	}
-}
-
-// scheduleJob persists a future job. Donor jobs are bumped one slot up the queue
-// (inserted just before the current tail) instead of appended dead-last as plain
-// FIFO would — a modest priority perk over regular users' scheduled rips. Both the
-// /scheduled board and the window-release order follow slice order, so the bump
-// applies to display and dispatch alike.
-func (b *TelegramBot) scheduleJob(j *scheduledJob, donor bool) {
-	b.stateMu.Lock()
-	if donor && len(b.scheduledJobs) > 0 {
-		i := len(b.scheduledJobs) - 1
-		b.scheduledJobs = append(b.scheduledJobs[:i], append([]*scheduledJob{j}, b.scheduledJobs[i:]...)...)
-	} else {
-		b.scheduledJobs = append(b.scheduledJobs, j)
-	}
-	b.saveScheduleLocked()
-	b.stateMu.Unlock()
-}
-
-// scheduleOrRun runs a heavy job immediately if we're inside the sleeptime
-// window, otherwise persists it for the next window and tells the user when.
-// May block on network (artist enumeration) when running immediately, so callers
-// on the update loop should invoke it in a goroutine.
-func (b *TelegramBot) scheduleOrRun(j *scheduledJob) {
-	now := time.Now()
-
-	// Per-user heavy-job cap: how many rips of this kind a user may start PER DAY.
-	// Donors get a higher ceiling. Discography (artist) and huge playlists are tracked
-	// separately. Admins never reach here (they bypass scheduling entirely), so this
-	// only ever gates non-admins.
-	donor := b.isUserDonor(j.UserID, j.Username)
-	limit := b.ripLimit(j.Kind, donor)
-	capLabel := "discography"
-	if j.Kind == "playlist" {
-		capLabel = "huge playlist"
-	}
-
-	// Per-DAY quota: charge a slot at submission (refunded later if the rip doesn't
-	// finish). This replaces the old in-flight count, which a user could bypass inside
-	// the sleeptime window by chaining rips as each one finished. quotaCheckAndCharge
-	// is the single gate for BOTH the immediate and deferred paths; the chargeID rides
-	// on the job so every terminal path can finalize it.
-	chargeID, ok := b.quotaCheckAndCharge(j.UserID, j.Username, j.Kind)
-	if !ok {
-		_ = b.sendMessageWithReply(j.ChatID, fmt.Sprintf(
-			"You've reached your daily limit of %d %s rip(s) for your tier. It resets at 1 PM Dhaka. Failed or cancelled rips don't count, so /stop and resubmit if one stalled.",
-			limit, capLabel), nil, j.ReplyToID)
-		return
-	}
-	j.QuotaChargeID = chargeID
-
-	if inSleepWindow(now) {
-		b.releaseJob(j)
-		return
-	}
-	j.ID = generateTaskID()
-	j.ReleaseAtUnix = nextWindowStart(now).Unix()
-	j.CreatedAtUnix = now.Unix()
-	b.scheduleJob(j, donor)
-
-	label := "rip"
-	switch j.Kind {
-	case "artist":
-		label = "artist rip"
-	case "playlist":
-		label = "playlist rip"
-	}
-	when := nextWindowStart(now).In(dhakaZone).Format("Mon Jan 2, 3:04 PM")
-	_ = b.sendMessageWithReply(j.ChatID, fmt.Sprintf(
-		"🌙 This %s is heavy, so it's scheduled for the sleeptime window. It'll start around %s (Dhaka time) and deliver as a Gofile ZIP. (Track or cancel it any time with /scheduled.)",
-		label, when), nil, j.ReplyToID)
-}
-
-// autoDelete removes a message after the given delay (best-effort). Used for
-// short-lived live boards like /scheduled.
-func (b *TelegramBot) autoDelete(chatID int64, messageID int, after time.Duration) {
-	if messageID == 0 {
-		return
-	}
-	time.AfterFunc(after, func() { _ = b.deleteMessage(chatID, messageID) })
-}
-
-// handleScheduledBoard posts the list of deferred (sleeptime) rips — each as the
-// raw stored link (no re-fetch), its requester, and a /cancel_<id> command — and
-// auto-deletes the message after 60s since it's a transient live board.
-func (b *TelegramBot) handleScheduledBoard(chatID int64, replyToID int) {
-	b.stateMu.Lock()
-	jobs := make([]*scheduledJob, len(b.scheduledJobs))
-	copy(jobs, b.scheduledJobs)
-	b.stateMu.Unlock()
-
-	if len(jobs) == 0 {
-		res, _ := b.sendRichMessage(chatID, "## 🌙 Scheduled tasks\n\nNothing scheduled.", "🌙 Scheduled tasks\nNothing scheduled.", nil, replyToID)
-		b.autoDelete(chatID, res.messageID, 60*time.Second)
-		return
-	}
-
-	var rb, pb strings.Builder
-	rb.WriteString("## 🌙 Scheduled tasks\n\n")
-	pb.WriteString("🌙 Scheduled tasks — start ~2:30 AM Dhaka\n")
-	for i, j := range jobs {
-		star := b.donorStar(j.UserID, j.Username)
-		who := star + "@" + j.Username
-		if j.Username == "" {
-			who = star + fmt.Sprintf("user %d", j.UserID)
-		}
-		// Link sits in a code span (literal, not expanded); the command escapes its
-		// underscore so the Rich renderer keeps it as a tappable /cancel_<id>.
-		fmt.Fprintf(&rb, "%d. `%s` by %s — /cancel\\_%s  \n", i+1, j.Link, escapeRichMD(who), j.ID)
-		fmt.Fprintf(&pb, "%d. %s by %s — /cancel_%s\n", i+1, j.Link, who, j.ID)
-	}
-	rb.WriteString("\n> Auto-clears in 60s.")
-	res, _ := b.sendRichMessage(chatID, rb.String(), pb.String(), nil, replyToID)
-	b.autoDelete(chatID, res.messageID, 60*time.Second)
-}
-
-// cancelScheduledJob removes a deferred job by ID. Only its requester or an admin
-// may cancel it; the change is persisted immediately.
-func (b *TelegramBot) cancelScheduledJob(chatID, userID int64, jobID string, replyToID int) {
-	b.stateMu.Lock()
-	idx := -1
-	var job *scheduledJob
-	for i, j := range b.scheduledJobs {
-		if j.ID == jobID {
-			idx, job = i, j
-			break
-		}
-	}
-	if job == nil {
-		b.stateMu.Unlock()
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("No scheduled task %s found (it may have already started).", jobID), nil, replyToID)
-		return
-	}
-	if job.UserID != userID && !b.isAdmin(userID) {
-		b.stateMu.Unlock()
-		_ = b.sendMessageWithReply(chatID, "That scheduled task isn't yours to cancel.", nil, replyToID)
-		return
-	}
-	b.scheduledJobs = append(b.scheduledJobs[:idx], b.scheduledJobs[idx+1:]...)
-	b.saveScheduleLocked()
-	chargeID := job.QuotaChargeID
-	b.stateMu.Unlock()
-	// Deferred job was never enqueued, so nothing delivered → return the quota slot.
-	b.quotaRefund(chargeID, 0)
-	b.bumpStats(userID, func(s *UserStats) { s.Cancels++ })
-	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("❌ Cancelled scheduled task %s.", jobID), nil, replyToID)
-}
-
 // =============================================================================
-// Daily state backup to admin DM
-// =============================================================================
-
-// backupHourDhaka is the daily wall-clock hour (Dhaka) at which the bot DMs each
-// admin a copy of telegram-state.json. 04:00 sits inside the quiet sleeptime
-// window, after the 02:30 scheduled rips have kicked off.
-const backupHourDhaka = 4
-
-// nextDailyAt returns the next hour:min Dhaka strictly after t.
-func nextDailyAt(t time.Time, hour, min int) time.Time {
-	lt := t.In(dhakaZone)
-	next := time.Date(lt.Year(), lt.Month(), lt.Day(), hour, min, 0, 0, dhakaZone)
-	if !next.After(lt) {
-		next = next.AddDate(0, 0, 1)
-	}
-	return next
-}
-
-// startBackupRoutine DMs every admin a copy of the important state (admin lock +
-// user profiles) once a day at backupHourDhaka, so a VPS loss costs at most one
-// day of profile changes. The fire time is computed from the clock rather than
-// "every 24h from boot", so frequent restarts/deploys never spam backups. The
-// scheduled-rip queue is deliberately excluded — it is best-effort working state,
-// not user data worth preserving.
-func (b *TelegramBot) startBackupRoutine() {
-	if len(b.admins) == 0 {
-		return // nobody to back up to
-	}
-	go func() {
-		for {
-			time.Sleep(time.Until(nextDailyAt(time.Now(), backupHourDhaka, 0)))
-			b.performBackup()
-		}
-	}()
-}
-
-// performBackup marshals a snapshot of admin lock + user profiles and sends it as
-// a JSON document to every configured admin's DM. Errors are logged, never fatal.
-func (b *TelegramBot) performBackup() {
-	b.stateMu.Lock()
-	payload := b.stateFilePayloadLocked()
-	profileCount := 0
-	if b.globalProfile != nil {
-		profileCount = 1
-	}
-	blockedCount := len(b.blockedUserIDs) + len(b.blockedUsernames)
-	donorCount := len(b.donorUserIDs) + len(b.donorUsernames)
-	locked := b.adminLock
-	data, err := json.MarshalIndent(payload, "", "  ")
-	b.stateMu.Unlock()
-	if err != nil {
-		fmt.Println("backup: marshal failed:", err)
-		return
-	}
-
-	day := time.Now().In(dhakaZone).Format("2006-01-02")
-	name := fmt.Sprintf("karen-state-%s.json", day)
-
-	// sendDocumentFile streams from a path, so spill the snapshot to a temp file
-	// in the (bind-mounted) state dir and clean it up afterward.
-	tmp := filepath.Join(filepath.Dir(b.stateFile), ".backup-"+name)
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		fmt.Println("backup: write temp failed:", err)
-		return
-	}
-	defer os.Remove(tmp)
-
-	lockState := "off"
-	if locked {
-		lockState = "on"
-	}
-	header := fmt.Sprintf("🗄️ Daily backup — %d profile(s), %d banned, %d donor(s), admin-lock %s.", profileCount, blockedCount, donorCount, lockState)
-
-	for adminID := range b.admins {
-		_ = b.sendMessageWithReply(adminID, header, nil, 0)
-		if err := b.sendDocumentFile(adminID, tmp, name, 0, nil, ""); err != nil {
-			fmt.Printf("backup: send to %d failed: %v\n", adminID, err)
-		}
-	}
-}
-
-// =============================================================================
-// Artist rips (re-enabled): fan an artist out into Gofile-ZIP job(s)
+// Artist rips
 // =============================================================================
 
 // artistScope describes a rippable slice of an artist's catalog. apiPath is
@@ -1118,15 +260,10 @@ func artistScopeFor(key string) (artistScope, bool) {
 	return artistScope{}, false
 }
 
-// runArtistRipScoped enumerates one section of an artist's catalog (the whole
-// discography, full albums, singles/EPs, or music videos) and enqueues it as
-// Gofile delivery. Album sections always go out as ONE job (a single queue slot);
-// the user's ArtistZip pref picks per-release ZIPs (default) vs one combined ZIP.
-// Music videos are queued per item.
-//
-// Blocks on network (section enumeration) — call in a goroutine from the update
-// loop.
-func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac bool, quotaChargeID string) {
+// runArtistRipScoped enumerates one section of an artist's catalog and enqueues
+// it for 1-by-1 Telegram delivery. Music videos are queued per item.
+// Blocks on network — call in a goroutine from the update loop.
+func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac bool) {
 	if storefront == "" {
 		storefront = Config.Storefront
 	}
@@ -1137,7 +274,6 @@ func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefr
 
 	items, err := ampapi.ListArtistSection(storefront, artistID, scope.apiPath, b.searchLanguage(), b.appleToken)
 	if err != nil {
-		b.quotaRefund(quotaChargeID, 0) // never enqueued → return the slot
 		if isAppleRateLimitErr(err) {
 			b.sendAppleRateLimitNotice(chatID, replyToID)
 			return
@@ -1146,52 +282,37 @@ func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefr
 		return
 	}
 	if len(items) == 0 {
-		b.quotaRefund(quotaChargeID, 0)
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("No %s found for this artist.", scope.label), nil, replyToID)
 		return
 	}
 
 	if scope.isMV {
-		// MVs are queued as separate per-item jobs, not covered by this heavy charge —
-		// release the slot so a music-videos section doesn't burn the artist quota.
-		b.quotaRefund(quotaChargeID, 0)
 		b.runArtistMusicVideos(chatID, userID, storefront, items, replyToID)
 		return
 	}
 
-	// Always ONE job (one queue slot / board row / /stop) — never a per-release queue
-	// fan-out. Tracks stream 1-by-1 directly to Telegram across each release.
-	b.runArtistRip(chatID, userID, username, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, scope.label, quotaChargeID)
+	b.runArtistRip(chatID, userID, username, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, scope.label)
 }
 
-// runArtistMusicVideos queues each of an artist's music videos as a direct
-// Gofile delivery (per item).
+// runArtistMusicVideos queues each of an artist's music videos for Telegram delivery.
 func (b *TelegramBot) runArtistMusicVideos(chatID, userID int64, storefront string, items []ampapi.ArtistSectionItem, replyToID int) {
 	queued := 0
 	for _, mv := range items {
 		if mv.ID == "" {
 			continue
 		}
-		b.enqueueMvDownload(chatID, userID, storefront, mv.ID, replyToID, 0, transferModeMvGofile, false)
+		b.enqueueMvDownload(chatID, userID, storefront, mv.ID, replyToID, 0, transferModeMv, false)
 		queued++
 	}
-	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📺 Queued %d music video(s) (Gofile).", queued), nil, replyToID)
+	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📺 Queued %d music video(s).", queued), nil, replyToID)
 }
 
 // runArtistRip enqueues ONE download job that rips an artist's releases sequentially,
 // delivering each track 1-by-1 directly to Telegram and freeing disk as it goes.
-func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac bool, label string, quotaChargeID string) {
+func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac bool, label string) {
 	format := b.resolveFormat(chatID, forceFlac)
-	var (
-		sharedRS   *RipState
-		sharedCtx  context.Context
-		releasesOK int
-	)
-	total := len(albums)
-	ok := b.enqueueDownloadWithAfter(chatID, userID, username, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, false, func(ctx context.Context) error {
-		sharedCtx = ctx
+	ok := b.enqueueDownload(chatID, userID, username, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, false, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
-		sharedRS = rs
 		if forceAtmos {
 			if rs != nil {
 				rs.Atmos = true
@@ -1212,75 +333,15 @@ func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, a
 					return err
 				}
 			} else {
-				releasesOK++
 				rs.markReleaseDelivered()
 			}
 		}
 		return nil
-	}, func() {
-		b.finalizeHeavyQuota(quotaChargeID, sharedRS, sharedCtx, releasesOK > 0 || sharedRS.streamedTracks() > 0, total, true)
-	}, quotaChargeID, nil)
+	})
 	if !ok {
-		b.quotaRefund(quotaChargeID, 0) // never enqueued (queue full)
 		return
 	}
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → Telegram).", label, len(albums)), nil, replyToID)
-}
-
-// playlistSleeptimeThreshold is the track count above which a non-admin's
-// playlist rip is deferred to the sleeptime window (forced Gofile ZIP).
-const playlistSleeptimeThreshold = 100
-
-// routePlaylistNonAdmin fetches a playlist's track count and, if it exceeds the
-// threshold, schedules it for the sleeptime window; otherwise it runs the normal
-// delivery path. A count failure falls through to the normal path so a transient
-// API error never blocks the user. Blocking HTTP — call in a goroutine.
-func (b *TelegramBot) routePlaylistNonAdmin(chatID, userID int64, username, storefront, playlistID, link string, replyToID int, headlessMode string, forceAAC, forceAtmos, forceFlac, noCache bool) {
-	resp, err := ampapi.GetPlaylistResp(orStorefront(storefront), playlistID, b.searchLanguage(), b.appleToken)
-	if err != nil || resp == nil || len(resp.Data) == 0 {
-		if isAppleRateLimitErr(err) {
-			b.sendAppleRateLimitNotice(chatID, replyToID)
-			return
-		}
-		// Restriction mode fails closed: without the size we can't tell a small playlist
-		// from a large one, and large ones are donor-only.
-		if b.isRestrictedMember(userID, username) {
-			_ = b.sendMessageWithReply(chatID, "Couldn't check that playlist's size just now — please try again in a moment.", nil, replyToID)
-			return
-		}
-		b.dispatchPlaylistNormal(chatID, userID, username, playlistID, replyToID, headlessMode, forceAAC, forceAtmos, forceFlac, noCache)
-		return
-	}
-	if len(resp.Data[0].Relationships.Tracks.Data) > playlistSleeptimeThreshold {
-		if b.denyIfRestrictedMember(chatID, replyToID, userID, username, fmt.Sprintf("Playlists over %d tracks", playlistSleeptimeThreshold)) {
-			return
-		}
-		b.scheduleOrRun(&scheduledJob{
-			Kind:       "playlist",
-			ChatID:     chatID,
-			UserID:     userID,
-			Username:   username,
-			ReplyToID:  replyToID,
-			Link:       link,
-			Storefront: storefront,
-			ResourceID: playlistID,
-			ForceAAC:   forceAAC,
-			ForceAtmos: forceAtmos,
-			ForceFlac:  forceFlac,
-		})
-		return
-	}
-	b.dispatchPlaylistNormal(chatID, userID, username, playlistID, replyToID, headlessMode, forceAAC, forceAtmos, forceFlac, noCache)
-}
-
-// dispatchPlaylistNormal is the pre-existing playlist behavior: headless enqueue
-// when a delivery flag was given, otherwise the delivery-mode keyboard prompt.
-func (b *TelegramBot) dispatchPlaylistNormal(chatID, userID int64, username, playlistID string, replyToID int, headlessMode string, forceAAC, forceAtmos, forceFlac, noCache bool) {
-	if headlessMode != "" {
-		b.enqueuePlaylistDownload(chatID, playlistID, replyToID, 0, headlessMode, forceAAC, forceAtmos, forceFlac, noCache, userID, username, "")
-	} else {
-		b.queueDownloadPlaylistWithReply(chatID, userID, playlistID, replyToID, forceAAC, forceAtmos, forceFlac, noCache)
-	}
 }
 
 // =============================================================================
@@ -1288,13 +349,7 @@ func (b *TelegramBot) dispatchPlaylistNormal(chatID, userID int64, username, pla
 // song, music video), or a full categorized breakdown for an artist
 // =============================================================================
 
-// inlineTracklistMax is the cutoff for inlining the tracklist in the Telegram
-// message. At or below it the full list renders as a table in the card; above
-// it the list is published to a Telegraph page and the card just links it.
-const inlineTracklistMax = 40
-
-// countTracklistCap bounds inline rows in the fallback case (Telegraph publish
-// failed for a >inlineTracklistMax list) so the message can't blow past
+// countTracklistCap bounds inline rows so the message stays well under
 // Telegram's size limit. Extra tracks fold into an "…and N more" line.
 const countTracklistCap = 60
 
@@ -1416,15 +471,8 @@ type countCard struct {
 	qualityReports []*trackQualityReport
 	// seqNumbers numbers the tracklist by position (1…N) rather than by each
 	// track's source-album TrackNumber — correct for playlists, where album
-	// numbers repeat. tracklistURL, when set, is a Telegraph page holding the
-	// full list; the card links it instead of inlining the table.
-	seqNumbers   bool
-	tracklistURL string
-	// regionAvail{Rich,Plain} are the pre-formatted region-availability block (flag
-	// badges), folded into THIS card rather than sent as a separate message. The rich
-	// form is a collapsed <details> dropdown; the plain form is flat text. Empty = omit.
-	regionAvailRich  string
-	regionAvailPlain string
+	// numbers repeat.
+	seqNumbers bool
 }
 
 // richLines joins body lines with GFM hard breaks (two trailing spaces + a
@@ -1490,21 +538,12 @@ func (c countCard) render() (rich, plain string) {
 		richBody = append(richBody, "🌍 "+escapeRichMD(c.region))
 		plainBody = append(plainBody, "🌍 "+c.region)
 	}
-	// Full tracklist hosted on Telegraph (large lists). Link is intentionally NOT
-	// escaped so the Markdown link renders (and triggers Instant View).
-	if c.tracklistURL != "" {
-		richBody = append(richBody, fmt.Sprintf("📄 [Full tracklist · %d track(s)](%s)", len(c.tracks), c.tracklistURL))
-		plainBody = append(plainBody, fmt.Sprintf("📄 Full tracklist (%d tracks): %s", len(c.tracks), c.tracklistURL))
-	}
 	rb.WriteString(richLines(richBody))
 	rb.WriteString("\n")
 	pb.WriteString(strings.Join(plainBody, "\n"))
 	pb.WriteString("\n")
 
-	// Inline tracklist (only when not hosted on Telegraph). The track number is
-	// folded into the Track cell rather than a dedicated "#" column, which the
-	// Rich renderer pads wide for little benefit.
-	if c.tracklistURL == "" && len(c.tracks) > 0 {
+	if len(c.tracks) > 0 {
 		shown := c.tracks
 		extra := 0
 		if len(shown) > countTracklistCap {
@@ -1562,16 +601,6 @@ func (c countCard) render() (rich, plain string) {
 		fmt.Fprintf(&pb, "%s\n", strings.Join(foot, " · "))
 	}
 
-	// Region availability, folded into this one card (not a separate message). The rich
-	// form is a collapsed <details> dropdown; the plain fallback stays flat text. Flags
-	// + codes carry no Markdown specials, so each is appended raw on its track.
-	if c.regionAvailRich != "" {
-		fmt.Fprintf(&rb, "\n%s\n", c.regionAvailRich)
-	}
-	if c.regionAvailPlain != "" {
-		fmt.Fprintf(&pb, "\n%s\n", c.regionAvailPlain)
-	}
-
 	return rb.String(), strings.TrimRight(pb.String(), "\n")
 }
 
@@ -1613,69 +642,6 @@ func (b *TelegramBot) probeCardQuality(chatID int64, card *countCard, replyToID 
 		}
 	}
 	fmt.Printf("/check quality: %d/%d tracks had a manifest URL, %d returned quality\n", withURL, len(shown), got)
-}
-
-// publishTracklist renders the card's full tracklist to a Telegraph page (a
-// numbered list — Telegraph has no tables) and returns its URL. Per-track quality
-// is included for every track whose manifest probe succeeded; the rest show name +
-// duration only.
-func (b *TelegramBot) publishTracklist(c countCard) (string, error) {
-	lis := make([]interface{}, 0, len(c.tracks))
-	for i, t := range c.tracks {
-		parts := []string{t.Attributes.Name}
-		// On playlists the per-track artist varies, so include it; on a
-		// single-artist album it would just repeat the subtitle.
-		if c.seqNumbers && t.Attributes.ArtistName != "" && t.Attributes.ArtistName != c.subtitle {
-			parts = append(parts, t.Attributes.ArtistName)
-		}
-		line := strings.Join(parts, " — ")
-
-		var tail []string
-		if i < len(c.qualityReports) && c.qualityReports[i] != nil {
-			if q := qualityCell(c.qualityReports[i]); q != "" && q != "—" {
-				tail = append(tail, q)
-			}
-		}
-		if t.Attributes.PlayParams.ID == "" {
-			tail = append(tail, "unavailable")
-		}
-		tail = append(tail, shortDuration(t.Attributes.DurationInMillis))
-		line += " · " + strings.Join(tail, " · ")
-		lis = append(lis, tgEl("li", tgText(line)))
-	}
-
-	var content []interface{}
-	var intro []string
-	if c.subtitle != "" {
-		intro = append(intro, c.subtitle)
-	}
-	summary := fmt.Sprintf("%d track(s)", c.streamable)
-	if c.totalTracks > c.streamable {
-		summary = fmt.Sprintf("%d of %d track(s) streamable", c.streamable, c.totalTracks)
-	}
-	if c.duration > 0 {
-		summary += " · " + formatDuration(c.duration)
-	}
-	intro = append(intro, summary)
-	content = append(content, tgEl("p", tgText(strings.Join(intro, " · "))))
-	content = append(content, tgEl("ol", lis...))
-	if len(c.qualityReports) > 0 && len(c.qualityReports) < len(c.tracks) {
-		content = append(content, tgEl("p", tgText(fmt.Sprintf("Per-track quality probed for the first %d tracks.", len(c.qualityReports)))))
-	}
-
-	return telegraphCreatePage(c.title, c.subtitle, content)
-}
-
-// maybePublishTracklist sends the card's tracklist to Telegraph when it's larger
-// than the inline cap, setting tracklistURL on success. On failure it leaves the
-// URL empty so render falls back to a capped inline table.
-func (b *TelegramBot) maybePublishTracklist(card *countCard) {
-	if len(card.tracks) <= inlineTracklistMax {
-		return
-	}
-	if url, err := b.publishTracklist(*card); err == nil {
-		card.tracklistURL = url
-	}
 }
 
 // handleCount replies with the number of streamable tracks behind a link. Runs
@@ -1726,8 +692,6 @@ func (b *TelegramBot) handleCount(chatID int64, link string, replyToID int) {
 			tracks:      tracks,
 		}
 		b.probeCardQuality(chatID, &card, replyToID)
-		card.regionAvailRich, card.regionAvailPlain = regionAvailabilityBlock(albumID)
-		b.maybePublishTracklist(&card)
 		rich, plain := card.render()
 		_, _ = b.sendRichMessage(chatID, rich, plain, nil, replyToID)
 		return
@@ -1758,7 +722,6 @@ func (b *TelegramBot) handleCount(chatID int64, link string, replyToID int) {
 			seqNumbers:  true, // playlist: number by position, not source-album track #
 		}
 		b.probeCardQuality(chatID, &card, replyToID)
-		b.maybePublishTracklist(&card)
 		rich, plain := card.render()
 		_, _ = b.sendRichMessage(chatID, rich, plain, nil, replyToID)
 		return
@@ -1847,10 +810,6 @@ func (b *TelegramBot) countSong(chatID int64, storefront, songID, sfCode string,
 
 	rich := fmt.Sprintf("## 🎵 %s\n\n%s\n", escapeRichMD(a.Name), richLines(richBody))
 	plain := "🎵 " + a.Name + "\n" + strings.Join(plainBody, "\n")
-	if rRich, rPlain := regionAvailabilityBlock(songID); rRich != "" {
-		rich += "\n" + rRich + "\n"
-		plain += "\n" + rPlain
-	}
 	_, _ = b.sendRichMessage(chatID, rich, plain, nil, replyToID)
 }
 

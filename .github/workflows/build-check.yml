@@ -35,10 +35,10 @@ jobs:
         working-directory: bot
         run: go build ./...
 
-      - name: test collection delivery order
+      - name: run unit tests
         working-directory: bot
         # Named files avoid the Go test harness importing the module named "main".
-        run: go test -run '^TestCollectionDelivery' *.go
+        run: go test -run '^Test' *.go
 
       - name: validate bootstrap scripts
         run: bash -n setup.sh generate.sh do-login.sh do-token.sh

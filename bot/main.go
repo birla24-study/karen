@@ -129,16 +129,6 @@ func loadConfig() error {
 	if Config.MVAudioType == "" {
 		Config.MVAudioType = "aac"
 	}
-	// Task-concurrency lend thresholds. These are read directly (no fallback) by
-	// the scheduler, so default them here: an unset BorrowerMaxTracks (0) would make
-	// `count >= max` always true and silently disable all borrowing. Inert when
-	// task-concurrency is off.
-	if Config.LendHeadRemainingThreshold <= 0 {
-		Config.LendHeadRemainingThreshold = 50
-	}
-	if Config.BorrowerMaxTracks <= 0 {
-		Config.BorrowerMaxTracks = 30
-	}
 	if Config.CoverSize == "" {
 		Config.CoverSize = "5000x5000"
 	}
@@ -1725,7 +1715,6 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 		if !isInArray(selected, i) {
 			continue
 		}
-		rs.checkpointFlush(ctx, wg.Wait)
 		trackIdx := i - 1
 		wg.Add(1)
 		sem <- struct{}{}
@@ -2175,11 +2164,6 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 		if !isInArray(selected, i) {
 			continue
 		}
-		// If the rip has piled up more than the flush threshold on disk, drain the
-		// in-flight tracks, zip+upload them to Gofile, and delete them before
-		// launching more — so a huge album/discography never has to fit entirely on
-		// disk at once. No-op until the threshold is crossed.
-		rs.checkpointFlush(ctx, wg.Wait)
 		trackIdx := i - 1
 		wg.Add(1)
 		sem <- struct{}{}
@@ -2458,7 +2442,6 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		if !isInArray(selected, i) {
 			continue
 		}
-		rs.checkpointFlush(ctx, wg.Wait)
 		trackIdx := i - 1
 		wg.Add(1)
 		sem <- struct{}{}

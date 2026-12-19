@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // =============================================================================
@@ -46,9 +45,6 @@ var (
 	pfCoverDelivChoices = []pfChoice{
 		{"", "Default"}, {"photo", "Photo"}, {"document", "Document"},
 	}
-	pfTargetChoices = []pfChoice{
-		{"", "Default"}, {"telegram", "Direct"}, {"ask", "Ask"},
-	}
 	pfLanguageChoices = []pfChoice{
 		{"", "Default"}, {"en", "English"}, {"ja", "日本語"}, {"ko", "한국어"}, {"zh-Hans", "简体"}, {"zh-Hant", "繁體"},
 	}
@@ -72,10 +68,7 @@ func (b *TelegramBot) handleProfileCommand(chatID int64, userID int64, replyToID
 		return
 	}
 	prefs := b.getGlobalPrefs()
-	rich, plain := b.renderProfile("root", prefs, b.getStats(userID), b.isUserDonor(userID, ""))
-	tasks, maxTasks, artist, artistMax, playlist, playlistMax := b.userQuota(userID, "")
-	rich += quotaLineRich(tasks, maxTasks, artist, artistMax, playlist, playlistMax)
-	plain += quotaLinePlain(tasks, maxTasks, artist, artistMax, playlist, playlistMax)
+	rich, plain := b.renderProfile("root", prefs)
 	markup := b.profileMarkup("root", prefs)
 	res, err := b.sendRichMessage(chatID, rich, plain, markup, replyToID)
 	if err != nil || res.messageID == 0 {
@@ -87,94 +80,6 @@ func (b *TelegramBot) handleProfileCommand(chatID int64, userID int64, replyToID
 	}
 	b.profileOwners[profileKey(chatID, res.messageID)] = userID
 	b.profileMu.Unlock()
-}
-
-// userQuota returns a user's usage: concurrent pending tasks vs their cap (the
-// separate in-flight limit), plus today's PER-DAY heavy-rip tally per kind (artist
-// discographies / huge playlists) vs their donor-aware limit. The heavy-rip counts
-// come from the in-memory per-day quota (quota.go), which resets at 1 PM Dhaka.
-// Reads userTaskCount under queueMu, then quotaUsageFor (which takes quotaMu) — never
-// nested.
-func (b *TelegramBot) userQuota(userID int64, username string) (tasks, maxTasks, artist, artistMax, playlist, playlistMax int) {
-	donor := b.isUserDonor(userID, username)
-	b.queueMu.Lock()
-	tasks = b.userTaskCount[userID]
-	b.queueMu.Unlock()
-	maxTasks = 3
-	if donor {
-		maxTasks = 5
-	}
-	artist = b.quotaUsageFor(userID, "artist")
-	playlist = b.quotaUsageFor(userID, "playlist")
-	artistMax = b.ripLimit("artist", donor)
-	playlistMax = b.ripLimit("playlist", donor)
-	return
-}
-
-func quotaLineRich(tasks, maxTasks, artist, artistMax, playlist, playlistMax int) string {
-	return fmt.Sprintf("\n📊 **Quota**: tasks %d/%d in flight · today: artist %d/%s · huge-playlist %d/%s (resets 1 PM Dhaka)\n",
-		tasks, maxTasks, artist, limitLabel(artistMax), playlist, limitLabel(playlistMax))
-}
-
-func quotaLinePlain(tasks, maxTasks, artist, artistMax, playlist, playlistMax int) string {
-	return fmt.Sprintf("\n📊 Quota: tasks %d/%d in flight · today: artist %d/%s · huge-playlist %d/%s (resets 1 PM Dhaka)\n",
-		tasks, maxTasks, artist, limitLabel(artistMax), playlist, limitLabel(playlistMax))
-}
-
-// userIDByUsername resolves a @username to a user ID by scanning recorded stats
-// (Username is stamped on every command since this update). 0 if not found.
-func (b *TelegramBot) userIDByUsername(uname string) int64 {
-	uname = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(uname)), "@")
-	if uname == "" {
-		return 0
-	}
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	for id, s := range b.userStats {
-		if s != nil && strings.EqualFold(strings.TrimPrefix(s.Username, "@"), uname) {
-			return id
-		}
-	}
-	return 0
-}
-
-// handleAdminProfileView shows a read-only view of another user's saved profile,
-// lifetime usage stats, and current quota usage. Admin-only. Resolves a numeric ID
-// directly, or a @username from recorded stats (seen since this update).
-func (b *TelegramBot) handleAdminProfileView(chatID int64, ref string, replyToID int) {
-	id, uname := parseUserRef(ref)
-	if id == 0 && uname != "" {
-		id = b.userIDByUsername(uname)
-	}
-	if id == 0 {
-		_ = b.sendMessageWithReply(chatID, "Couldn't resolve that user. Use a numeric Telegram ID, or @username of someone who's used the bot since this update.", nil, replyToID)
-		return
-	}
-
-	prefs := b.getPrefs(id)
-	stats := b.getStats(id)
-	donor := b.isUserDonor(id, uname)
-	tasks, maxTasks, artist, artistMax, playlist, playlistMax := b.userQuota(id, uname)
-
-	ref = formatUserRef(id, uname)
-	var rb, pb strings.Builder
-	rb.WriteString("# 👤 Profile — " + escapeRichMD(ref) + "\n")
-	pb.WriteString("👤 Profile — " + ref + "\n")
-	if donor {
-		rb.WriteString("⭐ **Donor**\n")
-		pb.WriteString("⭐ Donor\n")
-	}
-	if stats.FirstSeenUnix == 0 {
-		rb.WriteString("_No recorded activity yet — showing defaults._\n")
-		pb.WriteString("No recorded activity yet — showing defaults.\n")
-	}
-	rb.WriteString(profileCompactRich(prefs))
-	rb.WriteString(usageBoxRich(stats))
-	rb.WriteString(quotaLineRich(tasks, maxTasks, artist, artistMax, playlist, playlistMax))
-	pb.WriteString(profileCompactPlain(prefs))
-	pb.WriteString(usageBoxPlain(stats))
-	pb.WriteString(quotaLinePlain(tasks, maxTasks, artist, artistMax, playlist, playlistMax))
-	_, _ = b.sendRichMessage(chatID, rb.String(), pb.String(), nil, replyToID)
 }
 
 // handleProfileCallback routes a "pf:*" callback: enforces ownership, mutates the
@@ -227,13 +132,13 @@ func (b *TelegramBot) handleProfileCallback(cb *CallbackQuery, data string, clic
 		delete(b.profileOwners, profileKey(chatID, messageID))
 		b.profileMu.Unlock()
 		prefs := b.getPrefs(clickerID)
-		rich, plain := b.renderProfile("done", prefs, b.getStats(clickerID), b.isUserDonor(clickerID, ""))
+		rich, plain := b.renderProfile("done", prefs)
 		_, _ = b.editMessageRich(chatID, messageID, rich, plain, nil)
 		return ""
 	}
 
 	prefs := b.getPrefs(clickerID)
-	rich, plain := b.renderProfile(panel, prefs, b.getStats(clickerID), b.isUserDonor(clickerID, ""))
+	rich, plain := b.renderProfile(panel, prefs)
 	markup := b.profileMarkup(panel, prefs)
 	_, _ = b.editMessageRich(chatID, messageID, rich, plain, markup)
 	return ""
@@ -252,7 +157,7 @@ func panelForField(parts []string) string {
 		return "lyrics"
 	case "cover_delivery":
 		return "artwork"
-	case "delivery_target", "language", "mv_max":
+	case "language", "mv_max":
 		return "delivery"
 	}
 	return "root"
@@ -286,8 +191,6 @@ func applyProfileSet(p *UserPrefs, field, value string) {
 		p.LyricProvider = toggleSame(p.LyricProvider, value)
 	case "cover_delivery":
 		p.CoverDelivery = toggleSame(p.CoverDelivery, value)
-	case "delivery_target":
-		p.DeliveryTarget = toggleSame(p.DeliveryTarget, value)
 	case "language":
 		p.Language = toggleSame(p.Language, value)
 	case "mv_max":
@@ -334,9 +237,8 @@ func togglePtr(b *bool) *bool {
 // Rendering
 // =============================================================================
 
-// renderProfile builds the rich Markdown and plain-text fallback for a panel. The
-// root card also carries the user's lifetime usage box (stats); sub-panels ignore it.
-func (b *TelegramBot) renderProfile(panel string, p UserPrefs, stats UserStats, donor bool) (rich, plain string) {
+// renderProfile builds the rich Markdown and plain-text fallback for a panel.
+func (b *TelegramBot) renderProfile(panel string, p UserPrefs) (rich, plain string) {
 	var rb, pb strings.Builder
 	switch panel {
 	case "done":
@@ -360,18 +262,10 @@ func (b *TelegramBot) renderProfile(panel string, p UserPrefs, stats UserStats, 
 	default: // root
 		rb.WriteString("# ⚙︎ Global rip profile\n")
 		rb.WriteString("Applies globally to all downloads. Tap a category to change it; unset values follow the bot defaults.\n")
-		if donor {
-			rb.WriteString("\n⭐ **Donor** — thanks for supporting!\n")
-		}
 		rb.WriteString(profileCompactRich(p))
-		rb.WriteString(usageBoxRich(stats))
 		pb.WriteString("⚙︎ Global rip profile\n")
 		pb.WriteString("Applies globally to all downloads. Tap a category to change it; unset values follow the bot defaults.\n")
-		if donor {
-			pb.WriteString("\n⭐ Donor — thanks for supporting!\n")
-		}
 		pb.WriteString(profileCompactPlain(p))
-		pb.WriteString(usageBoxPlain(stats))
 		return rb.String(), pb.String()
 	}
 }
@@ -424,45 +318,6 @@ func profileCompactPlain(p UserPrefs) string {
 	return b.String()
 }
 
-// usageBoxRich renders the user's lifetime usage tally as a compact table appended
-// under the root profile card. A brand-new user (all zeroes) still gets the box so
-// the layout is stable; FirstSeenUnix is 0 until their first command lands.
-func usageBoxRich(s UserStats) string {
-	var b strings.Builder
-	b.WriteString("\n## 📊 Your usage\n")
-	b.WriteString("| Activity | Count |\n|:---------|------:|\n")
-	fmt.Fprintf(&b, "| Commands | %d |\n", s.TotalCommands)
-	fmt.Fprintf(&b, "| Album rips | %d |\n", s.AlbumRips)
-	fmt.Fprintf(&b, "| Artist rips | %d |\n", s.ArtistRips)
-	fmt.Fprintf(&b, "| Playlist rips | %d |\n", s.PlaylistRips)
-	fmt.Fprintf(&b, "| Song rips | %d |\n", s.SongRips)
-	fmt.Fprintf(&b, "| Cancels | %d |\n", s.Cancels)
-	if s.FirstSeenUnix > 0 {
-		fmt.Fprintf(&b, "\n_First seen %s_\n", escapeRichMD(usageDate(s.FirstSeenUnix)))
-	}
-	return b.String()
-}
-
-func usageBoxPlain(s UserStats) string {
-	var b strings.Builder
-	b.WriteString("\n📊 Your usage\n")
-	fmt.Fprintf(&b, "Commands: %d\n", s.TotalCommands)
-	fmt.Fprintf(&b, "Album rips: %d\n", s.AlbumRips)
-	fmt.Fprintf(&b, "Artist rips: %d\n", s.ArtistRips)
-	fmt.Fprintf(&b, "Playlist rips: %d\n", s.PlaylistRips)
-	fmt.Fprintf(&b, "Song rips: %d\n", s.SongRips)
-	fmt.Fprintf(&b, "Cancels: %d\n", s.Cancels)
-	if s.FirstSeenUnix > 0 {
-		fmt.Fprintf(&b, "First seen %s\n", usageDate(s.FirstSeenUnix))
-	}
-	return b.String()
-}
-
-// usageDate formats a unix timestamp as a short Dhaka-local date for the usage box.
-func usageDate(unix int64) string {
-	return time.Unix(unix, 0).In(dhakaZone).Format("Jan 2, 2006")
-}
-
 type profileGroup struct {
 	icon string
 	line string
@@ -484,9 +339,6 @@ func profileGroups(p UserPrefs) []profileGroup {
 		{"📤", join(deliverySummaryRows(p))},
 	}
 }
-
-// Per-category summary row functions — the single source of truth for which
-// settings belong to each panel.
 
 func audioSummaryRows(p UserPrefs) [][2]string {
 	return [][2]string{
@@ -518,7 +370,6 @@ func artworkSummaryRows(p UserPrefs) [][2]string {
 
 func deliverySummaryRows(p UserPrefs) [][2]string {
 	return [][2]string{
-		{"Delivery target", choiceLabel(pfTargetChoices, p.DeliveryTarget)},
 		{"Lyric language", choiceLabel(pfLanguageChoices, p.Language)},
 		{"MV resolution", mvLabel(p.MVMax)},
 	}
@@ -602,8 +453,6 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 		)}
 	case "delivery":
 		return InlineKeyboardMarkup{InlineKeyboard: concatRows(
-			labelRow("Delivery target"),
-			choiceRows("delivery_target", pfTargetChoices, p.DeliveryTarget),
 			labelRow("Language"),
 			choiceRows("language", pfLanguageChoices, p.Language),
 			labelRow("MV resolution"),

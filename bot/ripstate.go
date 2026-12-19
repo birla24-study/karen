@@ -93,49 +93,13 @@ type RipState struct {
 	// progressFactory builds the per-track progress callback for the status board.
 	progressFactory func(track *task.Track) apputils.ProgressFunc
 
-	// --- mid-rip Gofile flush ("checkpoint") -------------------------------
-	// When a rip's not-yet-delivered files on disk exceed flushThreshold bytes,
-	// the launch loop drains in-flight tracks and calls flush() to zip+upload that
-	// chunk to Gofile, then deletes the source files to reclaim disk before
-	// continuing. This bounds peak disk use for huge rips (full discographies,
-	// hundred-track playlists) that would otherwise have to land entirely on disk
-	// before the single final ZIP. flush is nil and flushThreshold <= 0 on the
-	// CLI / single-track / disabled paths, where checkpointFlush is a no-op.
-	flushMu        sync.Mutex
-	flushThreshold int64
-	flushStageOnly bool // dump staging reclaims disk without delivering to the user
-	flush          func(ctx context.Context, paths []string, part int, label string) error
-	flushSeq       int        // chunks flushed so far (→ "Part N")
-	flushStart     int        // index into paths of the first not-yet-flushed file
-	measuredIdx    int        // paths[:measuredIdx] already summed into pendingBytes
-	pendingBytes   int64      // on-disk size of paths[flushStart:measuredIdx]
-	flushedAny     atomic.Bool
-	// flushName is a human label for this rip's Gofile ZIP parts (e.g. the artist
-	// name for a discography), set once at rip start. When set, flush/delivery names
-	// the zip after it instead of the collapsed download-folder basename ("ALAC").
-	// Guarded by flushMu.
-	flushName string
-
-	// dedup carries this rip's Gofile re-rip identity (see dedup.go) so each Gofile
-	// delivery can be recorded under the same content key the admission check used.
-	// nil when the rip isn't a dedup-tracked Gofile collection (single song, Telegram
-	// delivery, artwork, etc.), in which case recordGofileDelivery is a no-op.
-	dedup *gofileDedupInfo
-
-	// quotaOwnerCancel records that THIS rip was cancelled by its own requester
-	// (not an admin or a /restart). The per-day quota refund logic reads it to apply
-	// the user-only exemption: a user who bails after >50% of releases (or after a
-	// ~20 GB "Part" already went out) keeps the charge. Set by cancelTask before it
-	// cancels the context; read in the after() finalize closure. Default false →
-	// admin/restart/failure always refunds.
-	quotaOwnerCancel atomic.Bool
-
-	// Per-track 1-by-1 streaming delivery (for Telegram individual delivery).
+	// --- mid-rip Gofile flush removed; 1-by-1 streaming reclaims disk ---
 	streamMu      sync.Mutex
 	trackReadyFn  func(ctx context.Context, path string) bool
 	streamedCount int
 	streamedPaths map[string]bool
 	streamedMetas []AudioMeta
+	releasesDone  atomic.Int64
 }
 
 func newRipState() *RipState {
@@ -617,141 +581,22 @@ func (rs *RipState) snapshotPaths() []string {
 	return append([]string{}, rs.paths...)
 }
 
-// --- mid-rip Gofile flush --------------------------------------------------
-
-// setFlush enables mid-rip flushing: once accumulated on-disk bytes cross
-// threshold, the launch loops call checkpointFlush, which drains in-flight tracks
-// and invokes fn to deliver that chunk. A threshold <= 0 or nil fn leaves flushing
-// disabled. Set once by runDownload before the download begins; never called on a
-// nil receiver (CLI / single-track paths simply never enable it).
-func (rs *RipState) setFlush(threshold int64, fn func(ctx context.Context, paths []string, part int, label string) error) {
-	if rs == nil {
-		return
-	}
-	rs.flushMu.Lock()
-	rs.flushThreshold = threshold
-	rs.flush = fn
-	rs.flushStageOnly = false
-	rs.flushMu.Unlock()
-}
-
-func (rs *RipState) setStagingFlush(threshold int64, fn func(context.Context, []string, int, string) error) {
-	if rs == nil {
-		return
-	}
-	rs.flushMu.Lock()
-	rs.flushThreshold = threshold
-	rs.flush = fn
-	rs.flushStageOnly = true
-	rs.flushMu.Unlock()
-}
-
-// setFlushName records the human label used to name this rip's Gofile ZIP parts
-// (e.g. the artist name). No-op on a nil receiver or empty name.
-func (rs *RipState) setFlushName(name string) {
-	if rs == nil || name == "" {
-		return
-	}
-	rs.flushMu.Lock()
-	rs.flushName = name
-	rs.flushMu.Unlock()
-}
-
-// flushDisplayName returns the label set by setFlushName, or "" if none. Callers use
-// it to name flush/delivery zips after the content instead of the folder basename.
-func (rs *RipState) flushDisplayName() string {
-	if rs == nil {
-		return ""
-	}
-	rs.flushMu.Lock()
-	defer rs.flushMu.Unlock()
-	return rs.flushName
-}
-
-// flushedSomething reports whether at least one chunk was flushed mid-rip. When
-// true, runDownload forces the leftover remainder to Gofile too (the whole huge
-// rip arrives as a series of Gofile links). False on a nil receiver.
-func (rs *RipState) flushedSomething() bool {
-	if rs == nil {
-		return false
-	}
-	return rs.flushedAny.Load()
-}
-
-// deliveredReleases returns how many chunks this rip has flushed+delivered so far
-// (flushSeq). In per-release artist mode each released album increments it, so it
-// doubles as the delivered-release count for the quota >50% exemption; for other
-// rips it is the number of ~20 GB "Part N" valve flushes. 0 on a nil receiver.
-func (rs *RipState) deliveredReleases() int {
-	if rs == nil {
-		return 0
-	}
-	rs.flushMu.Lock()
-	defer rs.flushMu.Unlock()
-	if rs.flushStageOnly {
-		return 0
-	}
-	return rs.flushSeq
-}
-
-// setDedup records this rip's Gofile dedup identity (see dedup.go). No-op on a nil
-// receiver or nil info.
-func (rs *RipState) setDedup(info *gofileDedupInfo) {
-	if rs == nil || info == nil {
-		return
-	}
-	rs.dedup = info
-}
-
-// dedupInfo returns this rip's Gofile dedup identity, or nil if untracked / nil
-// receiver. recordGofileDelivery treats nil as "don't record".
-func (rs *RipState) dedupInfo() *gofileDedupInfo {
-	if rs == nil {
-		return nil
-	}
-	return rs.dedup
-}
-
-// markQuotaOwnerCancel flags that this rip was cancelled by its own requester (see
-// quotaOwnerCancel). No-op on a nil receiver.
-func (rs *RipState) markQuotaOwnerCancel() {
-	if rs != nil {
-		rs.quotaOwnerCancel.Store(true)
-	}
-}
-
-// quotaCancelledByOwner reports whether the requester (not an admin / restart)
-// cancelled this rip. False on a nil receiver.
-func (rs *RipState) quotaCancelledByOwner() bool {
-	return rs != nil && rs.quotaOwnerCancel.Load()
-}
-
-// remainderPaths returns the files not yet delivered by a mid-rip flush — i.e. the
-// tail accumulated since the last checkpoint. With no flushing it is every path, so
-// behavior is identical to snapshotPaths. A nil receiver falls back to the package
-// globals (CLI / flag-off), where flushing never runs.
+// remainderPaths returns the files not yet delivered by 1-by-1 streaming.
 func (rs *RipState) remainderPaths() []string {
 	if rs == nil {
 		lastPathsMu.Lock()
 		defer lastPathsMu.Unlock()
 		return append([]string{}, lastDownloadedPaths...)
 	}
-	// Lock order is always flushMu → pathsMu; never hold both here.
-	rs.flushMu.Lock()
-	start := rs.flushStart
-	rs.flushMu.Unlock()
 	rs.pathsMu.Lock()
 	defer rs.pathsMu.Unlock()
-	if start < 0 || start > len(rs.paths) {
-		start = 0
-	}
 	rs.streamMu.Lock()
 	defer rs.streamMu.Unlock()
 	if len(rs.streamedPaths) == 0 {
-		return append([]string{}, rs.paths[start:]...)
+		return append([]string{}, rs.paths...)
 	}
 	var out []string
-	for _, p := range rs.paths[start:] {
+	for _, p := range rs.paths {
 		if !rs.streamedPaths[p] {
 			out = append(out, p)
 		}
@@ -760,14 +605,9 @@ func (rs *RipState) remainderPaths() []string {
 }
 
 func (rs *RipState) markReleaseDelivered() {
-	if rs == nil {
-		return
+	if rs != nil {
+		rs.releasesDone.Add(1)
 	}
-	rs.flushMu.Lock()
-	if !rs.flushStageOnly {
-		rs.flushSeq++
-	}
-	rs.flushMu.Unlock()
 }
 
 func (rs *RipState) setTrackHandler(fn func(ctx context.Context, path string) bool) {
@@ -855,160 +695,7 @@ func (rs *RipState) streamTrack(ctx context.Context, path string) bool {
 	return ok
 }
 
-// checkpointFlush is called at the top of each track-launch loop iteration. It is
-// cheap on the common path: it sums only the files added since the last call into a
-// running total and returns once that total is below the threshold. When the
-// threshold is crossed it calls drain (the loop's wg.Wait) so every in-flight track
-// finishes — guaranteeing no half-written file is zipped — then zips+uploads the
-// chunk via the injected flush callback, deletes those source files to reclaim
-// disk, and advances the cursor so the files are neither re-delivered nor
-// re-counted. No-op when flushing is disabled, on a nil receiver, or after ctx is
-// cancelled. On flush failure the files are kept (they roll into the final
-// delivery) and pendingBytes is reset so the next threshold's worth retries.
-func (rs *RipState) checkpointFlush(ctx context.Context, drain func()) {
-	if rs == nil {
-		return
-	}
-	rs.flushMu.Lock()
-	if rs.flush == nil || rs.flushThreshold <= 0 {
-		rs.flushMu.Unlock()
-		return
-	}
-	if ctx != nil && ctx.Err() != nil {
-		rs.flushMu.Unlock()
-		return
-	}
-
-	rs.measurePendingLocked()
-	if rs.pendingBytes < rs.flushThreshold {
-		rs.flushMu.Unlock()
-		return
-	}
-
-	// Over threshold: let in-flight downloads finish, then re-measure the files
-	// that completed during the drain so the chunk captures them too.
-	if drain != nil {
-		rs.flushMu.Unlock()
-		drain()
-		rs.flushMu.Lock()
-		// flush may have been cleared concurrently (defensive).
-		if rs.flush == nil {
-			rs.flushMu.Unlock()
-			return
-		}
-		rs.measurePendingLocked()
-	}
-
-	rs.pathsMu.Lock()
-	chunk := append([]string{}, rs.paths[rs.flushStart:]...)
-	chunkEnd := len(rs.paths)
-	rs.pathsMu.Unlock()
-
-	if len(chunk) == 0 {
-		rs.pendingBytes = 0
-		rs.flushMu.Unlock()
-		return
-	}
-
-	part := rs.flushSeq + 1
-	fn := rs.flush
-	rs.flushMu.Unlock()
-
-	// Empty label → flushChunkToGofile uses its "Part N" naming (the byte-threshold
-	// valve). Release-boundary flushes pass an album name instead.
-	err := fn(ctx, chunk, part, "")
-
-	rs.flushMu.Lock()
-	if err != nil {
-		fmt.Printf("mid-rip flush (part %d) failed, keeping files for final delivery: %v\n", part, err)
-		rs.pendingBytes = 0
-		rs.flushMu.Unlock()
-		return
-	}
-	// Delivered: drop the source files to reclaim disk, then advance cursors.
-	rs.removeFlushedFiles(chunk)
-	rs.flushSeq = part
-	rs.flushStart = chunkEnd
-	rs.measuredIdx = chunkEnd
-	rs.pendingBytes = 0
-	if !rs.flushStageOnly {
-		rs.flushedAny.Store(true)
-	}
-	rs.flushMu.Unlock()
-}
-
-// flushReleaseBoundary delivers everything accumulated since the last checkpoint as
-// one labeled chunk, regardless of the byte threshold — used to ship each artist
-// release as its own ZIP the moment its rip finishes. The caller must ensure the
-// release's tracks are already on disk (ripAlbum returns synchronously), so unlike
-// checkpointFlush there is no in-flight drain. It shares flushStart with the 20 GB
-// valve, so the two never double-deliver a file; if the valve already flushed part
-// of this release mid-rip, only the tail since then is shipped here. No-op when
-// flushing was never enabled, the receiver is nil, ctx is cancelled, or nothing new
-// accumulated. On flush failure the files are kept (they roll into the final
-// remainder delivery) and the error is returned for logging.
-func (rs *RipState) flushReleaseBoundary(ctx context.Context, label string) error {
-	if rs == nil {
-		return nil
-	}
-	rs.flushMu.Lock()
-	if rs.flush == nil {
-		rs.flushMu.Unlock()
-		return nil
-	}
-	if ctx != nil && ctx.Err() != nil {
-		rs.flushMu.Unlock()
-		return ctx.Err()
-	}
-	rs.pathsMu.Lock()
-	start := rs.flushStart
-	if start < 0 || start > len(rs.paths) {
-		start = 0
-	}
-	chunk := append([]string{}, rs.paths[start:]...)
-	chunkEnd := len(rs.paths)
-	rs.pathsMu.Unlock()
-	if len(chunk) == 0 {
-		rs.flushMu.Unlock()
-		return nil
-	}
-	part := rs.flushSeq + 1
-	fn := rs.flush
-	rs.flushMu.Unlock()
-
-	if err := fn(ctx, chunk, part, label); err != nil {
-		return err
-	}
-
-	rs.flushMu.Lock()
-	rs.removeFlushedFiles(chunk)
-	rs.flushSeq = part
-	rs.flushStart = chunkEnd
-	rs.measuredIdx = chunkEnd
-	rs.pendingBytes = 0
-	if !rs.flushStageOnly {
-		rs.flushedAny.Store(true)
-	}
-	rs.flushMu.Unlock()
-	return nil
-}
-
-// measurePendingLocked sums the on-disk size of paths added since the last
-// measurement into pendingBytes, advancing measuredIdx. Caller holds flushMu.
-func (rs *RipState) measurePendingLocked() {
-	rs.pathsMu.Lock()
-	defer rs.pathsMu.Unlock()
-	if rs.measuredIdx < rs.flushStart {
-		rs.measuredIdx = rs.flushStart
-	}
-	for ; rs.measuredIdx < len(rs.paths); rs.measuredIdx++ {
-		if info, err := os.Stat(rs.paths[rs.measuredIdx]); err == nil && !info.IsDir() {
-			rs.pendingBytes += info.Size()
-		}
-	}
-}
-
-// removeFlushedFiles deletes the source files of a chunk this rip just delivered
+// removeFlushedFiles deletes delivered source files and prunes empty directories
 // and prunes any album directories left empty, reclaiming the disk the whole
 // feature exists for. It releases this rip's in-use ref on each file first and
 // only unlinks once no *other* concurrent rip still needs the (shared, content-

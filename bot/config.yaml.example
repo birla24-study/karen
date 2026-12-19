@@ -67,25 +67,12 @@ telegram-max-file-mb: 50          # Max file size to send
 telegram-download-folder: ""      # Optional override for downloads
 telegram-cache-file: ""           # Optional cache file for Telegram file_id reuse
 telegram-download-max-gb: 3        # Cleanup threshold for Telegram download folder
-rip-flush-threshold-gb: 20         # Mid-rip: once accumulated files exceed this, zip+Gofile that chunk and free disk (0=default 20, negative=disable)
 telegram-request-timeout-seconds: 3600 # Telegram API request timeout, including large uploads
 # MTProto settings (required for direct Telegram upload of files >50MB, up to 2GB)
 telegram-api-id: 0            # Get from https://my.telegram.org/apps
 telegram-api-hash: ""         # Get from https://my.telegram.org/apps
-gofile-token: "YOUR_GOFILE_TOKEN_HERE"
 media-user-token: "your_media_user_token" # Apple Music API token (required for lyrics, stations; get from browser devtools)
 # wrapper-manager v2 HTTP gateway (all Apple accounts live behind this service)
 wrapper-manager-url: "karen-wrapper-manager:8080"
 # Temari native library copied into the production bot image
 temari-library-path: "/usr/local/lib/libtemari.so"
-# Task concurrency: run two queued rips at once. A "head" task downloads with the
-# full wrapper pool; while it runs, ONE eligible queued Gofile task may "borrow" a
-# few wrappers. A finished rip's upload runs detached so the next download starts
-# right away. Off = strictly serial, one task at a time (unchanged default behavior).
-task-concurrency: false
-# A borrower may take wrappers only while the head still has more than this many
-# tracks left to download (so lending stops as the head winds down). Default 50.
-lend-head-remaining-threshold: 50
-# Only a queued Gofile task with fewer than this many total tracks may borrow
-# (small tasks lend 1 wrapper, larger ones up to 2). Default 30.
-borrower-max-tracks: 30

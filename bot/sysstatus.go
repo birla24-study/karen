@@ -101,21 +101,6 @@ func (b *TelegramBot) handleSysStatus(chatID int64, replyToID int) {
 		add("**💾 Root** (/) · "+rootVal, "💾 Root (/): "+rootVal)
 	}
 
-	// Bandwidth: cumulative UL/DL since tracking began, for the VPS quota. These
-	// are accumulated across deploys (see bandwidth.go), unlike the raw counters.
-	// Scope is the bot container's own interface: media download + Telegram upload,
-	// i.e. nearly all real traffic. The wrappers' FairPlay license/auth handshakes
-	// with Apple (kilobytes per track) go out their own netns and aren't counted,
-	// so this is a close floor on the billed total, not the exact host figure.
-	bwSince := ""
-	if b.bandwidth != nil {
-		down, up, since := b.bandwidth.totals()
-		bwVal := fmt.Sprintf("↓ %s · ↑ %s · Σ %s",
-			formatBytes(int64(down)), formatBytes(int64(up)), formatBytes(int64(down+up)))
-		add("**📊 Bandwidth** · "+bwVal, "📊 Bandwidth (bot): "+bwVal)
-		bwSince = since.In(dhakaZone).Format("2006-01-02")
-	}
-
 	// Speed test (download + upload). Slowest part — done last.
 	down, up := runSpeedTest()
 	switch {
@@ -131,9 +116,6 @@ func (b *TelegramBot) handleSysStatus(chatID int64, replyToID int) {
 
 	now := time.Now().In(dhakaZone).Format("2006-01-02 15:04")
 	footer := "🕒 " + now + " Dhaka"
-	if bwSince != "" {
-		footer += " · bandwidth since " + bwSince + " · excl. wrapper license"
-	}
 
 	// Rich card: H2 header, the metric lines as hard-broken body, a blockquote footer.
 	var rb strings.Builder
