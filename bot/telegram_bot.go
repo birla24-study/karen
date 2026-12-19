@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	cryptorand "crypto/rand"
@@ -48,21 +47,15 @@ const (
 )
 
 const (
-	telegramFormatAlac   = "alac"
-	telegramFormatFlac   = "flac"
-	transferModeOneByOne = "one" // deprecated alias
-	transferModeZip      = "zip" // deprecated alias
+	telegramFormatAlac = "alac"
+	telegramFormatFlac = "flac"
 	// transferModeCancel is a sentinel set when the user hits the inline "Cancel"
-	// button on the delivery-mode picker. The transfer-mode switch in
-	// runTransfer then short-circuits to a "Download cancelled." edit and returns
-	// without enqueueing anything.
+	// button on the delivery-mode picker.
 	transferModeCancel = "cancel"
 
 	transferModeTelegramIndividual = "tg_individual"
-	transferModeTelegramZip        = "tg_zip"
-	transferModeGofileZip          = "gofile_zip"
 	transferModeMv                 = "mv"        // music video → native Telegram video
-	transferModeMvGofile           = "mv_gofile" // music video → Gofile direct (no zip
+	transferModeMvGofile           = "mv_gofile" // music video → Gofile direct (no zip)
 	transferModeArt                = "art"       // artwork (cover + motion) → Telegram photo/video
 )
 
@@ -1089,89 +1082,13 @@ func (b *TelegramBot) startTask(req *downloadRequest, borrower bool, budget int)
 	return done
 }
 
-// tryLendToBorrower checks the lend rules and, if met, promotes the front queued
-// task to the single sticky borrower slot. Rules (all required):
-//   - the borrow slot is free (non-preemptive: a held slot is never reassigned),
-//   - the head is a Telegram delivery whose remaining tracks exceed the threshold,
-//   - the front queued task is a Gofile rip whose total tracks are under the max.
-//
-// The lend amount k scales with the borrower's size (small → 1, larger → 2).
-func (b *TelegramBot) tryLendToBorrower() {
-	b.queueMu.Lock()
-	if b.schedBorrowReq != nil { // slot occupied — non-preemptive
-		b.queueMu.Unlock()
-		return
-	}
-	headRip := b.schedHeadRip
-	headMode := b.schedHeadMode
-	// Peek the front of the queue via the display mirror, which tracks the channel
-	// order in lockstep. We only consume it from the channel once it qualifies.
-	var cand *downloadRequest
-	if len(b.queuedReqs) > 0 {
-		cand = b.queuedReqs[0]
-	}
-	b.queueMu.Unlock()
+// tryLendToBorrower is retained as a no-op since all audio rips deliver
+// 1-by-1 directly to Telegram sequentially (ZIP borrower mode was removed).
+func (b *TelegramBot) tryLendToBorrower() {}
 
-	if headRip == nil || cand == nil {
-		return
-	}
-	if !isTelegramDeliveryMode(headMode) || headRip.remainingTracks() <= Config.LendHeadRemainingThreshold {
-		return
-	}
-	if cand.transferMode != transferModeGofileZip {
-		return // borrower must be a Gofile rip; don't skip ahead of it for head order
-	}
-	// Track count, cached on the request so an ineligible front isn't re-fetched
-	// every tick.
-	count := cand.peekedTracks
-	if count == 0 {
-		if c, ok := b.peekTrackCount(cand); ok {
-			count = c
-		} else {
-			count = -1
-		}
-		cand.peekedTracks = count
-	}
-	if count <= 0 || count >= Config.BorrowerMaxTracks {
-		return
-	}
-	k := 1
-	if count > Config.BorrowerMaxTracks/2 {
-		k = 2
-	}
-
-	// Qualified — consume the candidate from the channel under the lock (so we
-	// don't race /stop's queue drain), re-validating that the slot is still free
-	// and cand is still the front, then launch it as the borrower.
-	b.queueMu.Lock()
-	if b.schedBorrowReq != nil || len(b.queuedReqs) == 0 || b.queuedReqs[0].taskID != cand.taskID {
-		b.queueMu.Unlock()
-		return
-	}
-	var got *downloadRequest
-	select {
-	case got = <-b.downloadQueue:
-	default:
-		b.queueMu.Unlock()
-		return
-	}
-	if got.taskID != cand.taskID {
-		// Ordering drifted (should not happen with a single consumer); put it back
-		// and bail rather than borrow the wrong task.
-		b.downloadQueue <- got
-		b.queueMu.Unlock()
-		return
-	}
-	b.queueMu.Unlock()
-	fmt.Printf("task-concurrency: lending %d wrapper(s) to borrower %s (%d tracks); head %s has %d tracks remaining\n",
-		k, got.taskID, count, headMode, headRip.remainingTracks())
-	b.startTask(got, true, k)
-}
-
-// isTelegramDeliveryMode reports whether mode delivers tracks as Telegram audio
-// (individual or zip) — the only head modes eligible to lend pool to a borrower.
+// isTelegramDeliveryMode reports whether mode delivers tracks as Telegram audio.
 func isTelegramDeliveryMode(mode string) bool {
-	return mode == transferModeTelegramIndividual || mode == transferModeTelegramZip
+	return mode == transferModeTelegramIndividual
 }
 
 // peekTrackCount returns the number of tracks a queued album/playlist rip will
@@ -1244,14 +1161,6 @@ func (b *TelegramBot) cacheKey(trackID, format string, compressed bool) string {
 		normalized = telegramFormatFlac
 	}
 	return fmt.Sprintf("%s|%s|%t", trackID, normalized, compressed)
-}
-
-func (b *TelegramBot) albumZipCacheKey(albumID, format string) string {
-	normalized := normalizeTelegramFormat(format)
-	if normalized == "" {
-		normalized = defaultTelegramFormat
-	}
-	return fmt.Sprintf("album:%s|%s|zip", albumID, normalized)
 }
 
 func (b *TelegramBot) loadCache() {
@@ -1885,7 +1794,7 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 			return
 		}
 		if len(args) == 0 {
-			_ = b.sendMessageWithReply(chatID, "Usage: /dl <apple-music-link> [-aac|-atmos] [-flac] [-art] [-nc] [-tgu|-tgz|-go]", nil, replyToID)
+			_ = b.sendMessageWithReply(chatID, "Usage: /dl <apple-music-link> [-aac|-atmos] [-flac] [-art] [-nc]", nil, replyToID)
 			return
 		}
 
@@ -1894,10 +1803,11 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 		forceFlac := false
 		forceArt := false
 		forceNoCache := false
-		headlessMode := "" // -tgu / -tgz / -go: skip delivery keyboard
+		headlessMode := ""
+		mvGofileFlag := false
 		var links []string
 		for _, arg := range args {
-			switch arg {
+			switch strings.ToLower(arg) {
 			case "-aac", "aac":
 				forceAAC = true
 			case "-atmos", "atmos":
@@ -1908,12 +1818,11 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 				forceArt = true
 			case "-nc", "nc":
 				forceNoCache = true
-			case "-tgu", "tgu":
+			case "-tgu", "tgu", "-tgz", "tgz":
 				headlessMode = transferModeTelegramIndividual
-			case "-tgz", "tgz":
-				headlessMode = transferModeTelegramZip
 			case "-go", "go":
-				headlessMode = transferModeGofileZip
+				headlessMode = transferModeTelegramIndividual
+				mvGofileFlag = true
 			default:
 				links = append(links, arg)
 			}
@@ -1921,9 +1830,7 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 
 		// Seed unset choices from the global admin profile so /dl runs zero-prompt.
 		// Explicit command flags ALWAYS win — this only fills what the user left
-		// blank, and never mutates the stored profile (one-off override). Codec maps
-		// to the force-flags; a concrete delivery target fills headlessMode, which
-		// already bypasses the transfer-mode prompt for every link type below.
+		// blank, and never mutates the stored profile (one-off override).
 		forceAAC, forceAtmos, forceFlac, headlessMode = b.applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac, headlessMode)
 
 		// Bulk: two or more links in one command. Each becomes its own queue task,
@@ -1951,8 +1858,12 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 		// Music video URLs are distinct from song/album/playlist; check first.
 		mvStorefront, mvID := checkUrlMv(link)
 		if mvID != "" {
-			if headlessMode != "" {
-				b.queueDownloadMvHeadless(chatID, userID, mvStorefront, mvID, replyToID, headlessMode, forceNoCache)
+			if mvGofileFlag {
+				b.queueDownloadMvHeadless(chatID, userID, mvStorefront, mvID, replyToID, transferModeMvGofile, forceNoCache)
+			} else if b.getGlobalPrefs().DeliveryTarget == "ask" {
+				b.queueDownloadMvWithReply(chatID, mvStorefront, mvID, replyToID, userID, forceNoCache)
+			} else if headlessMode != "" {
+				b.queueDownloadMvHeadless(chatID, userID, mvStorefront, mvID, replyToID, transferModeMv, forceNoCache)
 			} else {
 				b.queueDownloadMvWithReply(chatID, mvStorefront, mvID, replyToID, userID, forceNoCache)
 			}
@@ -2332,7 +2243,7 @@ func (b *TelegramBot) searchLanguage() string {
 }
 
 func (b *TelegramBot) applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac bool, headlessMode string) (bool, bool, bool, string) {
-	if b == nil || !b.hasGlobalPrefs() {
+	if b == nil {
 		return forceAAC, forceAtmos, forceFlac, headlessMode
 	}
 	prefs := b.getGlobalPrefs()
@@ -2346,15 +2257,8 @@ func (b *TelegramBot) applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac
 			forceFlac = true
 		}
 	}
-	if headlessMode == "" {
-		switch prefs.DeliveryTarget {
-		case "telegram":
-			headlessMode = transferModeTelegramIndividual
-		case "telegram_zip":
-			headlessMode = transferModeTelegramZip
-		case "gofile":
-			headlessMode = transferModeGofileZip
-		}
+	if headlessMode == "" && prefs.DeliveryTarget != "ask" {
+		headlessMode = transferModeTelegramIndividual
 	}
 	return forceAAC, forceAtmos, forceFlac, headlessMode
 }
@@ -2423,10 +2327,6 @@ func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int, c
 	case "album", "artist_album":
 		forceAAC, forceAtmos, forceFlac, headlessMode := b.applyGlobalProfileDefaults(false, false, false, "")
 		if headlessMode != "" {
-			format := b.resolveFormat(chatID, forceFlac)
-			if headlessMode == transferModeGofileZip && !forceAAC && !forceAtmos && b.trySendCachedAlbumZipQuota(chatID, selected.ID, replyToID, format, owner, "") {
-				break
-			}
 			b.enqueueAlbumDownload(chatID, selected.ID, replyToID, 0, headlessMode, forceAAC, forceAtmos, forceFlac, false, owner, "")
 		} else {
 			b.queueDownloadAlbumWithReply(chatID, owner, selected.ID, replyToID, forceAAC, forceAtmos, forceFlac, false)
@@ -2493,17 +2393,13 @@ func (b *TelegramBot) handleTransferMode(chatID int64, messageID int, mode strin
 	case transferModeCancel:
 		_ = b.editMessageText(chatID, messageID, "Download cancelled.", nil)
 		return ""
-	case transferModeOneByOne:
-		mode = transferModeTelegramIndividual
-	case transferModeZip:
-		mode = transferModeGofileZip
 	}
 
 	// Bulk /dl: this one prompt resolves the delivery mode for the whole batch.
 	if len(pending.Bulk) > 0 {
 		fl := dlFlags{aac: pending.ForceAAC, atmos: pending.ForceAtmos, flac: pending.ForceFlac, noCache: pending.NoCache}
 		for _, it := range pending.Bulk {
-			b.enqueueBulkItem(it, mode, fl, chatID, userID, username, replyToID)
+			b.enqueueBulkItem(it, transferModeTelegramIndividual, fl, chatID, userID, username, replyToID)
 		}
 		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("📦 Queuing %d link(s)…", len(pending.Bulk)), nil)
 		return ""
@@ -2524,13 +2420,14 @@ func (b *TelegramBot) handleTransferMode(chatID int64, messageID int, mode strin
 
 	if pending.MvID != "" {
 		mvMode := transferModeMv
-		if mode == transferModeGofileZip {
+		if mode == transferModeMvGofile {
 			mvMode = transferModeMvGofile
 		}
 		b.enqueueMvDownload(chatID, userID, pending.MvStorefront, pending.MvID, replyToID, messageID, mvMode, pending.NoCache)
 		return ""
 	}
 
+	mode = transferModeTelegramIndividual
 	if pending.Single && pending.SongID != "" {
 		b.enqueueDownload(chatID, userID, username, replyToID, messageID, true, b.resolveFormat(chatID, pending.ForceFlac), mode, "", pending.NoCache, func(ctx context.Context) error {
 			// Honor -atmos for single songs too. ripSong → ripAlbum reads the codec
@@ -2550,15 +2447,6 @@ func (b *TelegramBot) handleTransferMode(chatID int64, messageID int, mode strin
 	} else if pending.StationID != "" {
 		b.enqueueStationDownload(chatID, pending.StationID, replyToID, messageID, mode, pending.ForceAAC, pending.ForceAtmos, pending.ForceFlac, pending.NoCache, userID, username)
 	} else if pending.AlbumID != "" {
-		format := b.resolveFormat(chatID, pending.ForceFlac)
-		if mode == transferModeGofileZip && !pending.NoCache && !pending.ForceAAC && !pending.ForceAtmos {
-			// JSON-cache zip short-circuit. The catalog deliberately does not cache
-			// zips (see deliverTelegramZip) — track-level caching covers individual
-			// delivery instead.
-			if b.trySendCachedAlbumZipQuota(chatID, pending.AlbumID, replyToID, format, userID, username) {
-				return ""
-			}
-		}
 		b.enqueueAlbumDownload(chatID, pending.AlbumID, replyToID, messageID, mode, pending.ForceAAC, pending.ForceAtmos, pending.ForceFlac, pending.NoCache, userID, username)
 	}
 	return ""
@@ -2689,7 +2577,7 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 		}
 		_ = b.editInlineMessageText(inlineMessageID, "Download failed. Please check bot logs or cache chat permissions.")
 	}
-	ok := b.enqueueDownloadWithAfter(uploadChatID, 0, "", 0, 0, true, format, transferModeOneByOne, "", false, func(ctx context.Context) error {
+	ok := b.enqueueDownloadWithAfter(uploadChatID, 0, "", 0, 0, true, format, transferModeTelegramIndividual, "", false, func(ctx context.Context) error {
 		if forceAtmos {
 			if rs := ripStateFrom(ctx); rs != nil {
 				rs.Atmos = true
@@ -2757,7 +2645,7 @@ func (b *TelegramBot) queueDownloadMvHeadless(chatID int64, userID int64, storef
 		storefront = Config.Storefront
 	}
 	mvMode := transferModeMv
-	if headlessMode == transferModeGofileZip {
+	if headlessMode == transferModeMvGofile {
 		mvMode = transferModeMvGofile
 	}
 	b.enqueueMvDownload(chatID, userID, storefront, mvID, replyToID, 0, mvMode, noCache)
@@ -2827,18 +2715,12 @@ func (b *TelegramBot) enqueueBulkItem(item bulkItem, mode string, fl dlFlags, ch
 		}
 	case "album":
 		b.bumpStats(userID, func(s *UserStats) { s.AlbumRips++ })
-		format := b.resolveFormat(chatID, fl.flac)
-		// JSON-cache zip short-circuit only; the catalog does not cache zips.
-		if mode == transferModeGofileZip && !fl.noCache && !fl.aac && !fl.atmos &&
-			b.trySendCachedAlbumZipQuota(chatID, item.id, replyToID, format, userID, username) {
-			return
-		}
 		b.enqueueAlbumDownload(chatID, item.id, replyToID, 0, mode, fl.aac, fl.atmos, fl.flac, fl.noCache, userID, username)
 	case "station":
 		b.enqueueStationDownload(chatID, item.id, replyToID, 0, mode, fl.aac, fl.atmos, fl.flac, fl.noCache, userID, username)
 	case "mv":
 		mvMode := transferModeMv
-		if mode == transferModeGofileZip {
+		if mode == transferModeMvGofile {
 			mvMode = transferModeMvGofile
 		}
 		b.enqueueMvDownload(chatID, userID, item.storefront, item.id, replyToID, 0, mvMode, fl.noCache)
@@ -2921,8 +2803,7 @@ func (b *TelegramBot) handleBulkDl(chatID, userID int64, username string, links 
 			b.enqueueBulkItem(it, headlessMode, fl, chatID, userID, username, replyToID)
 		}
 	} else {
-		mtprotoReady := b.mtproto != nil && b.mtproto.IsReady()
-		messageID, err := b.sendMessageWithReplyReturn(chatID, fmt.Sprintf("Choose transfer method for all %d link(s):", len(accepted)), buildTransferKeyboard(mtprotoReady), replyToID)
+		messageID, err := b.sendMessageWithReplyReturn(chatID, fmt.Sprintf("Choose transfer method for all %d link(s):", len(accepted)), buildTransferKeyboard(), replyToID)
 		if err != nil {
 			return
 		}
@@ -3067,8 +2948,7 @@ func (b *TelegramBot) startArtistScope(sel *pendingArtistSel, section string) {
 }
 
 func (b *TelegramBot) promptTransferMode(chatID int64, userID int64, albumID string, songID string, playlistID string, stationID string, replyToID int, single bool, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
-	mtprotoReady := b.mtproto != nil && b.mtproto.IsReady()
-	messageID, err := b.sendMessageWithReplyReturn(chatID, "Choose transfer method:", buildTransferKeyboard(mtprotoReady), replyToID)
+	messageID, err := b.sendMessageWithReplyReturn(chatID, "Choose transfer method:", buildTransferKeyboard(), replyToID)
 	if err != nil {
 		return
 	}
@@ -3103,14 +2983,6 @@ func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyTo
 		return
 	}
 	format := b.resolveFormat(chatID, forceFlac)
-	// Gofile re-rip dedup: a repeat request for this (album, tier) within the link's
-	// ~7-day life gets the existing Gofile link(s) instead of a fresh rip. Gofile mode
-	// only (Telegram has its own file_id cache), and skipped under -nc.
-	variant := gofileDedupVariant(format, forceAAC, forceAtmos)
-	if transferMode == transferModeGofileZip && !noCache && b.checkGofileDedup(chatID, replyToID, "album", albumID, variant) {
-		b.quotaRefund(chargeID, 0) // nothing enqueued — hand the slot back
-		return
-	}
 	// D9 read-through: deliver cached tracks from the dump and rip only the gaps.
 	// Returns true when it has taken ownership (enqueues its own worker task), so we
 	// must not also enqueue the whole-album rip below.
@@ -3119,10 +2991,6 @@ func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyTo
 		// fires — consume the charge here (the user got their album).
 		b.quotaCommit(chargeID, 0)
 		return
-	}
-	var dedup *gofileDedupInfo
-	if transferMode == transferModeGofileZip {
-		dedup = newGofileDedupInfo("album", albumID, format, "", forceAAC, forceAtmos, userID)
 	}
 	// Capture the rip state, ctx and ripAlbum's error so after() can commit or refund
 	// the charge (a no-op when chargeID == "").
@@ -3144,8 +3012,9 @@ func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyTo
 		fnErr = ripAlbum(albumID, b.appleToken, Config.Storefront, "", forceAAC, ctx)
 		return fnErr
 	}, func() {
-		b.finalizeHeavyQuota(chargeID, sharedRS, sharedCtx, fnErr == nil, 0, false)
-	}, chargeID, dedup)
+		delivered := fnErr == nil && (sharedRS == nil || sharedRS.streamedTracks() > 0 || len(sharedRS.remainderPaths()) > 0)
+		b.finalizeHeavyQuota(chargeID, sharedRS, sharedCtx, delivered, 0, false)
+	}, chargeID, nil)
 	if !ok {
 		b.quotaRefund(chargeID, 0) // never enqueued (queue full)
 	}
@@ -3167,28 +3036,12 @@ func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, playlistID string, r
 		quotaChargeID = id
 	}
 	format := b.resolveFormat(chatID, forceFlac)
-	// Gofile re-rip dedup: if this exact (playlist, tier) was delivered to Gofile in
-	// the last 7 days, hand back the existing link(s) instead of ripping again. Only
-	// for Gofile mode (Telegram has its own file_id cache) and only when not bypassed
-	// with -nc. A hit means nothing was enqueued, so return the (possibly charged)
-	// quota slot.
-	variant := gofileDedupVariant(format, forceAAC, forceAtmos)
-	if transferMode == transferModeGofileZip && !noCache && b.checkGofileDedup(chatID, replyToID, "playlist", playlistID, variant) {
-		b.quotaRefund(quotaChargeID, 0)
-		return
-	}
 	// D9 read-through (same as albums): deliver cached tracks, rip only the gaps.
 	if b.catalogServeCollection(chatID, "playlist", playlistID, replyToID, statusMessageID, transferMode, format, forceAAC, forceAtmos, forceFlac, noCache, userID, username) {
 		// The catalog serves it under its own worker task, so this request's after()
 		// never fires — consume the charge here (the user got their playlist).
 		b.quotaCommit(quotaChargeID, 0)
 		return
-	}
-	// Recorded label comes from the actual delivery name (deliverGofileZipFromPath /
-	// flushChunkToGofile pass it as partLabel); "" here is just an unused fallback.
-	var dedup *gofileDedupInfo
-	if transferMode == transferModeGofileZip {
-		dedup = newGofileDedupInfo("playlist", playlistID, format, "", forceAAC, forceAtmos, userID)
 	}
 	// Capture the rip state, ctx, and ripPlaylist's error so the after() closure can
 	// decide commit vs refund for the per-day quota (no-op when quotaChargeID == "").
@@ -3210,8 +3063,9 @@ func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, playlistID string, r
 		fnErr = ripPlaylist(playlistID, b.appleToken, Config.Storefront, forceAAC, ctx)
 		return fnErr
 	}, func() {
-		b.finalizeHeavyQuota(quotaChargeID, sharedRS, sharedCtx, fnErr == nil, 0, false)
-	}, quotaChargeID, dedup)
+		delivered := fnErr == nil && (sharedRS == nil || sharedRS.streamedTracks() > 0 || len(sharedRS.remainderPaths()) > 0)
+		b.finalizeHeavyQuota(quotaChargeID, sharedRS, sharedCtx, delivered, 0, false)
+	}, quotaChargeID, nil)
 	if !ok {
 		b.quotaRefund(quotaChargeID, 0) // never enqueued (queue full)
 	}
@@ -3358,22 +3212,6 @@ func (b *TelegramBot) tryEditInlineCachedTrack(inlineMessageID string, trackID s
 	return true
 }
 
-func (b *TelegramBot) trySendCachedAlbumZip(chatID int64, albumID string, replyToID int, format string) bool {
-	if albumID == "" {
-		return false
-	}
-	key := b.albumZipCacheKey(albumID, format)
-	entry, ok := b.getCachedDocument(key)
-	if !ok {
-		return false
-	}
-	if err := b.sendDocumentByFileID(chatID, entry, replyToID); err != nil {
-		b.deleteCachedDocument(key)
-		return false
-	}
-	return true
-}
-
 // effectiveCatalogFormat maps a request's flags to the ripper format that will
 // actually be produced, so the read-through variant matches what gets stored.
 // resolveFormat only yields alac/flac (the lossless container choice); the AAC/Atmos
@@ -3512,6 +3350,9 @@ func (b *TelegramBot) ripCollectionWithCatalog(ctx context.Context, chatID int64
 	if hits == 0 {
 		return b.ripWholeCollection(ctx, kind, collectionID, forceAAC)
 	}
+	// Mixed cache-hit collections interleave cached dump tracks with fresh gaps in
+	// deliverCatalogCollection, so disable per-track streaming for this run.
+	ripStateFrom(ctx).setTrackHandler(nil)
 
 	plan.info, plan.tracks, plan.forceAAC = info, tracks, forceAAC
 	ripStateFrom(ctx).setStagingFlush(ripFlushThresholdBytes(), plan.stageChunk)
@@ -3905,13 +3746,55 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	rs.setProgressFactory(progressFactory)
 	defer rs.setProgressFactory(nil)
 
-	// Mid-rip Gofile flush: for multi-track rips, once accumulated files cross the
-	// configured threshold (default 20 GB) the launch loops pause, zip+upload that
-	// chunk to Gofile, and delete it to reclaim disk before continuing. Single
-	// tracks / MVs / artwork never accumulate enough to matter, so leave it off.
-	if rs != nil && !single {
-		rs.setFlush(ripFlushThresholdBytes(), func(ctx context.Context, paths []string, part int, label string) error {
-			return b.flushChunkToGofile(chatID, paths, replyToID, part, label, status, ctx)
+	// 1-song-at-a-time streaming delivery: for Telegram individual collection rips,
+	// upload and delete each track as soon as it finishes downloading/processing
+	// instead of holding the whole album on disk until the end.
+	if rs != nil && !single && transferMode == transferModeTelegramIndividual {
+		var (
+			sentCoverDirs     = make(map[string]bool)
+			sentAnimPaths     = make(map[string]bool)
+			sentPlaylistCover bool
+		)
+		rs.setTrackHandler(func(tctx context.Context, path string) bool {
+			if tctx != nil && tctx.Err() != nil {
+				return false
+			}
+			meta, hasMeta := getDownloadedMeta(tctx, path)
+			if meta.PlaylistName != "" {
+				if !sentPlaylistCover {
+					sentPlaylistCover = true
+					b.sendCollectionCover(chatID, &collectionMeta{
+						name:       meta.PlaylistName,
+						artworkURL: meta.PlaylistArtworkURL,
+						isPlaylist: true,
+					}, "", meta.PlaylistTrackCount, replyToID)
+				}
+			} else {
+				dir := filepath.Dir(path)
+				if !sentCoverDirs[dir] {
+					sentCoverDirs[dir] = true
+					if coverPath := findCoverFile(dir); coverPath != "" {
+						b.sendCoverWithPref(chatID, coverPath, buildCoverCaption(tctx, []string{path}), replyToID)
+					}
+				}
+			}
+			for _, p := range rs.snapshotPaths() {
+				if isAnimatedArtwork(p) && !sentAnimPaths[p] {
+					sentAnimPaths[p] = true
+					caption := "Animated Artwork"
+					if strings.Contains(filepath.Base(p), "tall") {
+						caption = "Animated Artwork (Tall)"
+					}
+					if err := b.sendVideoWithReply(chatID, p, caption, replyToID); err != nil {
+						fmt.Printf("animated artwork send failed for %s: %v\n", filepath.Base(p), err)
+					}
+					rs.removeFlushedFiles([]string{p})
+				}
+			}
+			if isVideoFile(path) {
+				return b.deliverStreamedVideo(chatID, path, replyToID, status, tctx)
+			}
+			return b.deliverStreamedAudioTrack(chatID, path, format, meta, hasMeta, status, rs, tctx)
 		})
 	}
 
@@ -3945,23 +3828,44 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 		_ = b.sendMessageWithReply(chatID, "⚠️ Release incomplete after the automatic retry:\n"+warning, nil, replyToID)
 	}
 
-	// remainderPaths is the tail not already delivered by a mid-rip flush. With no
-	// flushing it is every downloaded file, identical to before.
+	// remainderPaths holds any tracks not already streamed 1-by-1.
 	paths := rs.remainderPaths()
-	flushed := rs.flushedSomething()
 	if collectionPlan.info != nil {
 		b.deliverCatalogCollection(chatID, replyToID, format, status, rctx, collectionPlan, paths)
 		return
 	}
+	if rs != nil && rs.streamedTracks() > 0 {
+		for _, p := range paths {
+			if rctx.Err() != nil {
+				status.UpdateSync("Cancelled", 0, 0)
+				return
+			}
+			if isAnimatedArtwork(p) {
+				caption := "Animated Artwork"
+				if strings.Contains(filepath.Base(p), "tall") {
+					caption = "Animated Artwork (Tall)"
+				}
+				_ = b.sendVideoWithReply(chatID, p, caption, replyToID)
+				rs.removeFlushedFiles([]string{p})
+				continue
+			}
+			if isVideoFile(p) {
+				if b.deliverStreamedVideo(chatID, p, replyToID, status, rctx) {
+					rs.removeFlushedFiles([]string{p})
+				}
+				continue
+			}
+			meta, hasMeta := getDownloadedMeta(rctx, p)
+			if b.deliverStreamedAudioTrack(chatID, p, format, meta, hasMeta, status, rs, rctx) {
+				rs.removeFlushedFiles([]string{p})
+			}
+		}
+		status.Stop()
+		b.sendDeliverySummaryFromMetas(rctx, chatID, rs.streamedMetaList(), format, replyToID)
+		return
+	}
 	ctr := rs.ctr()
 	if len(paths) == 0 {
-		// If chunks were already flushed to Gofile, an empty remainder means the rip
-		// fully delivered in parts — report success, not "no files".
-		if flushed {
-			status.UpdateSync(fmt.Sprintf("✅ Delivered in %d part(s) to Gofile.", rs.flushSeq), 0, 0)
-			status.Stop()
-			return
-		}
 		if rs.hasRateLimitFailure() {
 			status.UpdateSync("No files were downloaded: Apple rate limit (429 Too Many Requests) — please stop sending requests and wait a few minutes.", 0, 0)
 			return
@@ -3978,33 +3882,6 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 		return
 	}
 
-	// Once any chunk has been flushed mid-rip, the whole (huge) rip is delivered via
-	// Gofile for consistency — force the leftover remainder to a Gofile ZIP too,
-	// regardless of the user's originally chosen transfer mode.
-	if flushed {
-		status.UpdateSync(fmt.Sprintf("Uploading final part %d to Gofile…", rs.flushSeq+1), 0, 0)
-		b.deliverGofileZip(chatID, paths, replyToID, false, status, rctx)
-		return
-	}
-
-	// Very large playlists are still routed to Gofile regardless of the chosen mode —
-	// EXCEPT telegram-individual, where the user explicitly asked for per-track TG
-	// delivery: each track is its own small upload (no single file approaches the TG
-	// size limit), so a high track count is no reason to force Gofile. The old ceiling
-	// was 40 (single-account TG upload was the bottleneck); the multi-account pool +
-	// D9 track-level read-through (we upload only the uncached gaps, in parallel)
-	// lifted that, so for zip modes the guardrail is >100. (The 20 GB mid-rip flush
-	// above remains the disk-safety valve for both modes.) Note len(paths) is the
-	// count actually uploaded — for a mostly-cached playlist that's just the gaps.
-	const largePlaylistThreshold = 100
-	if strings.HasPrefix(req.albumID, "pl.") && len(paths) > largePlaylistThreshold &&
-		transferMode != transferModeTelegramIndividual &&
-		transferMode != transferModeGofileZip && transferMode != transferModeMv && transferMode != transferModeMvGofile && transferMode != transferModeArt {
-		status.UpdateSync(fmt.Sprintf("Large playlist (%d tracks) — routing to Gofile.", len(paths)), 0, 0)
-		b.deliverGofileZip(chatID, paths, replyToID, single, status, rctx)
-		return
-	}
-
 	switch transferMode {
 	case transferModeMv:
 		b.deliverMusicVideo(chatID, paths[0], replyToID, status, rctx)
@@ -4012,19 +3889,70 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 		b.deliverMvGofile(chatID, paths[0], replyToID, status, rctx)
 	case transferModeArt:
 		b.deliverArtwork(chatID, paths, replyToID, status, rctx)
-	case transferModeTelegramIndividual:
-		b.deliverTelegramIndividual(chatID, paths, replyToID, format, status, rctx)
-	case transferModeTelegramZip:
-		b.deliverTelegramZip(chatID, paths, replyToID, albumID, format, status, rctx)
-	case transferModeGofileZip:
-		b.deliverGofileZip(chatID, paths, replyToID, single, status, rctx)
 	default:
-		if transferMode == transferModeZip {
-			b.deliverGofileZip(chatID, paths, replyToID, single, status, rctx)
-		} else {
-			b.deliverTelegramIndividual(chatID, paths, replyToID, format, status, rctx)
+		b.deliverTelegramIndividual(chatID, paths, replyToID, format, status, rctx)
+	}
+}
+
+func (b *TelegramBot) deliverStreamedVideo(chatID int64, path string, replyToID int, status *DownloadStatus, ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if err := b.sendVideoFileMTProto(chatID, path, replyToID, status, ctx); err == nil {
+		return true
+	} else if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if link, gerr := apputils.UploadToGofile(ctx, path, Config.GofileToken); gerr == nil {
+		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("File: %s\nDownload Link: %s", filepath.Base(path), link), nil, replyToID)
+		return true
+	}
+	return false
+}
+
+func (b *TelegramBot) deliverStreamedAudioTrack(chatID int64, path, format string, meta AudioMeta, hasMeta bool, status *DownloadStatus, rs *RipState, ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	phase := "Uploading"
+	if total := rs.plannedTrackTotal(); total > 1 {
+		phase = fmt.Sprintf("Uploading %d/%d", rs.streamedTracks()+1, total)
+	}
+	if b.pool != nil && b.pool.Ready() {
+		m := buildTrackMeta(path, format, meta, hasMeta)
+		if dumpID, msgID, err := b.pool.uploadToDump(ctx, path, m, status); err == nil && msgID != 0 {
+			if b.catalog != nil {
+				if ierr := b.catalog.IndexInline(ctx, dumpID, msgID, m); ierr != nil {
+					fmt.Printf("catalog IndexInline (msg=%d): %v\n", msgID, ierr)
+				}
+			}
+			if derr := b.pool.DeliverFromDump(ctx, dumpID, msgID, chatID, 0); derr == nil {
+				return true
+			} else {
+				fmt.Printf("dump copy failed for %s: %v; falling back to direct upload\n", filepath.Base(path), derr)
+			}
+		} else if ctx != nil && ctx.Err() != nil {
+			return false
+		} else if err != nil {
+			fmt.Printf("dump upload failed for %s: %v; falling back to direct upload\n", filepath.Base(path), err)
 		}
 	}
+	if b.mtproto != nil && b.mtproto.IsReady() {
+		return b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx)
+	}
+	if info, err := os.Stat(path); err == nil && info.Size() <= b.maxFileBytes {
+		if err := b.sendAudioFile(ctx, chatID, path, 0, status, format); err == nil {
+			return true
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if link, err := apputils.UploadToGofile(ctx, path, Config.GofileToken); err == nil {
+		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("File: %s\nDownload Link: %s", filepath.Base(path), link), nil, replyToID)
+		return true
+	}
+	return false
 }
 
 // deliverTelegramIndividual uploads tracks one at a time as standalone audio
@@ -4368,230 +4296,6 @@ func (b *TelegramBot) deliverTelegramIndividualFallback(chatID int64, paths []st
 	b.reportDeliveryFailure(chatID, replyToID, status, lastErr)
 }
 
-// deliverTelegramZip creates a ZIP and uploads it as a document via MTProto.
-func (b *TelegramBot) deliverTelegramZip(chatID int64, paths []string, replyToID int, albumID string, format string, status *DownloadStatus, ctx context.Context) {
-	if ctx != nil && ctx.Err() != nil {
-		if status != nil {
-			status.UpdateSync("Cancelled", 0, 0)
-		}
-		return
-	}
-	if status != nil {
-		status.Update("Zipping", 0, 0)
-	}
-	zipPath, displayName, err := createZipFromPaths(paths)
-	if err != nil {
-		b.reportDeliveryFailure(chatID, replyToID, status, err)
-		return
-	}
-	defer os.Remove(zipPath)
-
-	// Check ZIP size — Telegram limit is 2GB, use 1.90GB safety margin
-	const maxTelegramZipBytes = int64(1900 * 1024 * 1024) // ~1.90 GB
-	if info, err := os.Stat(zipPath); err == nil && info.Size() > maxTelegramZipBytes {
-		sizeMB := float64(info.Size()) / (1024 * 1024)
-		fmt.Printf("ZIP too large for Telegram (%.0f MB), redirecting to Gofile\n", sizeMB)
-		status.UpdateSync(fmt.Sprintf("ZIP is %.0f MB (>1.90 GB) — uploading to Gofile instead.", sizeMB), 0, 0)
-		b.deliverGofileZipFromPath(chatID, zipPath, displayName, replyToID, status, ctx)
-		return
-	}
-
-	if ctx != nil && ctx.Err() != nil {
-		status.UpdateSync("Cancelled", 0, 0)
-		return
-	}
-
-	// PHASE-MERGE: route the album zip through a helper account (kind=album_zip)
-	// so the main bot account isn't the one taking the large-upload FLOOD_WAIT hit;
-	// the main bot only does the lightweight DropAuthor copy to the user. The inline
-	// catalog row for the zip artifact is recorded at the marked seam (Phase 2).
-	if b.pool != nil && b.pool.Ready() {
-		m := albumZipMeta(albumID, format, displayName)
-		if dumpID, msgID, uerr := b.pool.uploadToDump(ctx, zipPath, m, status); uerr == nil {
-			// Album ZIPs are intentionally NOT catalog-indexed: a zip is a redundant
-			// blob that duplicates the per-track rows and bloats the DB. Caching is
-			// done at the individual-track level only (catalogServeCollection); the zip
-			// is uploaded here purely to route the large send through a helper account.
-			if derr := b.pool.DeliverFromDump(ctx, dumpID, msgID, chatID, replyToID); derr == nil {
-				status.Stop()
-				b.sendDeliverySummary(ctx, chatID, paths, format, replyToID)
-				return
-			} else {
-				fmt.Printf("dump zip copy failed: %v; falling back to Gofile\n", derr)
-			}
-		} else if ctx != nil && ctx.Err() != nil {
-			status.UpdateSync("Cancelled", 0, 0)
-			return
-		} else {
-			fmt.Printf("dump zip upload failed: %v; falling back\n", uerr)
-		}
-		// Pool path failed (and not cancelled) → fall through to Gofile.
-		b.deliverGofileZipFromPath(chatID, zipPath, displayName, replyToID, status, ctx)
-		return
-	}
-
-	if b.mtproto != nil && b.mtproto.IsReady() {
-		err = b.mtproto.UploadAndSendDocument(chatID, zipPath, displayName, "", replyToID, status, ctx)
-		if err != nil {
-			if ctx != nil && ctx.Err() != nil {
-				status.UpdateSync("Cancelled", 0, 0)
-				return
-			}
-			fmt.Printf("MTProto ZIP upload failed, falling back to Gofile: %v\n", err)
-			// Fallback to Gofile
-			b.deliverGofileZipFromPath(chatID, zipPath, displayName, replyToID, status, ctx)
-		} else {
-			status.Stop()
-			b.sendDeliverySummary(ctx, chatID, paths, format, replyToID)
-		}
-	} else {
-		// No MTProto — fallback to Gofile
-		b.deliverGofileZipFromPath(chatID, zipPath, displayName, replyToID, status, ctx)
-	}
-}
-
-// deliverGofileZip creates a ZIP and uploads it to Gofile (original behavior).
-func (b *TelegramBot) deliverGofileZip(chatID int64, paths []string, replyToID int, single bool, status *DownloadStatus, ctx context.Context) {
-	if ctx != nil && ctx.Err() != nil {
-		if status != nil {
-			status.UpdateSync("Cancelled", 0, 0)
-		}
-		return
-	}
-	if single {
-		// Single song: upload each file to Gofile
-		sentAny := false
-		var lastErr error
-		// Send cover art as standalone photo with album info
-		b.sendDownloadedCollectionCover(ctx, chatID, paths, replyToID)
-		// Send animated artwork as Telegram videos before Gofile uploads.
-		var gofilePaths []string
-		for _, p := range paths {
-			if isAnimatedArtwork(p) {
-				caption := "Animated Artwork"
-				if strings.Contains(filepath.Base(p), "tall") {
-					caption = "Animated Artwork (Tall)"
-				}
-				if err := b.sendVideoWithReply(chatID, p, caption, replyToID); err != nil {
-					fmt.Printf("animated artwork send failed for %s: %v\n", filepath.Base(p), err)
-				} else {
-					sentAny = true
-				}
-				continue
-			}
-			gofilePaths = append(gofilePaths, p)
-		}
-		paths = gofilePaths
-		for _, path := range paths {
-			if ctx != nil && ctx.Err() != nil {
-				status.UpdateSync("Cancelled", 0, 0)
-				return
-			}
-			var fileSize int64
-			if info, statErr := os.Stat(path); statErr == nil {
-				fileSize = info.Size()
-			}
-			status.UpdateSync("Uploading to Gofile...", 0, 0)
-			downloadLink, err := apputils.UploadToGofile(ctx, path, Config.GofileToken)
-			if err != nil {
-				lastErr = err
-				status.UpdateSync(fmt.Sprintf("Gofile upload failed: %v", err), 0, 0)
-				continue
-			}
-			_ = b.sendMessageWithReply(chatID, formatGofileDelivery(filepath.Base(path), downloadLink, fileSize, status), nil, replyToID)
-			sentAny = true
-		}
-		if sentAny {
-			status.Stop()
-			return
-		}
-		b.reportDeliveryFailure(chatID, replyToID, status, lastErr)
-		return
-	}
-
-	if status != nil {
-		status.Update("Zipping", 0, 0)
-	}
-	zipPath, displayName, err := createZipFromPaths(paths)
-	if err != nil {
-		b.reportDeliveryFailure(chatID, replyToID, status, err)
-		return
-	}
-	defer os.Remove(zipPath)
-
-	b.deliverGofileZipFromPath(chatID, zipPath, displayName, replyToID, status, ctx)
-}
-
-// flushChunkToGofile zips an accumulated chunk and uploads it to Gofile WITHOUT
-// stopping the status board (the rip is still running). It is the callback
-// registered on RipState. Two callers, distinguished by label:
-//   - label == "" : the 20 GB byte-threshold valve (checkpointFlush) — the ZIP is
-//     named "<album> (Part N).zip" and announced as a disk-freeing part.
-//   - label != "" : an artist release boundary (flushReleaseBoundary) — the ZIP is
-//     named after the release ("<label>.zip") so each album arrives as its own link.
-//
-// Either way it deletes the chunk's source files afterward (via the caller) and
-// reuses createZipFromPaths + UploadToGofileAs.
-func (b *TelegramBot) flushChunkToGofile(chatID int64, paths []string, replyToID, part int, label string, status *DownloadStatus, ctx context.Context) error {
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	// Phase 1: zipping. createZipFromPaths reads + writes the whole chunk (tens of GB
-	// for the 20 GB valve), which takes minutes — report it as its own phase so the
-	// board doesn't sit on "uploading" while it's actually still zipping (reads as hung).
-	if status != nil {
-		if label != "" {
-			status.UpdateSync(fmt.Sprintf("Zipping %s…", label), 0, 0)
-		} else {
-			thresholdGB := Config.RipFlushThresholdGB
-			if thresholdGB <= 0 {
-				thresholdGB = defaultRipFlushThresholdGB
-			}
-			status.UpdateSync(fmt.Sprintf("Reached ~%d GB — zipping part %d…", thresholdGB, part), 0, 0)
-		}
-	}
-	zipPath, base, err := createZipFromPaths(paths)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(zipPath)
-
-	var zipSize int64
-	if info, statErr := os.Stat(zipPath); statErr == nil {
-		zipSize = info.Size()
-	}
-
-	// Name the part after the rip's display name (e.g. the artist, for a discography)
-	// when set, instead of the collapsed download-folder basename ("ALAC").
-	partBase := strings.TrimSuffix(base, ".zip")
-	if dn := ripStateFrom(ctx).flushDisplayName(); dn != "" {
-		partBase = forbiddenNames.ReplaceAllString(dn, "_")
-	}
-	name := partBase + fmt.Sprintf(" (Part %d).zip", part)
-	announce := fmt.Sprintf("📦 Part %d: %s", part, name)
-	if label != "" {
-		name = forbiddenNames.ReplaceAllString(label, "_") + ".zip"
-		announce = "📦 " + label
-	}
-
-	// Phase 2: uploading. Show the chunk size so the wait has a sense of scale.
-	if status != nil {
-		if label != "" {
-			status.UpdateSync(fmt.Sprintf("Uploading %s to Gofile (%s)…", label, formatBytes(zipSize)), 0, 0)
-		} else {
-			status.UpdateSync(fmt.Sprintf("Uploading part %d to Gofile (%s)…", part, formatBytes(zipSize)), 0, 0)
-		}
-	}
-	link, err := apputils.UploadToGofileAs(ctx, zipPath, Config.GofileToken, name)
-	if err != nil {
-		return err
-	}
-	// Record this part for the 7-day Gofile re-rip dedup (no-op for non-tracked rips).
-	b.recordGofileDelivery(ctx, link, strings.TrimSuffix(name, ".zip"))
-	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("%s\nDownload Link: %s", announce, link), nil, replyToID)
-	return nil
-}
-
 // deliverySummary snapshots the rip's headline facts for the delivery message,
 // read from the status board (which already tracks them for its live render):
 // the release title, delivered/total track counts, and wall-clock elapsed since
@@ -4641,37 +4345,6 @@ func formatGofileDelivery(displayName, link string, sizeBytes int64, status *Dow
 	}
 	fmt.Fprintf(&sb, "🔗 %s", link)
 	return sb.String()
-}
-
-// deliverGofileZipFromPath uploads a pre-created ZIP file to Gofile and sends the link.
-func (b *TelegramBot) deliverGofileZipFromPath(chatID int64, zipPath string, displayName string, replyToID int, status *DownloadStatus, ctx context.Context) {
-	if ctx != nil && ctx.Err() != nil {
-		if status != nil {
-			status.UpdateSync("Cancelled", 0, 0)
-		}
-		return
-	}
-	// Name after the rip's display name (e.g. artist, for a discography remainder)
-	// when set, instead of the collapsed folder basename.
-	if dn := ripStateFrom(ctx).flushDisplayName(); dn != "" {
-		displayName = forbiddenNames.ReplaceAllString(dn, "_") + ".zip"
-	}
-	var zipSize int64
-	if info, statErr := os.Stat(zipPath); statErr == nil {
-		zipSize = info.Size()
-	}
-	status.UpdateSync("Uploading to Gofile...", 0, 0)
-	downloadLink, err := apputils.UploadToGofileAs(ctx, zipPath, Config.GofileToken, displayName)
-	if err != nil {
-		b.reportDeliveryFailure(chatID, replyToID, status, err)
-		return
-	}
-
-	// Record for the 7-day Gofile re-rip dedup (no-op for non-tracked rips).
-	b.recordGofileDelivery(ctx, downloadLink, strings.TrimSuffix(displayName, ".zip"))
-	_ = b.sendMessageWithReply(chatID, formatGofileDelivery(displayName, downloadLink, zipSize, status), nil, replyToID)
-
-	status.Stop()
 }
 
 // reportDeliveryFailure gives the user a clear terminal message when nothing could be
@@ -5088,17 +4761,8 @@ func scanDownloadFolder(root string, cacheFile string) (int64, []downloadFileEnt
 	return totalSize, entries, nil
 }
 
-// zipBuildSem serializes ZIP creation to a single concurrent build. With
-// task-concurrency on, deliveries run detached, so two huge rips could otherwise
-// build multi-GB ZIPs at the same time and spike disk usage hard enough to fill the
-// container fs (the most likely cause of the 02:30 stall + the host dying). One at a
-// time keeps the peak temp footprint to a single ZIP.
-var zipBuildSem = make(chan struct{}, 1)
-
-// zipTempDir returns a directory on the roomy /downloads bind mount for the temp ZIP,
-// so a multi-GB build lands on the same large filesystem as the source files instead
-// of the container overlay's /tmp (a small overlay that fills and kills the build).
-// Empty string falls back to the OS temp dir, which os.CreateTemp handles.
+// zipTempDir returns a directory on the roomy /downloads bind mount for large
+// temporary files (such as compressed FLACs). Empty string falls back to OS temp.
 func zipTempDir() string {
 	if Config.AlacSaveFolder == "" {
 		return ""
@@ -5108,123 +4772,6 @@ func zipTempDir() string {
 		return ""
 	}
 	return dir
-}
-
-func createZipFromPaths(paths []string) (string, string, error) {
-	if len(paths) == 0 {
-		return "", "", fmt.Errorf("no files to zip")
-	}
-	zipBuildSem <- struct{}{}
-	defer func() { <-zipBuildSem }()
-	displayName := zipDisplayName(paths)
-	tmp, err := os.CreateTemp(zipTempDir(), "amdl-*.zip")
-	if err != nil {
-		return "", "", err
-	}
-	tmpPath := tmp.Name()
-	zipWriter := zip.NewWriter(tmp)
-	fail := func(err error) (string, string, error) {
-		_ = zipWriter.Close()
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", "", err
-	}
-	rootDir := commonZipRoot(paths)
-	added := 0
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil {
-			return fail(err)
-		}
-		if info.IsDir() {
-			continue
-		}
-		header, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return fail(err)
-		}
-		relName := filepath.Base(path)
-		if rootDir != "" {
-			if rel, err := filepath.Rel(rootDir, path); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-				relName = rel
-			}
-		}
-		header.Name = filepath.ToSlash(relName)
-		// Store (no compression): the payload is already-compressed lossless/lossy
-		// audio, so Deflate burns minutes of CPU for ~0% gain — that was the "stuck on
-		// Zipping" stall. Store just bundles, near-instantly.
-		header.Method = zip.Store
-		writer, err := zipWriter.CreateHeader(header)
-		if err != nil {
-			return fail(err)
-		}
-		file, err := os.Open(path)
-		if err != nil {
-			return fail(err)
-		}
-		_, err = io.Copy(writer, file)
-		file.Close()
-		if err != nil {
-			return fail(err)
-		}
-		added++
-	}
-	if err := zipWriter.Close(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", "", err
-	}
-	if added == 0 {
-		_ = os.Remove(tmpPath)
-		return "", "", fmt.Errorf("no files to zip")
-	}
-	return tmpPath, displayName, nil
-}
-
-func zipDisplayName(paths []string) string {
-	root := commonZipRoot(paths)
-	if root == "" {
-		return "album.zip"
-	}
-	base := filepath.Base(root)
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		return "album.zip"
-	}
-	return base + ".zip"
-}
-
-func commonZipRoot(paths []string) string {
-	if len(paths) == 0 {
-		return ""
-	}
-	root := filepath.Dir(paths[0])
-	for _, path := range paths[1:] {
-		dir := filepath.Dir(path)
-		for !isParentDir(root, dir) {
-			parent := filepath.Dir(root)
-			if parent == root {
-				return root
-			}
-			root = parent
-		}
-	}
-	return root
-}
-
-func isParentDir(parent, child string) bool {
-	if parent == "" || child == "" {
-		return false
-	}
-	rel, err := filepath.Rel(parent, child)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	return !strings.HasPrefix(rel, "..")
 }
 
 func (b *TelegramBot) sendAudioFile(ctx context.Context, chatID int64, filePath string, replyToID int, status *DownloadStatus, format string) error {
@@ -6355,11 +5902,7 @@ func (s *DownloadStatus) rollingSpeedBytesPerSec() float64 {
 func formatUploadMode(mode string) string {
 	switch mode {
 	case transferModeTelegramIndividual:
-		return "Telegram (individual)"
-	case transferModeTelegramZip:
-		return "Telegram (ZIP)"
-	case transferModeGofileZip:
-		return "Gofile"
+		return "Telegram"
 	case transferModeMv:
 		return "Music video (Telegram)"
 	case transferModeMvGofile:
@@ -6402,11 +5945,7 @@ func truncateStatusTitle(value string, maxRunes int) string {
 func shortMode(mode string) string {
 	switch mode {
 	case transferModeTelegramIndividual:
-		return "TG_Individual"
-	case transferModeTelegramZip:
-		return "TG_Zip"
-	case transferModeGofileZip:
-		return "Gofile"
+		return "TG"
 	case transferModeMv:
 		return "MV_TG"
 	case transferModeMvGofile:
@@ -8216,6 +7755,34 @@ func (b *TelegramBot) sendDeliverySummary(ctx context.Context, chatID int64, pat
 	if len(paths) < 2 {
 		return
 	}
+	metas := make([]AudioMeta, 0, len(paths))
+	for _, p := range paths {
+		m, ok := getDownloadedMeta(ctx, p)
+		if !ok {
+			m.Title = filepath.Base(p)
+		} else if m.Title == "" {
+			m.Title = filepath.Base(p)
+		}
+		if m.AlbumName == "" && m.PlaylistName == "" {
+			dir := filepath.Base(filepath.Dir(p))
+			if dir != "." && dir != "" {
+				m.AlbumName = dir
+			}
+		}
+		if m.SizeBytes <= 0 {
+			if info, err := os.Stat(p); err == nil {
+				m.SizeBytes = info.Size()
+			}
+		}
+		metas = append(metas, m)
+	}
+	b.sendDeliverySummaryFromMetas(ctx, chatID, metas, format, replyToID)
+}
+
+func (b *TelegramBot) sendDeliverySummaryFromMetas(ctx context.Context, chatID int64, metas []AudioMeta, format string, replyToID int) {
+	if len(metas) < 2 {
+		return
+	}
 
 	type row struct {
 		num    int
@@ -8223,36 +7790,31 @@ func (b *TelegramBot) sendDeliverySummary(ctx context.Context, chatID int64, pat
 		artist string
 		size   int64
 	}
-	rows := make([]row, 0, len(paths))
+	rows := make([]row, 0, len(metas))
 	var totalBytes int64
 	albumName, albumArtist, quality, codec, actualFormat, playlistName, playlistArtist := "", "", "", "", "", "", ""
 
-	for i, p := range paths {
-		r := row{num: i + 1, title: filepath.Base(p)}
-		if meta, ok := getDownloadedMeta(ctx, p); ok {
-			if meta.Title != "" {
-				r.title = meta.Title
-			}
-			r.artist = meta.Performer
-			if albumName == "" {
-				albumName = meta.AlbumName
-				albumArtist = meta.Performer
-			}
-			if quality == "" {
-				quality = meta.Quality
-				codec = meta.Codec
-			}
-			if actualFormat == "" && meta.ActualFormat != "" {
-				actualFormat = meta.ActualFormat
-			}
-			if playlistName == "" && meta.PlaylistName != "" {
-				playlistName = meta.PlaylistName
-				playlistArtist = meta.PlaylistArtist
-			}
+	for i, meta := range metas {
+		title := meta.Title
+		if title == "" {
+			title = fmt.Sprintf("Track %d", i+1)
 		}
-		if info, err := os.Stat(p); err == nil {
-			r.size = info.Size()
-			totalBytes += r.size
+		r := row{num: i + 1, title: title, artist: meta.Performer, size: meta.SizeBytes}
+		totalBytes += r.size
+		if albumName == "" {
+			albumName = meta.AlbumName
+			albumArtist = meta.Performer
+		}
+		if quality == "" {
+			quality = meta.Quality
+			codec = meta.Codec
+		}
+		if actualFormat == "" && meta.ActualFormat != "" {
+			actualFormat = meta.ActualFormat
+		}
+		if playlistName == "" && meta.PlaylistName != "" {
+			playlistName = meta.PlaylistName
+			playlistArtist = meta.PlaylistArtist
 		}
 		rows = append(rows, r)
 	}
@@ -8262,10 +7824,7 @@ func (b *TelegramBot) sendDeliverySummary(ctx context.Context, chatID int64, pat
 		albumArtist = playlistArtist
 	}
 	if albumName == "" {
-		albumName = filepath.Base(filepath.Dir(paths[0]))
-		if albumName == "." || albumName == "" {
-			albumName = "Unknown"
-		}
+		albumName = "Unknown"
 	}
 	fmtLabel := strings.ToUpper(normalizeTelegramFormat(format))
 	if q := formatQualityDisplay(quality, codec, actualFormat); q != "" {
@@ -8330,9 +7889,13 @@ func buildCoverCaption(ctx context.Context, paths []string) string {
 	quality := ""
 	codec := ""
 	actualFormat := ""
+	albumTrackCount := 0
 
 	for _, p := range paths {
 		if meta, ok := getDownloadedMeta(ctx, p); ok {
+			if albumTrackCount == 0 && meta.AlbumTrackCount > 0 {
+				albumTrackCount = meta.AlbumTrackCount
+			}
 			if actualFormat == "" && meta.ActualFormat != "" {
 				actualFormat = meta.ActualFormat
 			}
@@ -8381,8 +7944,12 @@ func buildCoverCaption(ctx context.Context, paths []string) string {
 	if releaseDate != "" {
 		lines = append(lines, fmt.Sprintf("Release Date : %s", releaseDate))
 	}
+	totalTracks := len(paths)
+	if albumTrackCount > totalTracks {
+		totalTracks = albumTrackCount
+	}
 	lines = append(lines,
-		fmt.Sprintf("Total Tracks : %d", len(paths)),
+		fmt.Sprintf("Total Tracks : %d", totalTracks),
 		fmt.Sprintf("Quality : %s", qualityDisplay),
 		fmt.Sprintf("Explicit : %s", explicit),
 	)
@@ -8460,20 +8027,11 @@ func codecLabel(c string) string {
 	return ""
 }
 
-func buildTransferKeyboard(mtprotoReady bool) InlineKeyboardMarkup {
-	var row1 []InlineKeyboardButton
-	row1 = append(row1, InlineKeyboardButton{Text: "🎵 Telegram", CallbackData: "transfer:tg_individual"})
-	if mtprotoReady {
-		row1 = append(row1, InlineKeyboardButton{Text: "📦 Telegram (ZIP)", CallbackData: "transfer:tg_zip"})
-	}
-
+func buildTransferKeyboard() InlineKeyboardMarkup {
 	return InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
-			row1,
 			{
-				{Text: "📁 Gofile (ZIP)", CallbackData: "transfer:gofile_zip"},
-			},
-			{
+				{Text: "🎵 Telegram", CallbackData: "transfer:tg_individual"},
 				{Text: "❌ Cancel", CallbackData: "transfer:cancel"},
 			},
 		},
@@ -8482,14 +8040,13 @@ func buildTransferKeyboard(mtprotoReady bool) InlineKeyboardMarkup {
 
 // buildMvTransferKeyboard offers the two delivery targets that make sense for a single
 // music video: a native Telegram video (with document/Gofile fallback) or a direct Gofile
-// link. ZIP is omitted — there's nothing to bundle. Reuses the standard transfer callbacks
-// so the existing dispatcher routes them to handleTransferMode.
+// link. ZIP is omitted — there's nothing to bundle.
 func buildMvTransferKeyboard() InlineKeyboardMarkup {
 	return InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
 				{Text: "🎬 Telegram", CallbackData: "transfer:tg_individual"},
-				{Text: "📁 Gofile", CallbackData: "transfer:gofile_zip"},
+				{Text: "📁 Gofile", CallbackData: "transfer:mv_gofile"},
 			},
 			{
 				{Text: "❌ Cancel", CallbackData: "transfer:cancel"},
@@ -8829,9 +8386,6 @@ Append to any ` + "`/dl`" + `. Default quality is **ALAC**.
 | ` + "`-flac`" + ` | Re-encode the download to FLAC |
 | ` + "`-art`" + ` | Grab cover + motion artwork (no audio) |
 | ` + "`-nc`" + ` | No-cache: delete any cached copy, re-rip fresh |
-| ` + "`-tgu`" + ` | Send as individual Telegram tracks |
-| ` + "`-tgz`" + ` | Send as a Telegram ZIP |
-| ` + "`-go`" + ` | Send as a Gofile ZIP |
 
 > ` + "`-aac`/`-atmos`" + ` pick the source codec; ` + "`-flac`" + ` re-encodes after download. Combine codec flags and one wins.
 `)
@@ -8839,13 +8393,9 @@ Append to any ` + "`/dl`" + `. Default quality is **ALAC**.
 		return strings.TrimSpace(`
 ## 📦 Delivery & limits
 
-**Bulk** — pass several links (space- or line-separated) to queue them at once: up to **3** (regular) or **5** (donor), capped by your free task slots. Covers songs, albums, MVs, and stations; send playlists and artists one at a time. Flags apply to every link, and you're asked for a delivery target once for the whole batch.
+**1-by-1 streaming** — tracks are downloaded, processed, uploaded directly to Telegram, and cleaned off disk one song at a time in track order.
 
-**Targets** — the ` + "`-tgu`/`-tgz`/`-go`" + ` flags skip the picker; otherwise you're prompted per rip.
-
-> Playlists over **40 tracks** always go out as a Gofile ZIP — dozens of individual uploads trip Telegram's rate limits.
->
-> Very heavy rips (full discographies, playlists over **100 tracks**) wait for the **2:30–6:00 AM Dhaka** sleeptime window. Track them with ` + "`/scheduled`" + `.
+**Bulk** — pass several links (space- or line-separated) to queue them at once: up to **3** (regular) or **5** (donor), capped by your free task slots. Covers songs, albums, MVs, and stations; send playlists and artists one at a time. Flags apply to every link.
 `)
 	case "examples":
 		return strings.TrimSpace(`
@@ -8854,8 +8404,8 @@ Append to any ` + "`/dl`" + `. Default quality is **ALAC**.
 ` + "```" + `
 /dl https://music.apple.com/album/123456
 /dl https://music.apple.com/album/123456 -aac
-/dl https://music.apple.com/song/789012 -atmos -tgz
-/dl <album> <song> <mv> -go      (bulk: queue all three)
+/dl https://music.apple.com/song/789012 -atmos
+/dl <album> <song> <mv>          (bulk: queue all three)
 /check https://music.apple.com/artist/123456
 ` + "```" + `
 `)
@@ -8895,9 +8445,6 @@ Flags (append to any /dl; default quality is ALAC):
   -flac    re-encode the download to FLAC
   -art     grab cover + motion artwork (no audio)
   -nc      no-cache: delete any cached copy and re-rip fresh
-  -tgu     send as individual Telegram tracks
-  -tgz     send as a Telegram ZIP
-  -go      send as a Gofile ZIP
 
 -aac/-atmos pick the source codec; -flac re-encodes after download.
 If you combine codec flags, one wins.
@@ -8906,24 +8453,21 @@ If you combine codec flags, one wins.
 		return strings.TrimSpace(`
 Delivery & limits
 
+1-by-1 streaming: tracks are downloaded, processed, uploaded directly to
+Telegram, and cleaned off disk one song at a time in track order.
+
 Bulk: pass several links (space- or line-separated) to queue them at once —
 up to 3 (regular) or 5 (donor), capped by your free task slots. Covers songs,
 albums, music videos, and stations; send playlists and artists one at a time.
-Flags apply to every link, and you're asked for a delivery target once for the
-whole batch.
-
-Playlists over 40 tracks always go out as a Gofile ZIP (dozens of individual
-uploads trip Telegram's rate limits). Very heavy rips (full discographies,
-playlists over 100 tracks) wait for the 2:30-6:00 AM Dhaka window. Track them
-with /scheduled.
+Flags apply to every link.
 `)
 	case "examples":
 		return strings.TrimSpace(`
 Examples:
 /dl https://music.apple.com/album/123456
 /dl https://music.apple.com/album/123456 -aac
-/dl https://music.apple.com/song/789012 -atmos -tgz
-/dl <album> <song> <mv> -go      (bulk: queue all three)
+/dl https://music.apple.com/song/789012 -atmos
+/dl <album> <song> <mv>          (bulk: queue all three)
 /check https://music.apple.com/artist/123456
 `)
 	default: // home

@@ -191,7 +191,7 @@ func (b *TelegramBot) finalizeHeavyQuota(chargeID string, rs *RipState, ctx cont
 	if perRelease {
 		pastThreshold = totalReleases > 0 && delivered*2 > totalReleases
 	} else {
-		pastThreshold = rs.flushedSomething()
+		pastThreshold = rs.flushedSomething() || rs.streamedTracks() > 0
 	}
 	switch {
 	case !cancelled && deliveredSomething:

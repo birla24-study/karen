@@ -118,24 +118,6 @@ func (b *TelegramBot) denyIfRestrictedMember(chatID int64, replyToID int, userID
 	return true
 }
 
-// trySendCachedAlbumZipQuota is trySendCachedAlbumZip with the member album quota
-// applied: a restricted member's cached delivery spends a slot like a fresh rip would.
-// Returns true when the request is finished (served from cache, or denied for being
-// over the limit); false means the caller should carry on and enqueue the rip.
-func (b *TelegramBot) trySendCachedAlbumZipQuota(chatID int64, albumID string, replyToID int, format string, userID int64, username string) bool {
-	chargeID, ok := b.admitRestricted(chatID, replyToID, "album", userID, username)
-	if !ok {
-		return true
-	}
-	if b.trySendCachedAlbumZip(chatID, albumID, replyToID, format) {
-		b.quotaCommit(chargeID, 0)
-		return true
-	}
-	// Not cached: hand the slot back — enqueueAlbumDownload charges its own.
-	b.quotaRefund(chargeID, 0)
-	return false
-}
-
 // handleRestrictCommand implements the admin-only /restrict valve:
 //
 //	/restrict          show the current mode and limits

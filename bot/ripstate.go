@@ -129,6 +129,13 @@ type RipState struct {
 	// cancels the context; read in the after() finalize closure. Default false →
 	// admin/restart/failure always refunds.
 	quotaOwnerCancel atomic.Bool
+
+	// Per-track 1-by-1 streaming delivery (for Telegram individual delivery).
+	streamMu      sync.Mutex
+	trackReadyFn  func(ctx context.Context, path string) bool
+	streamedCount int
+	streamedPaths map[string]bool
+	streamedMetas []AudioMeta
 }
 
 func newRipState() *RipState {
@@ -489,6 +496,13 @@ func (rs *RipState) planTracks(n int) {
 	rs.totalTracks.Add(int64(n))
 }
 
+func (rs *RipState) plannedTrackTotal() int {
+	if rs == nil {
+		return 0
+	}
+	return int(rs.totalTracks.Load())
+}
+
 func (rs *RipState) trackDone() {
 	if rs == nil {
 		return
@@ -731,7 +745,114 @@ func (rs *RipState) remainderPaths() []string {
 	if start < 0 || start > len(rs.paths) {
 		start = 0
 	}
-	return append([]string{}, rs.paths[start:]...)
+	rs.streamMu.Lock()
+	defer rs.streamMu.Unlock()
+	if len(rs.streamedPaths) == 0 {
+		return append([]string{}, rs.paths[start:]...)
+	}
+	var out []string
+	for _, p := range rs.paths[start:] {
+		if !rs.streamedPaths[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (rs *RipState) markReleaseDelivered() {
+	if rs == nil {
+		return
+	}
+	rs.flushMu.Lock()
+	if !rs.flushStageOnly {
+		rs.flushSeq++
+	}
+	rs.flushMu.Unlock()
+}
+
+func (rs *RipState) setTrackHandler(fn func(ctx context.Context, path string) bool) {
+	if rs == nil {
+		return
+	}
+	rs.streamMu.Lock()
+	rs.trackReadyFn = fn
+	rs.streamMu.Unlock()
+}
+
+func (rs *RipState) hasTrackHandler() bool {
+	if rs == nil {
+		return false
+	}
+	rs.streamMu.Lock()
+	ok := rs.trackReadyFn != nil
+	rs.streamMu.Unlock()
+	return ok
+}
+
+func (rs *RipState) markStreamedPath(path string) {
+	if rs == nil || path == "" {
+		return
+	}
+	rs.streamMu.Lock()
+	if rs.streamedPaths == nil {
+		rs.streamedPaths = make(map[string]bool)
+	}
+	rs.streamedPaths[path] = true
+	rs.streamMu.Unlock()
+}
+
+func (rs *RipState) streamedTracks() int {
+	if rs == nil {
+		return 0
+	}
+	rs.streamMu.Lock()
+	n := rs.streamedCount
+	rs.streamMu.Unlock()
+	return n
+}
+
+func (rs *RipState) streamedMetaList() []AudioMeta {
+	if rs == nil {
+		return nil
+	}
+	rs.streamMu.Lock()
+	out := append([]AudioMeta(nil), rs.streamedMetas...)
+	rs.streamMu.Unlock()
+	return out
+}
+
+func (rs *RipState) streamTrack(ctx context.Context, path string) bool {
+	if rs == nil || path == "" {
+		return false
+	}
+	rs.streamMu.Lock()
+	fn := rs.trackReadyFn
+	rs.streamMu.Unlock()
+	if fn == nil {
+		return false
+	}
+	meta, hasMeta := rs.getMeta(path)
+	if !hasMeta {
+		meta.Title = filepath.Base(path)
+	}
+	if meta.SizeBytes <= 0 {
+		if info, err := os.Stat(path); err == nil {
+			meta.SizeBytes = info.Size()
+		}
+	}
+	ok := fn(ctx, path)
+	if ok {
+		rs.streamMu.Lock()
+		rs.streamedCount++
+		if rs.streamedPaths == nil {
+			rs.streamedPaths = make(map[string]bool)
+		}
+		rs.streamedPaths[path] = true
+		rs.streamedMetas = append(rs.streamedMetas, meta)
+		rs.streamMu.Unlock()
+		rs.removeFlushedFiles([]string{path})
+	}
+	return ok
 }
 
 // checkpointFlush is called at the top of each track-launch loop iteration. It is

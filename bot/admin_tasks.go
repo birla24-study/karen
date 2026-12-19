@@ -69,7 +69,7 @@ type UserPrefs struct {
 	CoverDelivery  string `json:"cover_delivery"`  // "" | photo | document
 	AnimatedArt    *bool  `json:"animated_art"`    // include motion artwork
 	EmbedCover     *bool  `json:"embed_cover"`     // embed cover in the audio file
-	DeliveryTarget string `json:"delivery_target"` // "" | ask | telegram | telegram_zip | gofile
+	DeliveryTarget string `json:"delivery_target"` // "" | ask | telegram
 	// Selected extras
 	AacType        string `json:"aac_type"`        // "" | aac-lc | aac | he-aac | binaural | downmix
 	ExplicitChoice string `json:"explicit_choice"` // "" | explicit | clean
@@ -78,7 +78,6 @@ type UserPrefs struct {
 	CoverSize      string `json:"cover_size"`      // "" | e.g. 1000x1000 | 3000x3000
 	Language       string `json:"language"`        // "" | metadata/lyric locale (e.g. ja, en)
 	MVMax          int    `json:"mv_max"`          // 0=inherit | 360|480|720|1080|2160 (max cap)
-	ArtistZip      string `json:"artist_zip"`      // "" | per_release | combined
 	SilentDelivery *bool  `json:"silent_delivery"` // disable_notification on sends
 	UpdatedAtUnix  int64  `json:"updated_at_unix"`
 }
@@ -846,15 +845,15 @@ func (b *TelegramBot) releaseDueJobs() {
 	}
 }
 
-// releaseJob dispatches a due job onto the download queue, always forced to
-// Gofile ZIP delivery. Must be called WITHOUT stateMu held.
+// releaseJob dispatches a due job onto the download queue. Must be called WITHOUT
+// stateMu held.
 func (b *TelegramBot) releaseJob(j *scheduledJob) {
 	switch j.Kind {
 	case "playlist":
-		_ = b.sendMessageWithReply(j.ChatID, "🌙 Sleeptime reached — starting your scheduled playlist rip (Gofile ZIP).", nil, j.ReplyToID)
-		b.enqueuePlaylistDownload(j.ChatID, j.ResourceID, j.ReplyToID, 0, transferModeGofileZip, j.ForceAAC, j.ForceAtmos, j.ForceFlac, false, j.UserID, j.Username, j.QuotaChargeID)
+		_ = b.sendMessageWithReply(j.ChatID, "🌙 Sleeptime reached — starting your scheduled playlist rip.", nil, j.ReplyToID)
+		b.enqueuePlaylistDownload(j.ChatID, j.ResourceID, j.ReplyToID, 0, transferModeTelegramIndividual, j.ForceAAC, j.ForceAtmos, j.ForceFlac, false, j.UserID, j.Username, j.QuotaChargeID)
 	case "artist":
-		_ = b.sendMessageWithReply(j.ChatID, "🌙 Sleeptime reached — starting your scheduled artist rip (Gofile ZIP).", nil, j.ReplyToID)
+		_ = b.sendMessageWithReply(j.ChatID, "🌙 Sleeptime reached — starting your scheduled artist rip.", nil, j.ReplyToID)
 		b.runArtistRipScoped(j.ChatID, j.UserID, j.Username, j.Storefront, j.ResourceID, j.Section, j.ReplyToID, j.ForceAAC, j.ForceAtmos, j.ForceFlac, j.QuotaChargeID)
 	}
 }
@@ -894,20 +893,6 @@ func (b *TelegramBot) scheduleOrRun(j *scheduledJob) {
 		capLabel = "huge playlist"
 	}
 
-	// Gofile re-rip dedup, BEFORE charging the quota or scheduling: heavy rips always
-	// deliver as Gofile ZIP, so a repeat of the same (content, tier) within 7 days is
-	// answered with the existing link(s) here at submit — never charged, never queued
-	// for the sleeptime window. dedupID folds the artist scope in so sections stay
-	// distinct.
-	format := b.resolveFormat(j.ChatID, j.ForceFlac)
-	variant := gofileDedupVariant(format, j.ForceAAC, j.ForceAtmos)
-	dedupID := j.ResourceID
-	if j.Kind == "artist" {
-		dedupID = artistDedupID(j.ResourceID, j.Section)
-	}
-	if b.checkGofileDedup(j.ChatID, j.ReplyToID, j.Kind, dedupID, variant) {
-		return
-	}
 	// Per-DAY quota: charge a slot at submission (refunded later if the rip doesn't
 	// finish). This replaces the old in-flight count, which a user could bypass inside
 	// the sleeptime window by chaining rips as each one finished. quotaCheckAndCharge
@@ -1175,15 +1160,12 @@ func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefr
 	}
 
 	// Always ONE job (one queue slot / board row / /stop) — never a per-release queue
-	// fan-out, which was the source of the 02:30 flood + silent drops. The user's
-	// ArtistZip pref now only picks the delivery shape: "combined" = one ZIP for the
-	// whole discography; anything else (the default) = one ZIP per release.
-	perRelease := b.getGlobalPrefs().ArtistZip != "combined"
-	b.runArtistRip(chatID, userID, username, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, scope.label, perRelease, quotaChargeID)
+	// fan-out. Tracks stream 1-by-1 directly to Telegram across each release.
+	b.runArtistRip(chatID, userID, username, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, scope.label, quotaChargeID)
 }
 
 // runArtistMusicVideos queues each of an artist's music videos as a direct
-// Gofile delivery (per item — MVs don't combine into one ZIP).
+// Gofile delivery (per item).
 func (b *TelegramBot) runArtistMusicVideos(chatID, userID int64, storefront string, items []ampapi.ArtistSectionItem, replyToID int) {
 	queued := 0
 	for _, mv := range items {
@@ -1196,42 +1178,20 @@ func (b *TelegramBot) runArtistMusicVideos(chatID, userID int64, storefront stri
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📺 Queued %d music video(s) (Gofile).", queued), nil, replyToID)
 }
 
-// runArtistRip enqueues ONE download job that rips an artist's releases sequentially.
-// It is always a single queue slot / board row / /stop — never a per-release fan-out.
-// perRelease picks the delivery shape:
-//   - true  : ship each release as its own Gofile ZIP (one link per album) the moment
-//             its rip finishes, reclaiming that release's disk before the next.
-//   - false : accumulate every release and deliver one combined Gofile ZIP at the end.
-//
-// The 20 GB byte-threshold valve stays active underneath either way (runDownload
-// enables it for every multi-track rip), composing through the shared flush cursor:
-// whatever unit would exceed the threshold (a single release when per-release, or the
-// whole discography when combined) is flushed in "Part N" chunks mid-rip so disk never
-// spikes. If task-concurrency is off (rs == nil) flushing is unavailable, so
-// per-release degrades to one final combined ZIP.
-func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac bool, label string, perRelease bool, quotaChargeID string) {
+// runArtistRip enqueues ONE download job that rips an artist's releases sequentially,
+// delivering each track 1-by-1 directly to Telegram and freeing disk as it goes.
+func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac bool, label string, quotaChargeID string) {
 	format := b.resolveFormat(chatID, forceFlac)
-	artistName := ampapi.GetArtistName(storefront, artistID, b.searchLanguage(), b.appleToken)
-	// Gofile re-rip dedup identity. Section is part of the content id so a "full-albums"
-	// rip never dedups against a "singles" rip of the same artist. Artist rips are always
-	// Gofile ZIP, so this is always set (when the tier is cacheable).
-	dedup := newGofileDedupInfo("artist", artistDedupID(artistID, section), format, artistName, forceAAC, forceAtmos, userID)
-	// Capture the rip state, ctx, and a "ripped at least one release" signal so the
-	// after() closure can settle the per-day quota. fn swallows per-release errors and
-	// returns nil even if every release failed, so releasesOK (not the fn error) is the
-	// success signal here. fn runs synchronously inside runDownload, which returns
-	// before after() fires in the SAME goroutine, so these need no extra locking.
 	var (
 		sharedRS   *RipState
 		sharedCtx  context.Context
 		releasesOK int
 	)
 	total := len(albums)
-	ok := b.enqueueDownloadWithAfter(chatID, userID, username, replyToID, 0, false, format, transferModeGofileZip, "artist:"+artistID, false, func(ctx context.Context) error {
+	ok := b.enqueueDownloadWithAfter(chatID, userID, username, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, false, func(ctx context.Context) error {
 		sharedCtx = ctx
 		rs := ripStateFrom(ctx)
 		sharedRS = rs
-		rs.setFlushName(artistName) // name the Gofile ZIP parts after the artist, not the "ALAC" folder
 		if forceAtmos {
 			if rs != nil {
 				rs.Atmos = true
@@ -1253,31 +1213,18 @@ func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, a
 				}
 			} else {
 				releasesOK++
-			}
-			if perRelease {
-				// Ship this release as its own ZIP and reclaim its disk before the next.
-				relName := alb.Name
-				if relName == "" {
-					relName = fmt.Sprintf("Release %d", i+1)
-				}
-				if err := rs.flushReleaseBoundary(ctx, relName); err != nil {
-					fmt.Printf("Artist rip: delivering release %q failed, folding into final delivery: %v\n", relName, err)
-				}
+				rs.markReleaseDelivered()
 			}
 		}
 		return nil
 	}, func() {
-		b.finalizeHeavyQuota(quotaChargeID, sharedRS, sharedCtx, releasesOK > 0, total, perRelease)
-	}, quotaChargeID, dedup)
+		b.finalizeHeavyQuota(quotaChargeID, sharedRS, sharedCtx, releasesOK > 0 || sharedRS.streamedTracks() > 0, total, true)
+	}, quotaChargeID, nil)
 	if !ok {
 		b.quotaRefund(quotaChargeID, 0) // never enqueued (queue full)
 		return
 	}
-	if perRelease {
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → one Gofile ZIP per album).", label, len(albums)), nil, replyToID)
-	} else {
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → one combined Gofile ZIP).", label, len(albums)), nil, replyToID)
-	}
+	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → Telegram).", label, len(albums)), nil, replyToID)
 }
 
 // playlistSleeptimeThreshold is the track count above which a non-admin's

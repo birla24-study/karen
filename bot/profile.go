@@ -47,16 +47,13 @@ var (
 		{"", "Default"}, {"photo", "Photo"}, {"document", "Document"},
 	}
 	pfTargetChoices = []pfChoice{
-		{"", "Default"}, {"ask", "Ask"}, {"telegram", "Telegram"}, {"telegram_zip", "Telegram ZIP"}, {"gofile", "Gofile"},
+		{"", "Default"}, {"telegram", "Direct"}, {"ask", "Ask"},
 	}
 	pfLanguageChoices = []pfChoice{
 		{"", "Default"}, {"en", "English"}, {"ja", "日本語"}, {"ko", "한국어"}, {"zh-Hans", "简体"}, {"zh-Hant", "繁體"},
 	}
 	pfMVChoices = []pfChoice{
 		{"0", "Default"}, {"360", "360p"}, {"480", "480p"}, {"720", "720p"}, {"1080", "1080p"}, {"2160", "2160p"},
-	}
-	pfArtistZipChoices = []pfChoice{
-		{"", "Default"}, {"per_release", "Per release"}, {"combined", "Combined"},
 	}
 )
 
@@ -255,7 +252,7 @@ func panelForField(parts []string) string {
 		return "lyrics"
 	case "cover_delivery":
 		return "artwork"
-	case "delivery_target", "language", "mv_max", "artist_zip":
+	case "delivery_target", "language", "mv_max":
 		return "delivery"
 	}
 	return "root"
@@ -300,8 +297,6 @@ func applyProfileSet(p *UserPrefs, field, value string) {
 		} else {
 			p.MVMax = n
 		}
-	case "artist_zip":
-		p.ArtistZip = toggleSame(p.ArtistZip, value)
 	}
 }
 
@@ -526,7 +521,6 @@ func deliverySummaryRows(p UserPrefs) [][2]string {
 		{"Delivery target", choiceLabel(pfTargetChoices, p.DeliveryTarget)},
 		{"Lyric language", choiceLabel(pfLanguageChoices, p.Language)},
 		{"MV resolution", mvLabel(p.MVMax)},
-		{"Artist zip", choiceLabel(pfArtistZipChoices, p.ArtistZip)},
 	}
 }
 
@@ -614,8 +608,6 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 			choiceRows("language", pfLanguageChoices, p.Language),
 			labelRow("MV resolution"),
 			choiceRows("mv_max", pfMVChoices, strconv.Itoa(p.MVMax)),
-			labelRow("Artist zip"),
-			choiceRows("artist_zip", pfArtistZipChoices, p.ArtistZip),
 			backRow(),
 		)}
 	default: // root

@@ -106,6 +106,8 @@ type AudioMeta struct {
 	PlaylistArtist     string
 	PlaylistArtworkURL string
 	PlaylistTrackCount int
+	AlbumTrackCount    int
+	SizeBytes          int64
 }
 
 func loadConfig() error {
@@ -221,6 +223,12 @@ func recordDownloadedTrack(ctx context.Context, track *task.Track) {
 	// album_zip artifact key). Playlists/stations have no album identity here.
 	if track.PreType == "albums" {
 		meta.AlbumID = strings.TrimSpace(track.PreID)
+		if !rs.song() {
+			meta.AlbumTrackCount = track.TaskTotal
+		}
+	}
+	if info, err := os.Stat(track.SavePath); err == nil {
+		meta.SizeBytes = info.Size()
 	}
 	if track.PreType == "playlists" {
 		meta.PlaylistName = strings.TrimSpace(track.PlaylistData.Attributes.Name)
@@ -992,7 +1000,7 @@ func reconcileRelease(releaseID, releaseName string, tracks []task.Track, select
 		return
 	}
 
-	if len(retryIndexes) > 0 {
+	if len(retryIndexes) > 0 && !rs.hasTrackHandler() {
 		fmt.Printf("Release check: %d/%d tracks complete; retrying %d failed track(s).\n", completed, len(selected), len(retryIndexes))
 		cfg := rs.ripConfig()
 		for _, idx := range retryIndexes {
@@ -1057,6 +1065,27 @@ func reconcileRelease(releaseID, releaseName string, tracks []task.Track, select
 	rs.recordReleaseWarning(warning)
 }
 
+const songFetchCooldown = 3 * time.Second
+
+func sleepWithContext(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if ctx == nil {
+		time.Sleep(d)
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
 func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1069,6 +1098,12 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	ctr := rs.ctr()
 	cfg := rs.ripConfig()
 	ctr.Inc(&ctr.Total)
+	fetchedFromApple := false
+	defer func() {
+		if fetchedFromApple && ctx.Err() == nil {
+			sleepWithContext(ctx, songFetchCooldown)
+		}
+	}()
 	var trackProgress apputils.ProgressFunc
 	if tp := rs.progress(track); tp != nil {
 		trackProgress = tp
@@ -1078,10 +1113,12 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	fmt.Printf("Track %d of %d: %s\n", track.TaskNum, track.TaskTotal, track.Type)
 
 	if track.PreType == "playlists" && cfg.UseSongInfoForPlaylist {
+		fetchedFromApple = true
 		track.GetAlbumData(token)
 	}
 
 	if track.Type == "music-videos" {
+		fetchedFromApple = true
 		err := mvDownloader(ctx, track.ID, track.SaveDir, token, track.Storefront, track, trackProgress)
 		if err != nil {
 			fmt.Println("\u26A0 Failed to dl MV:", err)
@@ -1110,6 +1147,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 
 	// If AAC-LC, get M3U8 via WebPlayback; otherwise use track.M3u8
 	var downloadM3u8 string
+	fetchedFromApple = true
 	if needDlAacLc {
 		err = withWrapperRetry(ctx, "WebPlayback", func(wm *wmclient.Client) error {
 			var e error
@@ -1557,6 +1595,22 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 		if exists {
 			ctr.Success++
 			rs.markDone(station.ID, 1)
+			rs.addPath(trackPath)
+			rs.putMeta(trackPath, AudioMeta{
+				TrackID:   station.ID,
+				Title:     station.Name,
+				Performer: "Apple Music Station",
+				AlbumName: station.Name,
+				Quality:   "256Kbps",
+				Codec:     "AAC",
+			})
+			if rs.hasTrackHandler() {
+				rs.streamTrack(ctx, trackPath)
+				if covPath != "" && !isInUse(covPath) {
+					_ = os.Remove(covPath)
+				}
+				_ = os.Remove(playlistFolderPath)
+			}
 
 			fmt.Println("Radio already exists locally.")
 			return nil
@@ -1595,6 +1649,22 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 		}
 		ctr.Success++
 		rs.markDone(station.ID, 1)
+		rs.addPath(trackPath)
+		rs.putMeta(trackPath, AudioMeta{
+			TrackID:   station.ID,
+			Title:     station.Name,
+			Performer: "Apple Music Station",
+			AlbumName: station.Name,
+			Quality:   "256Kbps",
+			Codec:     "AAC",
+		})
+		if rs.hasTrackHandler() {
+			rs.streamTrack(ctx, trackPath)
+			if covPath != "" && !isInUse(covPath) {
+				_ = os.Remove(covPath)
+			}
+			_ = os.Remove(playlistFolderPath)
+		}
 		return nil
 	}
 
@@ -1616,9 +1686,38 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 	}
 
 	concurrency := rs.wrapperBudget()
+	if rs.hasTrackHandler() {
+		concurrency = 1
+	}
 	// Record the full planned track count up front so the scheduler's head
 	// remaining-tracks gate sees album-remaining, not the sem-capped in-flight count.
 	rs.planTracks(len(selected))
+	if rs.hasTrackHandler() {
+		for i := range station.Tracks {
+			i++
+			if !isInArray(selected, i) {
+				continue
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			trackIdx := i - 1
+			outcome := runTrackAttempt(&station.Tracks[trackIdx], token, ctx)
+			if outcome == trackRetryableFailure && ctx.Err() == nil {
+				prepareTrackRetry(&station.Tracks[trackIdx], cfg)
+				outcome = runTrackAttempt(&station.Tracks[trackIdx], token, ctx)
+			}
+			if outcome == trackSucceeded {
+				rs.streamTrack(ctx, station.Tracks[trackIdx].SavePath)
+			}
+			rs.trackDone()
+		}
+		if covPath != "" && !isInUse(covPath) {
+			_ = os.Remove(covPath)
+		}
+		_ = os.Remove(playlistFolderPath)
+		return nil
+	}
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 	for i := range station.Tracks {
@@ -2021,13 +2120,49 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 	// head (and for CLI / flag-off), a smaller k for a borrower — so we never hold
 	// more wrapper clients than granted.
 	concurrency := rs.wrapperBudget()
+	if rs.hasTrackHandler() {
+		concurrency = 1
+	}
 	// Record the full planned track count up front so the scheduler's head
 	// remaining-tracks gate sees album-remaining, not the sem-capped in-flight count.
 	// (Already-downloaded tracks skipped on resume keep this slightly conservative,
 	// which only makes the head marginally more willing to lend — harmless.)
 	rs.planTracks(len(selected))
-	sem := make(chan struct{}, concurrency)
 	outcomes := make([]trackOutcome, len(album.Tracks))
+	if rs.hasTrackHandler() {
+		for i := range album.Tracks {
+			i++
+			if rs.isDone(albumId, i) {
+				ctr.Inc(&ctr.Total)
+				ctr.Inc(&ctr.Success)
+				outcomes[i-1] = trackSucceeded
+				continue
+			}
+			if !isInArray(selected, i) {
+				continue
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			trackIdx := i - 1
+			outcomes[trackIdx] = runTrackAttempt(&album.Tracks[trackIdx], token, ctx)
+			if outcomes[trackIdx] == trackRetryableFailure && ctx.Err() == nil {
+				prepareTrackRetry(&album.Tracks[trackIdx], cfg)
+				outcomes[trackIdx] = runTrackAttempt(&album.Tracks[trackIdx], token, ctx)
+			}
+			if outcomes[trackIdx] == trackSucceeded {
+				rs.streamTrack(ctx, album.Tracks[trackIdx].SavePath)
+			}
+			rs.trackDone()
+		}
+		reconcileRelease(albumId, album.SaveName, album.Tracks, selected, outcomes, token, ctx, nil)
+		if covPath != "" && !isInUse(covPath) {
+			_ = os.Remove(covPath)
+		}
+		_ = os.Remove(albumFolderPath)
+		return nil
+	}
+	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 	for i := range album.Tracks {
 		i++
@@ -2273,6 +2408,38 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		selected = playlist.ShowSelect()
 	}
 
+	if rs.hasTrackHandler() {
+		rs.planTracks(len(selected))
+		for i := range playlist.Tracks {
+			i++
+			if rs.isDone(playlistId, i) {
+				ctr.Inc(&ctr.Total)
+				ctr.Inc(&ctr.Success)
+				continue
+			}
+			if !isInArray(selected, i) {
+				continue
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			trackIdx := i - 1
+			outcome := runTrackAttempt(&playlist.Tracks[trackIdx], token, ctx)
+			if outcome == trackRetryableFailure && ctx.Err() == nil {
+				prepareTrackRetry(&playlist.Tracks[trackIdx], cfg)
+				outcome = runTrackAttempt(&playlist.Tracks[trackIdx], token, ctx)
+			}
+			if outcome == trackSucceeded {
+				rs.streamTrack(ctx, playlist.Tracks[trackIdx].SavePath)
+			}
+			rs.trackDone()
+		}
+		if covPath != "" && !isInUse(covPath) {
+			_ = os.Remove(covPath)
+		}
+		_ = os.Remove(playlistFolderPath)
+		return nil
+	}
 	concurrency := rs.wrapperBudget()
 	// Record the full planned track count up front so the scheduler's head
 	// remaining-tracks gate sees album-remaining, not the sem-capped in-flight count.
@@ -2699,6 +2866,9 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	// it the same way it finds audio tracks. Used by both the cached and freshly-ripped
 	// paths so a cached file is still delivered/uploaded. Harmless for the CLI path.
 	registerMV := func() {
+		if track != nil {
+			track.SavePath = mvOutPath
+		}
 		rs := ripStateFrom(ctx)
 		rs.addPath(mvOutPath)
 		mvMeta := AudioMeta{
