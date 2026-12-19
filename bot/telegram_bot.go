@@ -3818,7 +3818,8 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	}
 }
 
-// deliverTelegramIndividual uploads tracks as audio messages in groups of up to 10 via MTProto with cover art.
+// deliverTelegramIndividual uploads tracks one at a time as standalone audio
+// messages via MTProto with cover art (ungrouped, never batched into a media group).
 func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, replyToID int, format string, status *DownloadStatus, ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
 		status.UpdateSync("Cancelled", 0, 0)
@@ -3901,126 +3902,22 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 		return
 	}
 
-	// Chunk the audio tracks into groups of up to 10
-	const maxGroupSize = 10
-	for i := 0; i < len(audioPaths); i += maxGroupSize {
+	// Send each audio track individually (never grouped via SendMultiMedia).
+	for i, path := range audioPaths {
 		if ctx != nil && ctx.Err() != nil {
 			status.UpdateSync("Cancelled", 0, 0)
 			return
 		}
-		end := i + maxGroupSize
-		if end > len(audioPaths) {
-			end = len(audioPaths)
+		meta, hasMeta := getDownloadedMeta(ctx, path)
+		phase := "Uploading"
+		if len(audioPaths) > 1 {
+			phase = fmt.Sprintf("Uploading %d/%d", i+1, len(audioPaths))
 		}
-		chunk := audioPaths[i:end]
-
-		// Prepare AudioGroupItem slice
-		var groupItems []AudioGroupItem
-		for _, path := range chunk {
-			meta, hasMeta := getDownloadedMeta(ctx, path)
-			title := filepath.Base(path)
-			performer := ""
-			durationSecs := 0
-			if hasMeta {
-				title = meta.Title
-				performer = meta.Performer
-				if meta.DurationMillis > 0 {
-					durationSecs = int(meta.DurationMillis / 1000)
-				}
-			}
-
-			// Prepare thumbnail
-			thumbPath := ""
-			coverPath := findCoverFile(filepath.Dir(path))
-			if coverPath != "" {
-				if tp, err := makeTelegramThumb(coverPath); err == nil {
-					thumbPath = tp
-				}
-			}
-
-			info, err := os.Stat(path)
-			var sizeBytes int64
-			if err == nil {
-				sizeBytes = info.Size()
-			}
-			bitrateKbps := calcBitrateKbps(sizeBytes, meta.DurationMillis)
-			caption := formatTelegramCaption(sizeBytes, bitrateKbps, format)
-
-			groupItems = append(groupItems, AudioGroupItem{
-				FilePath:     path,
-				Title:        title,
-				Performer:    performer,
-				DurationSecs: durationSecs,
-				Caption:      caption,
-				ThumbPath:    thumbPath,
-			})
-		}
-
-		// Send as group
-		err := b.mtproto.UploadAndSendAudioGroup(chatID, groupItems, replyToID, status, ctx)
-
-		if err != nil {
-			if ctx != nil && ctx.Err() != nil {
-				// Clean up thumbnails
-				for _, item := range groupItems {
-					if item.ThumbPath != "" {
-						_ = os.Remove(item.ThumbPath)
-					}
-				}
-				status.UpdateSync("Cancelled", 0, 0)
-				return
-			}
-			fmt.Printf("MTProto group upload failed (chatID=%d): %v. Falling back to individual upload...\n", chatID, err)
-			status.Update(fmt.Sprintf("⚠️ Group upload failed: %v. Sending individually via MTProto...", err), 0, 0)
-
-			// Fallback: send each file in the group individually via MTProto first
-			for _, item := range groupItems {
-				if ctx != nil && ctx.Err() != nil {
-					// Clean up thumbnails
-					for _, it := range groupItems {
-						if it.ThumbPath != "" {
-							_ = os.Remove(it.ThumbPath)
-						}
-					}
-					status.UpdateSync("Cancelled", 0, 0)
-					return
-				}
-
-				errIndiv := b.mtproto.UploadAndSendAudio(
-					chatID,
-					item.FilePath,
-					item.Title,
-					item.Performer,
-					item.DurationSecs,
-					item.Caption,
-					item.ThumbPath,
-					replyToID,
-					status,
-					ctx,
-				)
-				if errIndiv != nil {
-					fmt.Printf("MTProto individual upload failed for %s: %v. Falling back to Gofile...\n", filepath.Base(item.FilePath), errIndiv)
-					status.Update(fmt.Sprintf("Upload failed for %s: %v. Uploading to Gofile...", item.Title, errIndiv), 0, 0)
-
-					downloadLink, gofileErr := apputils.UploadToGofile(ctx, item.FilePath, Config.GofileToken)
-					if gofileErr == nil {
-						msg := fmt.Sprintf("File: %s\nDownload Link: %s", filepath.Base(item.FilePath), downloadLink)
-						_ = b.sendMessageWithReply(chatID, msg, nil, replyToID)
-						sentAny = true
-					}
-				} else {
-					sentAny = true
-				}
-			}
-		} else {
+		if b.deliverSingleTrackWithPhase(chatID, path, replyToID, format, meta, hasMeta, phase, status, ctx) {
 			sentAny = true
-		}
-
-		// Clean up thumbnails
-		for _, item := range groupItems {
-			if item.ThumbPath != "" {
-				_ = os.Remove(item.ThumbPath)
-			}
+		} else if ctx != nil && ctx.Err() != nil {
+			status.UpdateSync("Cancelled", 0, 0)
+			return
 		}
 	}
 
@@ -4142,8 +4039,14 @@ func (b *TelegramBot) deliverAudioViaPool(chatID int64, audioPaths []string, rep
 
 // deliverSingleTrackFallback sends one track directly to the user via the main
 // MTProto client, then Gofile, when the pool path failed for that track. Returns
-// true on success. Mirrors the per-item fallback in the single-client group path.
+// true on success.
 func (b *TelegramBot) deliverSingleTrackFallback(chatID int64, path string, replyToID int, format string, meta AudioMeta, hasMeta bool, status *DownloadStatus, ctx context.Context) bool {
+	return b.deliverSingleTrackWithPhase(chatID, path, replyToID, format, meta, hasMeta, "Uploading", status, ctx)
+}
+
+// deliverSingleTrackWithPhase sends one track directly to the user via the main
+// MTProto client (using phase for the status board), falling back to Gofile on failure.
+func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, replyToID int, format string, meta AudioMeta, hasMeta bool, phase string, status *DownloadStatus, ctx context.Context) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
@@ -4173,7 +4076,7 @@ func (b *TelegramBot) deliverSingleTrackFallback(chatID int64, path string, repl
 	caption := formatTelegramCaption(sizeBytes, calcBitrateKbps(sizeBytes, meta.DurationMillis), format)
 
 	if b.mtproto != nil && b.mtproto.IsReady() {
-		if err := b.mtproto.UploadAndSendAudio(chatID, path, title, performer, durationSecs, caption, thumbPath, replyToID, status, ctx); err == nil {
+		if err := b.mtproto.UploadAndSendAudioWithPhase(chatID, path, title, performer, durationSecs, caption, thumbPath, replyToID, phase, status, ctx); err == nil {
 			return true
 		} else if ctx != nil && ctx.Err() != nil {
 			return false

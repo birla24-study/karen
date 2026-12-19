@@ -547,8 +547,29 @@ func (m *MTProtoClient) UploadAndSendAudio(
 	status *DownloadStatus,
 	ctx context.Context,
 ) error {
+	return m.UploadAndSendAudioWithPhase(chatID, filePath, title, performer, durationSecs, caption, thumbPath, replyToID, "Uploading", status, ctx)
+}
+
+// UploadAndSendAudioWithPhase is like UploadAndSendAudio but lets callers pass a
+// batch-aware phase label (e.g. "Uploading 2/12") for the live status board.
+func (m *MTProtoClient) UploadAndSendAudioWithPhase(
+	chatID int64,
+	filePath string,
+	title string,
+	performer string,
+	durationSecs int,
+	caption string,
+	thumbPath string,
+	replyToID int,
+	phase string,
+	status *DownloadStatus,
+	ctx context.Context,
+) error {
+	if phase == "" {
+		phase = "Uploading"
+	}
 	return m.withUploadRetry(ctx, "audio upload", func(api *tg.Client) error {
-		return m.uploadAndSendAudioOnce(api, chatID, filePath, title, performer, durationSecs, caption, thumbPath, replyToID, status, ctx)
+		return m.uploadAndSendAudioOnce(api, chatID, filePath, title, performer, durationSecs, caption, thumbPath, replyToID, phase, status, ctx)
 	})
 }
 
@@ -563,17 +584,18 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 	caption string,
 	thumbPath string,
 	replyToID int,
+	phase string,
 	status *DownloadStatus,
 	ctx context.Context,
 ) error {
 	u := uploader.NewUploader(api).WithPartSize(uploadPartSize).WithThreads(uploadThreads)
 	if status != nil {
-		u = u.WithProgress(&UploadProgress{status: status, phase: "Uploading"})
+		u = u.WithProgress(&UploadProgress{status: status, phase: phase})
 	}
 
 	// Upload audio file
 	if status != nil {
-		status.Update("Uploading", 0, 0)
+		status.Update(phase, 0, 0)
 	}
 	audioFile, err := u.FromPath(ctx, filePath)
 	if err != nil {
