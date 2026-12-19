@@ -19,6 +19,9 @@ func GetToken() (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", StatusError(resp)
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -43,6 +46,9 @@ func GetToken() (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", StatusError(resp)
+	}
 
 	body, err = io.ReadAll(resp.Body)
 	if err != nil {

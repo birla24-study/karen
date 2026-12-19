@@ -253,6 +253,11 @@ type TelegramBot struct {
 	// bandwidth accumulates cumulative UL/DL bytes for the /sys quota line. It owns
 	// its own lock + persistence file; set once at construction (no lock needed).
 	bandwidth *bandwidthTracker
+
+	// rateLimitMu/rateLimitNotice debounce standalone chat warnings when Apple
+	// returns 429 Too Many Requests so queued failures don't spam identical replies.
+	rateLimitMu     sync.Mutex
+	rateLimitNotice map[int64]time.Time
 }
 
 type PendingSelection struct {
@@ -766,6 +771,7 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 		pendingReports:   make(map[reportKey]*pendingReport),
 		bootTime:         time.Now(),
 		bandwidth:        newBandwidthTracker(bandwidthFile),
+		rateLimitNotice:  make(map[int64]time.Time),
 	}
 	bot.loadCache()
 	bot.loadState()
@@ -2298,6 +2304,10 @@ func (b *TelegramBot) handleSearch(chatID int64, userID int64, kind string, quer
 	offset := 0
 	items, hasNext, err := b.fetchSearchPage(kind, query, offset)
 	if err != nil {
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+			return
+		}
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Search failed: %v", err), nil, replyToID)
 		return
 	}
@@ -2379,6 +2389,10 @@ func (b *TelegramBot) showArtistAlbums(chatID int64, userID int64, artistID stri
 	}
 	albums, hasNext, err := apputils.FetchArtistAlbums(Config.Storefront, artistID, b.appleToken, b.searchLimit, 0, b.searchLanguage())
 	if err != nil {
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+			return
+		}
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Failed to load artist albums: %v", err), nil, replyToID)
 		return
 	}
@@ -2521,7 +2535,11 @@ func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int, clicker
 	case "song", "album", "artist":
 		items, hasNext, err = b.fetchSearchPage(pending.Kind, pending.Query, newOffset)
 		if err != nil {
-			_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Search failed: %v", err), nil)
+			msg := fmt.Sprintf("Search failed: %v", err)
+			if isAppleRateLimitErr(err) {
+				msg = appleRateLimitUserNotice
+			}
+			_ = b.editMessageText(chatID, messageID, msg, nil)
 			return ""
 		}
 		if len(items) == 0 {
@@ -2531,7 +2549,11 @@ func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int, clicker
 	case "artist_album":
 		items, hasNext, err = apputils.FetchArtistAlbums(Config.Storefront, pending.Query, b.appleToken, b.searchLimit, newOffset, b.searchLanguage())
 		if err != nil {
-			_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Failed to load artist albums: %v", err), nil)
+			msg := fmt.Sprintf("Failed to load artist albums: %v", err)
+			if isAppleRateLimitErr(err) {
+				msg = appleRateLimitUserNotice
+			}
+			_ = b.editMessageText(chatID, messageID, msg, nil)
 			return ""
 		}
 		if len(items) == 0 {
@@ -3606,6 +3628,38 @@ func (b *TelegramBot) catalogTryServeAlbumZip(chatID int64, albumID string, repl
 	return true
 }
 
+const (
+	appleRateLimitUserNotice     = "⚠️ Apple Music is returning Too Many Requests (429). Please stop sending download/search requests for a few minutes and try again later."
+	appleRateLimitNoticeCooldown = 30 * time.Second
+)
+
+func isAppleRateLimitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ampapi.ErrRateLimited) {
+		return true
+	}
+	return isAppleRateLimitMessage(err.Error())
+}
+
+func (b *TelegramBot) sendAppleRateLimitNotice(chatID int64, replyToID int) {
+	if b == nil || chatID == 0 {
+		return
+	}
+	b.rateLimitMu.Lock()
+	if b.rateLimitNotice == nil {
+		b.rateLimitNotice = make(map[int64]time.Time)
+	}
+	if last, ok := b.rateLimitNotice[chatID]; ok && time.Since(last) < appleRateLimitNoticeCooldown {
+		b.rateLimitMu.Unlock()
+		return
+	}
+	b.rateLimitNotice[chatID] = time.Now()
+	b.rateLimitMu.Unlock()
+	_ = b.sendMessageWithReply(chatID, appleRateLimitUserNotice, nil, replyToID)
+}
+
 // friendlyTaskError turns an internal error into a concise, user-facing one-liner
 // for the status board. Cancellation reads as "Cancelled"; everything else is
 // trimmed to a single capped line so raw ffmpeg/mp4decrypt stderr and segment URLs
@@ -3616,6 +3670,9 @@ func friendlyTaskError(prefix string, err error) string {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return "⛔ Cancelled."
+	}
+	if isAppleRateLimitErr(err) {
+		return "❌ " + prefix + ": Apple rate limit (429 Too Many Requests) — please stop sending requests and wait a few minutes."
 	}
 	msg := strings.TrimSpace(err.Error())
 	if i := strings.IndexAny(msg, "\n\r"); i >= 0 {
@@ -3786,10 +3843,16 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	if err != nil {
 		fmt.Printf("rip failed (chat %d, task %s): %v\n", chatID, req.taskID, err)
 		status.UpdateSync(friendlyTaskError("Download failed", err), 0, 0)
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+		}
 		return
 	}
 
 	rs.setProgressFactory(nil)
+	if rs.hasRateLimitFailure() {
+		b.sendAppleRateLimitNotice(chatID, replyToID)
+	}
 	if warning := rs.releaseWarningSummary(); warning != "" {
 		_ = b.sendMessageWithReply(chatID, "⚠️ Release incomplete after the automatic retry:\n"+warning, nil, replyToID)
 	}
@@ -3809,6 +3872,10 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 		if flushed {
 			status.UpdateSync(fmt.Sprintf("✅ Delivered in %d part(s) to Gofile.", rs.flushSeq), 0, 0)
 			status.Stop()
+			return
+		}
+		if rs.hasRateLimitFailure() {
+			status.UpdateSync("No files were downloaded: Apple rate limit (429 Too Many Requests) — please stop sending requests and wait a few minutes.", 0, 0)
 			return
 		}
 		if summary := rs.failureSummary(); summary != "" {
@@ -5916,7 +5983,8 @@ func (s *DownloadStatus) finishedAsFailure() bool {
 	s.mu.Lock()
 	p := strings.ToLower(strings.TrimSpace(s.latestPhase))
 	s.mu.Unlock()
-	return strings.Contains(p, "fail") || strings.Contains(p, "cancel") || strings.HasPrefix(p, "no files")
+	return strings.Contains(p, "fail") || strings.Contains(p, "cancel") || strings.HasPrefix(p, "no files") ||
+		strings.Contains(p, "rate limit") || strings.Contains(p, "too many requests")
 }
 
 // Stop retires this task's board (idempotent). It's a thin alias to retireBoard so

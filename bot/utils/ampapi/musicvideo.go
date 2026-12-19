@@ -2,7 +2,6 @@ package ampapi
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -41,7 +40,7 @@ func GetMusicVideoResp(storefront string, id string, language string, token stri
 	}
 	defer do.Body.Close()
 	if do.StatusCode != http.StatusOK {
-		return nil, errors.New(do.Status)
+		return nil, StatusError(do)
 	}
 	obj := new(MusicVideoResp)
 	err = json.NewDecoder(do.Body).Decode(&obj)

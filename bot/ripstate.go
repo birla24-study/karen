@@ -983,6 +983,56 @@ func (rs *RipState) failureSummary() string {
 	return summarizeFailures(rs.failures)
 }
 
+func (rs *RipState) hasRateLimitFailure() bool {
+	if rs == nil {
+		downloadFailureMu.Lock()
+		defer downloadFailureMu.Unlock()
+		for _, msg := range lastDownloadFailures {
+			if isAppleRateLimitMessage(msg) {
+				return true
+			}
+		}
+		return false
+	}
+	rs.failMu.Lock()
+	defer rs.failMu.Unlock()
+	for _, msg := range rs.failures {
+		if isAppleRateLimitMessage(msg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAppleRateLimitMessage(msg string) bool {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "too many requests") {
+		return true
+	}
+	for i := 0; i+3 <= len(s); i++ {
+		if s[i:i+3] != "429" {
+			continue
+		}
+		prevDigit := i > 0 && s[i-1] >= '0' && s[i-1] <= '9'
+		nextDigit := i+3 < len(s) && s[i+3] >= '0' && s[i+3] <= '9'
+		if prevDigit || nextDigit {
+			continue
+		}
+		if i == 0 {
+			return true
+		}
+		prefix := s[:i]
+		if strings.HasSuffix(prefix, "status ") || strings.HasSuffix(prefix, "status: ") ||
+			strings.HasSuffix(prefix, "http ") || strings.HasSuffix(prefix, ": ") {
+			return true
+		}
+	}
+	return false
+}
+
 func (rs *RipState) recordReleaseWarning(msg string) {
 	msg = strings.TrimSpace(msg)
 	if msg == "" {

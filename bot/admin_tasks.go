@@ -1113,6 +1113,10 @@ func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefr
 	items, err := ampapi.ListArtistSection(storefront, artistID, scope.apiPath, b.searchLanguage(), b.appleToken)
 	if err != nil {
 		b.quotaRefund(quotaChargeID, 0) // never enqueued → return the slot
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+			return
+		}
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Failed to load this artist's %s: %v", scope.label, err), nil, replyToID)
 		return
 	}
@@ -1204,6 +1208,9 @@ func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, a
 			}
 			if err := ripAlbum(alb.ID, b.appleToken, storefront, "", forceAAC, ctx); err != nil {
 				fmt.Printf("Artist rip: release %d/%d (%s) failed: %v\n", i+1, len(albums), alb.ID, err)
+				if isAppleRateLimitErr(err) {
+					return err
+				}
 			} else {
 				releasesOK++
 			}
@@ -1244,6 +1251,10 @@ const playlistSleeptimeThreshold = 100
 func (b *TelegramBot) routePlaylistNonAdmin(chatID, userID int64, username, storefront, playlistID, link string, replyToID int, headlessMode string, forceAAC, forceAtmos, forceFlac, noCache bool) {
 	resp, err := ampapi.GetPlaylistResp(orStorefront(storefront), playlistID, b.searchLanguage(), b.appleToken)
 	if err != nil || resp == nil || len(resp.Data) == 0 {
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+			return
+		}
 		// Restriction mode fails closed: without the size we can't tell a small playlist
 		// from a large one, and large ones are donor-only.
 		if b.isRestrictedMember(userID, username) {
@@ -1702,6 +1713,10 @@ func (b *TelegramBot) handleCount(chatID int64, link string, replyToID int) {
 		}
 		resp, err := ampapi.GetAlbumResp(orStorefront(sf), albumID, b.searchLanguage(), b.appleToken)
 		if err != nil || resp == nil || len(resp.Data) == 0 {
+			if isAppleRateLimitErr(err) {
+				b.sendAppleRateLimitNotice(chatID, replyToID)
+				return
+			}
 			_ = b.sendMessageWithReply(chatID, "Couldn't load that album.", nil, replyToID)
 			return
 		}
@@ -1733,6 +1748,10 @@ func (b *TelegramBot) handleCount(chatID int64, link string, replyToID int) {
 	if sf, playlistID := checkUrlPlaylist(link); playlistID != "" {
 		resp, err := ampapi.GetPlaylistResp(orStorefront(sf), playlistID, b.searchLanguage(), b.appleToken)
 		if err != nil || resp == nil || len(resp.Data) == 0 {
+			if isAppleRateLimitErr(err) {
+				b.sendAppleRateLimitNotice(chatID, replyToID)
+				return
+			}
 			_ = b.sendMessageWithReply(chatID, "Couldn't load that playlist.", nil, replyToID)
 			return
 		}
@@ -1782,6 +1801,10 @@ func (b *TelegramBot) handleCount(chatID int64, link string, replyToID int) {
 func (b *TelegramBot) countSong(chatID int64, storefront, songID, sfCode string, replyToID int) {
 	resp, err := ampapi.GetSongResp(storefront, songID, b.searchLanguage(), b.appleToken)
 	if err != nil || resp == nil || len(resp.Data) == 0 {
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+			return
+		}
 		_ = b.sendMessageWithReply(chatID, "🎵 1 streamable track.", nil, replyToID)
 		return
 	}
@@ -1850,6 +1873,10 @@ func (b *TelegramBot) countSong(chatID int64, storefront, songID, sfCode string,
 func (b *TelegramBot) countMusicVideo(chatID int64, storefront, mvID, sfCode string, replyToID int) {
 	resp, err := ampapi.GetMusicVideoResp(storefront, mvID, b.searchLanguage(), b.appleToken)
 	if err != nil || resp == nil || len(resp.Data) == 0 {
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+			return
+		}
 		_ = b.sendMessageWithReply(chatID, "🎬 That's a music video — 1 rip-able item.", nil, replyToID)
 		return
 	}
@@ -1995,6 +2022,10 @@ func hasTrait(traits []string, t string) bool {
 func (b *TelegramBot) countArtist(chatID int64, storefront, artistID, sfCode string, replyToID int) {
 	albums, err := ampapi.GetArtistAlbums(storefront, artistID, b.searchLanguage(), b.appleToken)
 	if err != nil {
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+			return
+		}
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Failed to load this artist: %v", err), nil, replyToID)
 		return
 	}

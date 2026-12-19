@@ -2,7 +2,6 @@ package ampapi
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -35,7 +34,7 @@ func GetStationResp(storefront string, id string, language string, token string)
 	}
 	defer do.Body.Close()
 	if do.StatusCode != http.StatusOK {
-		return nil, errors.New(do.Status)
+		return nil, StatusError(do)
 	}
 	obj := new(StationResp)
 	err = json.NewDecoder(do.Body).Decode(&obj)
@@ -75,7 +74,7 @@ func GetStationAssetsUrlAndServerUrl(id string, mutoken string, token string) (s
 	}
 	defer do.Body.Close()
 	if do.StatusCode != http.StatusOK {
-		return "", "", errors.New(do.Status)
+		return "", "", StatusError(do)
 	}
 	obj := new(StationAssets)
 	err = json.NewDecoder(do.Body).Decode(&obj)
@@ -116,7 +115,7 @@ func GetStationNextTracks(id, mutoken, language, token string) (*TrackResp, erro
 	}
 	defer do.Body.Close()
 	if do.StatusCode != http.StatusOK {
-		return nil, errors.New(do.Status)
+		return nil, StatusError(do)
 	}
 	obj := new(TrackResp)
 	err = json.NewDecoder(do.Body).Decode(&obj)

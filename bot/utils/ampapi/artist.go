@@ -2,7 +2,6 @@ package ampapi
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -128,7 +127,7 @@ func GetArtistAlbums(storefront, artistID, language, token string) ([]ArtistAlbu
 		}
 		if do.StatusCode != http.StatusOK {
 			do.Body.Close()
-			return nil, errors.New(do.Status)
+			return nil, StatusError(do)
 		}
 		page := new(artistAlbumsPage)
 		if err := json.NewDecoder(do.Body).Decode(page); err != nil {
@@ -201,7 +200,7 @@ func ListArtistSection(storefront, artistID, apiPath, language, token string) ([
 		}
 		if do.StatusCode != http.StatusOK {
 			do.Body.Close()
-			return nil, errors.New(do.Status)
+			return nil, StatusError(do)
 		}
 		page := new(struct {
 			Next string `json:"next"`
@@ -263,7 +262,7 @@ func CountArtistRelationship(storefront, artistID, relationship, language, token
 		}
 		if do.StatusCode != http.StatusOK {
 			do.Body.Close()
-			return total, errors.New(do.Status)
+			return total, StatusError(do)
 		}
 		// Only the cursor + item count matter here.
 		page := new(struct {

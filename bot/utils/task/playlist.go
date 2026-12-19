@@ -2,7 +2,6 @@ package task
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -44,7 +43,7 @@ func (a *Playlist) GetResp(token, l string) error {
 	a.Language = l
 	resp, err := ampapi.GetPlaylistResp(a.Storefront, a.ID, a.Language, token)
 	if err != nil {
-		return errors.New("error getting album response")
+		return fmt.Errorf("error getting playlist response: %w", err)
 	}
 	a.Resp = *resp
 

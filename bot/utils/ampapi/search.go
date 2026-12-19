@@ -92,7 +92,7 @@ func Search(storefront, term, types, language, token string, limit, offset int) 
 	defer do.Body.Close()
 
 	if do.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API request failed with status: %s", do.Status)
+		return nil, fmt.Errorf("API request failed with status: %w", StatusError(do))
 	}
 
 	obj := new(SearchResp)

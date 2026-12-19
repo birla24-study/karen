@@ -168,7 +168,13 @@ func (b *TelegramBot) deliverCatalogCollection(chatID int64, replyToID int, form
 	})
 	if err != nil {
 		status.UpdateSync(friendlyTaskError("Delivery interrupted", err), 0, 0)
+		if isAppleRateLimitErr(err) || ripStateFrom(ctx).hasRateLimitFailure() {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+		}
 		return
+	}
+	if ripStateFrom(ctx).hasRateLimitFailure() {
+		b.sendAppleRateLimitNotice(chatID, replyToID)
 	}
 	if delivered == len(refs) {
 		status.UpdateSync(fmt.Sprintf("✅ Delivered %d tracks.", delivered), 0, 0)

@@ -40,7 +40,7 @@ func GetPlaylistResp(storefront string, id string, language string, token string
 	}
 	defer do.Body.Close()
 	if do.StatusCode != http.StatusOK {
-		return nil, errors.New(do.Status)
+		return nil, StatusError(do)
 	}
 	obj := new(PlaylistResp)
 	err = json.NewDecoder(do.Body).Decode(&obj)
@@ -71,7 +71,7 @@ func GetPlaylistResp(storefront string, id string, language string, token string
 			}
 			defer do.Body.Close()
 			if do.StatusCode != http.StatusOK {
-				return nil, errors.New(do.Status)
+				return nil, StatusError(do)
 			}
 			obj2 := new(TrackResp)
 			err = json.NewDecoder(do.Body).Decode(&obj2)

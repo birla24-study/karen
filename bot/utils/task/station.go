@@ -45,7 +45,7 @@ func (a *Station) GetResp(mutoken, token, l string) error {
 	a.Language = l
 	resp, err := ampapi.GetStationResp(a.Storefront, a.ID, a.Language, token)
 	if err != nil {
-		return errors.New("error getting station response")
+		return fmt.Errorf("error getting station response: %w", err)
 	}
 	a.Resp = *resp
 	if len(a.Resp.Data) == 0 {
@@ -59,7 +59,7 @@ func (a *Station) GetResp(mutoken, token, l string) error {
 	}
 	tracksResp, err := ampapi.GetStationNextTracks(a.ID, mutoken, a.Language, token)
 	if err != nil {
-		return errors.New("error getting station tracks response")
+		return fmt.Errorf("error getting station tracks response: %w", err)
 	}
 	//fmt.Println("Getting album response")
 	//从resp中的Tracks数据中提取trackData信息到新的Track结构体中
