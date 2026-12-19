@@ -791,30 +791,34 @@ func (b *TelegramBot) startPurgeRoutine() {
 	}()
 }
 
-// purgeDownloadCaches empties every configured save folder (ALAC / Atmos / AAC).
-// It skips the cycle entirely while a download is in progress so it can never
-// yank files out from under an active transfer, and it removes only the folders'
-// contents — not the folders themselves — so the volume mounts stay valid.
-func (b *TelegramBot) purgeDownloadCaches() {
+// purgeDownloadCaches empties every configured save folder (ALAC / Atmos / AAC)
+// plus orphaned temp ZIPs/transcodes/thumbnails, and returns the removed entry
+// count and freed byte total. It skips while a download or upload is active so
+// it never yanks files out from under an in-flight transfer, and keeps the save
+// directories themselves intact so volume mounts stay valid.
+func (b *TelegramBot) purgeDownloadCaches() (int, int64) {
 	b.queueMu.Lock()
 	busy := b.inProgress
 	b.queueMu.Unlock()
 	if busy {
 		fmt.Println("Scheduled download purge skipped: a transfer is in progress.")
-		return
+		return 0, 0
 	}
 	// A detached/concurrent upload can still be reading downloaded files even when
 	// inProgress has cleared, so also skip while any rip holds files in use — the
 	// purge does a recursive RemoveAll and would wipe them out from under it.
 	if anyInUse() {
 		fmt.Println("Scheduled download purge skipped: files still in use by an active rip.")
-		return
+		return 0, 0
 	}
 
 	cacheFile := ""
 	if cf := strings.TrimSpace(Config.TelegramCacheFile); cf != "" {
 		cacheFile = filepath.Clean(cf)
 	}
+
+	totalRemoved := 0
+	var totalFreed int64
 
 	seen := make(map[string]bool)
 	for _, root := range []string{Config.AlacSaveFolder, Config.AtmosSaveFolder, Config.AacSaveFolder} {
@@ -833,35 +837,85 @@ func (b *TelegramBot) purgeDownloadCaches() {
 			continue
 		}
 		seen[cleanRoot] = true
-		b.purgeFolderContents(cleanRoot, cacheFile)
+		n, freed := b.purgeMatchingEntries(cleanRoot, func(_, fullPath string) bool {
+			return cacheFile == "" || filepath.Clean(fullPath) != cacheFile
+		})
+		totalRemoved += n
+		totalFreed += freed
 	}
+
+	// Also sweep orphaned temp ZIPs, transcoded FLACs, and cover/thumb temps
+	// left behind by interrupted tasks in zipTempDir() and os.TempDir().
+	seenTmp := make(map[string]bool)
+	for _, tmpDir := range []string{zipTempDir(), os.TempDir()} {
+		tmpDir = strings.TrimSpace(tmpDir)
+		if tmpDir == "" {
+			continue
+		}
+		cleanTmp := filepath.Clean(tmpDir)
+		if seen[cleanTmp] || seenTmp[cleanTmp] {
+			continue
+		}
+		seenTmp[cleanTmp] = true
+		n, freed := b.purgeMatchingEntries(cleanTmp, func(name, fullPath string) bool {
+			if cacheFile != "" && filepath.Clean(fullPath) == cacheFile {
+				return false
+			}
+			return strings.HasPrefix(name, "amdl-thumb-") ||
+				strings.HasPrefix(name, "karencover") ||
+				(strings.HasPrefix(name, "amdl-") && (strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".flac")))
+		})
+		totalRemoved += n
+		totalFreed += freed
+	}
+
+	return totalRemoved, totalFreed
 }
 
-// purgeFolderContents deletes every entry inside dir (keeping dir itself),
-// skipping the Telegram cache file in case it lives under a download root.
-func (b *TelegramBot) purgeFolderContents(dir, cacheFile string) {
+func pathSize(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// purgeMatchingEntries deletes every entry inside dir satisfying match (keeping
+// dir itself), returning the number of removed top-level entries and bytes freed.
+func (b *TelegramBot) purgeMatchingEntries(dir string, match func(name, fullPath string) bool) (int, int64) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			fmt.Printf("Purge scan failed for %s: %v\n", dir, err)
 		}
-		return
+		return 0, 0
 	}
 	removed := 0
+	var freed int64
 	for _, entry := range entries {
-		p := filepath.Join(dir, entry.Name())
-		if cacheFile != "" && filepath.Clean(p) == cacheFile {
+		name := entry.Name()
+		p := filepath.Join(dir, name)
+		if match != nil && !match(name, p) {
 			continue
 		}
+		sz := pathSize(p)
 		if err := os.RemoveAll(p); err != nil {
 			fmt.Printf("Purge failed to remove %s: %v\n", p, err)
 			continue
 		}
 		removed++
+		freed += sz
 	}
 	if removed > 0 {
-		fmt.Printf("Purged %d item(s) from %s\n", removed, dir)
+		fmt.Printf("Purged %d item(s) (%s) from %s\n", removed, formatBytes(freed), dir)
 	}
+	return removed, freed
 }
 
 func (b *TelegramBot) loop() {

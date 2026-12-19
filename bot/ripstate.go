@@ -377,9 +377,11 @@ func applyPrefsToConfig(cfg *structs.ConfigSet, p *UserPrefs) {
 
 	// Lyrics sidecar mode → SaveLrcFile + LrcType. "static" shares the timed
 	// "lyrics" fetch with "synced"; ripTrack strips its timestamps on write.
+	// "off" disables all lyrics work (neither fetching, saving, nor embedding).
 	switch p.LyricMode {
 	case "off":
 		cfg.SaveLrcFile = false
+		cfg.EmbedLrc = false
 	case "synced", "static":
 		cfg.SaveLrcFile = true
 		cfg.LrcType = "lyrics"
@@ -390,7 +392,7 @@ func applyPrefsToConfig(cfg *structs.ConfigSet, p *UserPrefs) {
 	if p.LyricProvider != "" {
 		cfg.LyricsProvider = p.LyricProvider
 	}
-	if p.EmbedLrc != nil {
+	if p.EmbedLrc != nil && p.LyricMode != "off" {
 		cfg.EmbedLrc = *p.EmbedLrc
 	}
 	if p.EmbedCover != nil {

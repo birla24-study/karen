@@ -1270,7 +1270,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 				if err2 == nil && existsConverted {
 					track.SavePath = convertedPath
 					track.SaveName = filepath.Base(convertedPath)
-					if apputils.CheckOrEmbedFlacLyrics(ctx, cfg.FFmpegPath, convertedPath, lrc, cfg.EmbedLrc) && track.LyricsSync == "none" {
+					if cfg.EmbedLrc && apputils.CheckOrEmbedFlacLyrics(ctx, cfg.FFmpegPath, convertedPath, lrc, cfg.EmbedLrc) && track.LyricsSync == "none" {
 						track.LyricsSync = "line"
 					}
 				} else {
@@ -1291,7 +1291,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 			fmt.Println("Converted track already exists locally.")
 			track.SavePath = convertedPath
 			track.SaveName = filepath.Base(convertedPath)
-			if apputils.CheckOrEmbedFlacLyrics(ctx, cfg.FFmpegPath, convertedPath, lrc, cfg.EmbedLrc) && track.LyricsSync == "none" {
+			if cfg.EmbedLrc && apputils.CheckOrEmbedFlacLyrics(ctx, cfg.FFmpegPath, convertedPath, lrc, cfg.EmbedLrc) && track.LyricsSync == "none" {
 				track.LyricsSync = "line"
 			}
 			recordDownloadedTrack(ctx, track)

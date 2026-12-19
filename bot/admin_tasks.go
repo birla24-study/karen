@@ -712,12 +712,16 @@ func (b *TelegramBot) adminPurge(chatID int64, replyToID int) {
 	b.queueMu.Lock()
 	busy := b.inProgress
 	b.queueMu.Unlock()
-	if busy {
+	if busy || anyInUse() {
 		_ = b.sendMessageWithReply(chatID, "A transfer is in progress — purge skipped. Try again when idle.", nil, replyToID)
 		return
 	}
-	b.purgeDownloadCaches()
-	_ = b.sendMessageWithReply(chatID, "🧹 Cached downloads purged.", nil, replyToID)
+	removed, freed := b.purgeDownloadCaches()
+	if removed == 0 {
+		_ = b.sendMessageWithReply(chatID, "🧹 Cache already clean (0 B freed).", nil, replyToID)
+		return
+	}
+	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Purged %d cached item(s) (%s freed).", removed, formatBytes(freed)), nil, replyToID)
 }
 
 // =============================================================================
