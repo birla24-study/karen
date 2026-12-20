@@ -67,7 +67,6 @@ csv_to_yaml_array() {
   echo "[$out]"
 }
 
-ALLOWED_IDS_YAML="$(csv_to_yaml_array "${TELEGRAM_ALLOWED_CHAT_IDS:-}")"
 ADMIN_IDS_YAML="$(csv_to_yaml_array "${ADMIN_IDS:-}")"
 
 # --- bot/config.yaml ---
@@ -122,7 +121,6 @@ convert-warn-lossy-to-lossless: true
 convert-skip-lossy-to-lossless: true
 telegram-bot-token: "${TELEGRAM_BOT_TOKEN:-}"
 telegram-api-url: ""
-telegram-allowed-chat-ids: ${ALLOWED_IDS_YAML}
 telegram-admin-ids: ${ADMIN_IDS_YAML}
 telegram-cache-chat-id: 0
 telegram-search-limit: 8

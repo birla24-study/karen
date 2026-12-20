@@ -80,7 +80,6 @@ type TelegramBot struct {
 	apiBase      string
 	appleToken   string
 	client       *http.Client
-	allowedChats map[int64]bool
 	cacheChatID  int64
 	searchLimit  int
 	maxFileBytes int64
@@ -96,9 +95,6 @@ type TelegramBot struct {
 	// that predates 10.1. Once latched, all rich helpers transparently fall back
 	// to plain text so we never spam the API with calls it can't serve.
 	richUnavailable atomic.Bool
-
-	formatMu    sync.Mutex
-	chatFormats map[int64]string
 
 	pendingMu sync.Mutex
 	pending   map[int64]*PendingSelection
@@ -137,11 +133,6 @@ type TelegramBot struct {
 	stateFile     string
 	globalProfile *UserPrefs // single global profile managed via /profile (persisted)
 
-	// profileOwners tracks who opened each live /profile panel ("chatID:messageID"
-	// → userID) so only that user may operate its buttons. Guarded by profileMu.
-	profileMu     sync.Mutex
-	profileOwners map[string]int64
-
 	// bootTime is when this process started; used for the bot-uptime line in /sys.
 	// Immutable after construction (no lock needed).
 	bootTime time.Time
@@ -162,9 +153,6 @@ type PendingSelection struct {
 	CreatedAt        time.Time
 	ReplyToMessageID int
 	ResultsMessageID int
-	// UserID is the Telegram user who issued the search; only they may click the
-	// selection/paging buttons. Zero means "unknown owner" (legacy path) → unguarded.
-	UserID int64
 }
 
 // bulkItem is one resolved link in a bulk /dl command. kind ∈ song|album|mv|station.
@@ -183,8 +171,6 @@ type dlFlags struct {
 type downloadRequest struct {
 	taskID          string
 	chatID          int64
-	userID          int64
-	username        string
 	replyToID       int
 	single          bool
 	format          string
@@ -459,10 +445,6 @@ func (b *TelegramBot) sanitizeTelegramText(text string) string {
 }
 
 func newTelegramBot(token, appleToken string) *TelegramBot {
-	allowed := make(map[int64]bool)
-	for _, id := range Config.TelegramAllowedChatIDs {
-		allowed[id] = true
-	}
 	admins := make(map[int64]bool)
 	for _, id := range Config.TelegramAdminIDs {
 		admins[id] = true
@@ -495,11 +477,9 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 		appleToken:      appleToken,
 		apiBase:         apiBase,
 		client:          &http.Client{Timeout: time.Duration(Config.TelegramRequestTimeoutSeconds) * time.Second},
-		allowedChats:    allowed,
 		cacheChatID:     Config.TelegramCacheChatID,
 		searchLimit:     searchLimit,
 		maxFileBytes:    maxFileBytes,
-		chatFormats:     make(map[int64]string),
 		pending:         make(map[int64]*PendingSelection),
 		downloadQueue:   make(chan *downloadRequest, defaultQueueSize),
 		activeBoards:    make(map[string]*DownloadStatus),
@@ -717,34 +697,6 @@ func normalizeTelegramFormat(format string) string {
 	default:
 		return ""
 	}
-}
-
-func (b *TelegramBot) getChatFormat(chatID int64) string {
-	b.formatMu.Lock()
-	defer b.formatMu.Unlock()
-	if b.chatFormats == nil {
-		b.chatFormats = make(map[int64]string)
-	}
-	if format, ok := b.chatFormats[chatID]; ok {
-		if normalized := normalizeTelegramFormat(format); normalized != "" {
-			return normalized
-		}
-	}
-	return defaultTelegramFormat
-}
-
-func (b *TelegramBot) setChatFormat(chatID int64, format string) string {
-	normalized := normalizeTelegramFormat(format)
-	if normalized == "" {
-		return ""
-	}
-	b.formatMu.Lock()
-	defer b.formatMu.Unlock()
-	if b.chatFormats == nil {
-		b.chatFormats = make(map[int64]string)
-	}
-	b.chatFormats[chatID] = normalized
-	return normalized
 }
 
 func (b *TelegramBot) cacheKey(trackID, format string, compressed bool) string {
@@ -1071,17 +1023,8 @@ func (b *TelegramBot) handleMessage(msg *Message) {
 	if msg.From != nil {
 		userID = msg.From.ID
 	}
-	if msg.Chat.Type == "private" {
-		if len(b.admins) > 0 && !b.isAdmin(userID) {
-			return
-		}
-	} else {
-		if !b.isAllowedChat(msg.Chat.ID) {
-			return
-		}
-		if len(b.admins) > 0 && !b.isAdmin(userID) {
-			return
-		}
+	if len(b.admins) > 0 && !b.isAdmin(userID) {
+		return
 	}
 	text := strings.TrimSpace(msg.Text)
 	if cmd, mention, args, ok := parseCommand(text); ok {
@@ -1089,13 +1032,13 @@ func (b *TelegramBot) handleMessage(msg *Message) {
 		if mention != "" && b.username != "" && mention != b.username {
 			return
 		}
-		b.handleCommand(msg.Chat.ID, userID, "", cmd, args, msg.MessageID)
+		b.handleCommand(msg.Chat.ID, cmd, args, msg.MessageID)
 		return
 	}
 	// Direct link download: if a non-command message contains Apple Music links,
 	// extract the links and any flags, and route directly to /dl.
 	if dlArgs, ok := extractDirectDownloadArgs(text); ok {
-		b.handleCommand(msg.Chat.ID, userID, "", "dl", dlArgs, msg.MessageID)
+		b.handleCommand(msg.Chat.ID, "dl", dlArgs, msg.MessageID)
 		return
 	}
 }
@@ -1108,42 +1051,27 @@ func (b *TelegramBot) handleCallback(cb *CallbackQuery) {
 	if cb.From != nil {
 		clickerID = cb.From.ID
 	}
-	if cb.Message.Chat.Type == "private" {
-		if len(b.admins) > 0 && !b.isAdmin(clickerID) {
-			return
-		}
-	} else {
-		if !b.isAllowedChat(cb.Message.Chat.ID) {
-			return
-		}
-		if len(b.admins) > 0 && !b.isAdmin(clickerID) {
-			return
-		}
+	if len(b.admins) > 0 && !b.isAdmin(clickerID) {
+		return
 	}
 	data := strings.TrimSpace(cb.Data)
 	alert := ""
 	if strings.HasPrefix(data, "sel:") {
 		numStr := strings.TrimPrefix(data, "sel:")
 		if n, err := strconv.Atoi(numStr); err == nil {
-			alert = b.handleSelection(cb.Message.Chat.ID, cb.Message.MessageID, n, clickerID)
-		}
-	} else if strings.HasPrefix(data, "setting:") {
-		format := strings.TrimPrefix(data, "setting:")
-		if normalized := b.setChatFormat(cb.Message.Chat.ID, format); normalized != "" {
-			text := fmt.Sprintf("Download format set to %s.", strings.ToUpper(normalized))
-			_ = b.editMessageText(cb.Message.Chat.ID, cb.Message.MessageID, text, buildSettingsKeyboard(normalized))
+			alert = b.handleSelection(cb.Message.Chat.ID, cb.Message.MessageID, n)
 		}
 	} else if strings.HasPrefix(data, "page:") {
 		deltaStr := strings.TrimPrefix(data, "page:")
 		if delta, err := strconv.Atoi(deltaStr); err == nil {
-			alert = b.handlePage(cb.Message.Chat.ID, cb.Message.MessageID, delta, clickerID)
+			alert = b.handlePage(cb.Message.Chat.ID, cb.Message.MessageID, delta)
 		}
 	} else if strings.HasPrefix(data, "help:") {
 		alert = b.handleHelpCallback(cb, data)
 	} else if strings.HasPrefix(data, "pf:") {
-		alert = b.handleProfileCallback(cb, data, clickerID)
+		alert = b.handleProfileCallback(cb, data)
 	} else if strings.HasPrefix(data, "artsel:") {
-		alert = b.handleArtistScope(cb, strings.TrimPrefix(data, "artsel:"), clickerID)
+		alert = b.handleArtistScope(cb, strings.TrimPrefix(data, "artsel:"))
 	}
 	if alert != "" {
 		_ = b.answerCallbackAlert(cb.ID, alert)
@@ -1231,16 +1159,13 @@ func (b *TelegramBot) handleChosenInlineResult(result *ChosenInlineResult) {
 		return
 	}
 	chatID := result.From.ID
-	if !b.isAllowedChat(chatID) && !b.isAdmin(result.From.ID) {
-		return
-	}
 	b.queueInlineSongDownload(chatID, songID, result.InlineMessageID)
 }
 
-func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string, cmd string, args []string, replyToID int) {
+func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, replyToID int) {
 	if strings.HasPrefix(cmd, "stop_") {
 		taskID := strings.TrimPrefix(cmd, "stop_")
-		b.cancelTask(chatID, userID, taskID, replyToID)
+		b.cancelTask(chatID, taskID, replyToID)
 		return
 	}
 
@@ -1248,7 +1173,7 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 	case "start", "help":
 		b.handleHelpCommand(chatID, replyToID)
 	case "profile":
-		b.handleProfileCommand(chatID, userID, replyToID)
+		b.handleProfileCommand(chatID, replyToID)
 	case "status", "queue":
 		// Split active boards into this chat's and others'. Boards in this chat are
 		// resurfaced (each dropped + re-sent at the bottom); active tasks living in
@@ -1325,7 +1250,7 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 		forceAAC, forceAtmos, forceFlac = b.applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac)
 
 		if len(links) > 1 {
-			b.handleBulkDl(chatID, userID, username, links, replyToID,
+			b.handleBulkDl(chatID, links, replyToID,
 				dlFlags{aac: forceAAC, atmos: forceAtmos, flac: forceFlac, noCache: forceNoCache},
 				forceArt)
 			return
@@ -1338,14 +1263,14 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 		// -art short-circuits everything else: grab only the cover + motion artwork.
 		link = resolveAppleMusicURL(link)
 		if forceArt {
-			b.queueDownloadArtwork(chatID, link, replyToID, userID)
+			b.queueDownloadArtwork(chatID, link, replyToID)
 			return
 		}
 
 		// Music video URLs are distinct from song/album/playlist; check first.
 		mvStorefront, mvID := checkUrlMv(link)
 		if mvID != "" {
-			b.queueDownloadMvWithReply(chatID, mvStorefront, mvID, replyToID, userID, forceNoCache)
+			b.queueDownloadMvWithReply(chatID, mvStorefront, mvID, replyToID, forceNoCache)
 			return
 		}
 
@@ -1356,25 +1281,25 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 			}
 		}
 		if songID != "" {
-			b.queueDownloadSongWithReply(chatID, userID, songID, replyToID, forceAAC, forceAtmos, forceFlac, forceNoCache)
+			b.queueDownloadSongWithReply(chatID, songID, replyToID, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
 		_, albumID := checkUrl(link)
 		if albumID != "" {
-			b.enqueueAlbumDownload(chatID, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache, userID, username)
+			b.enqueueAlbumDownload(chatID, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
 		_, playlistID := checkUrlPlaylist(link)
 		if playlistID != "" {
-			b.enqueuePlaylistDownload(chatID, playlistID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache, userID, username)
+			b.enqueuePlaylistDownload(chatID, playlistID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
 		_, stationID := checkUrlStation(link)
 		if stationID != "" {
-			b.enqueueStationDownload(chatID, stationID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache, userID, username)
+			b.enqueueStationDownload(chatID, stationID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
@@ -1382,8 +1307,6 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 		if artistID != "" {
 			sel := &pendingArtistSel{
 				chatID:     chatID,
-				userID:     userID,
-				username:   username,
 				storefront: artistStorefront,
 				artistID:   artistID,
 				link:       link,
@@ -1488,10 +1411,8 @@ func (b *TelegramBot) fetchSearchPage(kind string, query string, offset int) ([]
 	return items, hasNext, nil
 }
 
-// handleSelection processes a numbered selection button. clickerID is the user who
-// tapped it; it must match the selection's owner. Returns a non-empty alert string
-// when the click is rejected (shown to the clicker as a callback toast), else "".
-func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int, clickerID int64) string {
+// handleSelection processes a numbered selection button.
+func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int) string {
 	pending, ok := b.getPending(chatID)
 	if !ok {
 		_ = b.sendMessage(chatID, "No active selection. Start with /search_song or /search_album.", nil)
@@ -1499,9 +1420,6 @@ func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int, c
 	}
 	if pending.ResultsMessageID != 0 && messageID != pending.ResultsMessageID {
 		return ""
-	}
-	if pending.UserID != 0 && clickerID != pending.UserID {
-		return "This isn't your selection."
 	}
 	replyToID := pending.ReplyToMessageID
 	if time.Since(pending.CreatedAt) > pendingTTL {
@@ -1513,25 +1431,24 @@ func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int, c
 		_ = b.sendMessageWithReply(chatID, "Selection out of range.", nil, replyToID)
 		return ""
 	}
-	owner := pending.UserID
 	selected := pending.Items[choice-1]
 	switch pending.Kind {
 	case "song":
 		setSearchMeta(selected.ID, selected.Name, selected.Artist)
 		forceAAC, forceAtmos, forceFlac := b.applyGlobalProfileDefaults(false, false, false)
-		b.queueDownloadSongWithReply(chatID, owner, selected.ID, replyToID, forceAAC, forceAtmos, forceFlac, false)
+		b.queueDownloadSongWithReply(chatID, selected.ID, replyToID, forceAAC, forceAtmos, forceFlac, false)
 	case "album", "artist_album":
 		forceAAC, forceAtmos, forceFlac := b.applyGlobalProfileDefaults(false, false, false)
-		b.enqueueAlbumDownload(chatID, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false, owner, "")
+		b.enqueueAlbumDownload(chatID, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false)
 	case "artist":
-		b.showArtistAlbums(chatID, owner, selected.ID, selected.Name, replyToID)
+		b.showArtistAlbums(chatID, selected.ID, selected.Name, replyToID)
 	default:
 		b.clearPending(chatID)
 	}
 	return ""
 }
 
-func (b *TelegramBot) showArtistAlbums(chatID int64, userID int64, artistID string, artistName string, replyToID int) {
+func (b *TelegramBot) showArtistAlbums(chatID int64, artistID string, artistName string, replyToID int) {
 	artistName = strings.TrimSpace(artistName)
 	if artistName == "" {
 		artistName = artistID
@@ -1554,19 +1471,16 @@ func (b *TelegramBot) showArtistAlbums(chatID int64, userID int64, artistID stri
 	if err != nil {
 		return
 	}
-	b.setPending(chatID, userID, "artist_album", artistID, 0, albums, hasNext, replyToID, messageID, artistName)
+	b.setPending(chatID, "artist_album", artistID, 0, albums, hasNext, replyToID, messageID, artistName)
 }
 
-func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int, clickerID int64) string {
+func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int) string {
 	pending, ok := b.getPending(chatID)
 	if !ok {
 		return ""
 	}
 	if pending.ResultsMessageID != messageID {
 		return ""
-	}
-	if pending.UserID != 0 && clickerID != pending.UserID {
-		return "This isn't your selection."
 	}
 	if pending.Query == "" {
 		return ""
@@ -1614,13 +1528,13 @@ func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int, clicker
 		return ""
 	}
 	_ = b.editMessageText(chatID, messageID, message, buildInlineKeyboard(len(items), newOffset > 0, hasNext))
-	b.setPending(chatID, pending.UserID, pending.Kind, pending.Query, newOffset, items, hasNext, pending.ReplyToMessageID, messageID, pending.Title)
+	b.setPending(chatID, pending.Kind, pending.Query, newOffset, items, hasNext, pending.ReplyToMessageID, messageID, pending.Title)
 	return ""
 }
 
 // resolveFormat returns the delivery format for a download: a one-off -flac flag
-// overrides the global profile, which in turn overrides the per-chat setting.
-func (b *TelegramBot) resolveFormat(chatID int64, forceFlac bool) string {
+// overrides the global profile, which otherwise falls back to defaultTelegramFormat.
+func (b *TelegramBot) resolveFormat(forceFlac bool) string {
 	if forceFlac {
 		return telegramFormatFlac
 	}
@@ -1632,20 +1546,20 @@ func (b *TelegramBot) resolveFormat(chatID int64, forceFlac bool) string {
 			return telegramFormatAlac
 		}
 	}
-	return b.getChatFormat(chatID)
+	return defaultTelegramFormat
 }
 
-func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, userID int64, songID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
+func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, songID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if songID == "" {
 		_ = b.sendMessage(chatID, "Song ID is empty.", nil)
 		return
 	}
-	format := b.resolveFormat(chatID, forceFlac)
+	format := b.resolveFormat(forceFlac)
 	// --no-cache bypasses the file_id cache so the track is genuinely re-ripped.
 	if !noCache && !forceAAC && !forceAtmos && b.trySendCachedTrack(chatID, replyToID, songID, format) {
 		return
 	}
-	b.enqueueDownload(chatID, userID, "", replyToID, 0, true, format, transferModeTelegramIndividual, "", noCache, func(ctx context.Context) error {
+	b.enqueueDownload(chatID, replyToID, 0, true, format, transferModeTelegramIndividual, "", noCache, func(ctx context.Context) error {
 		if forceAtmos {
 			if rs := ripStateFrom(ctx); rs != nil {
 				rs.Atmos = true
@@ -1663,7 +1577,7 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 		return
 	}
 	forceAAC, forceAtmos, forceFlac := b.applyGlobalProfileDefaults(false, false, false)
-	format := b.resolveFormat(chatID, forceFlac)
+	format := b.resolveFormat(forceFlac)
 	if inlineMessageID != "" && !forceAAC && !forceAtmos && b.tryEditInlineCachedTrack(inlineMessageID, songID, format) {
 		return
 	}
@@ -1699,11 +1613,11 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 	}
 }
 
-func (b *TelegramBot) queueDownloadAlbumWithReply(chatID int64, userID int64, albumID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
-	b.enqueueAlbumDownload(chatID, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, noCache, userID, "")
+func (b *TelegramBot) queueDownloadAlbumWithReply(chatID int64, albumID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
+	b.enqueueAlbumDownload(chatID, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, noCache)
 }
 
-func (b *TelegramBot) queueDownloadMvWithReply(chatID int64, storefront string, mvID string, replyToID int, userID int64, noCache bool) {
+func (b *TelegramBot) queueDownloadMvWithReply(chatID int64, storefront string, mvID string, replyToID int, noCache bool) {
 	if mvID == "" {
 		_ = b.sendMessage(chatID, "Music video ID is empty.", nil)
 		return
@@ -1711,11 +1625,11 @@ func (b *TelegramBot) queueDownloadMvWithReply(chatID int64, storefront string, 
 	if storefront == "" {
 		storefront = Config.Storefront
 	}
-	b.enqueueMvDownload(chatID, userID, storefront, mvID, replyToID, 0, transferModeMv, noCache)
+	b.enqueueMvDownload(chatID, storefront, mvID, replyToID, 0, transferModeMv, noCache)
 }
 
 // enqueueMvDownload queues a music-video rip for native Telegram video delivery.
-func (b *TelegramBot) enqueueMvDownload(chatID int64, userID int64, storefront string, mvID string, replyToID int, statusMessageID int, transferMode string, noCache bool) {
+func (b *TelegramBot) enqueueMvDownload(chatID int64, storefront string, mvID string, replyToID int, statusMessageID int, transferMode string, noCache bool) {
 	if storefront == "" {
 		storefront = Config.Storefront
 	}
@@ -1723,26 +1637,26 @@ func (b *TelegramBot) enqueueMvDownload(chatID int64, userID int64, storefront s
 	if saveDir == "" {
 		saveDir = "."
 	}
-	b.enqueueDownload(chatID, userID, "", replyToID, statusMessageID, true, "", transferMode, "", noCache, func(ctx context.Context) error {
+	b.enqueueDownload(chatID, replyToID, statusMessageID, true, "", transferMode, "", noCache, func(ctx context.Context) error {
 		return mvDownloader(ctx, mvID, saveDir, b.appleToken, storefront, nil, nil)
 	})
 }
 
-func (b *TelegramBot) enqueueBulkItem(item bulkItem, fl dlFlags, chatID, userID int64, username string, replyToID int) {
+func (b *TelegramBot) enqueueBulkItem(item bulkItem, fl dlFlags, chatID int64, replyToID int) {
 	switch item.kind {
 	case "song":
-		b.queueDownloadSongWithReply(chatID, userID, item.id, replyToID, fl.aac, fl.atmos, fl.flac, fl.noCache)
+		b.queueDownloadSongWithReply(chatID, item.id, replyToID, fl.aac, fl.atmos, fl.flac, fl.noCache)
 	case "album":
-		b.enqueueAlbumDownload(chatID, item.id, replyToID, 0, transferModeTelegramIndividual, fl.aac, fl.atmos, fl.flac, fl.noCache, userID, username)
+		b.enqueueAlbumDownload(chatID, item.id, replyToID, 0, transferModeTelegramIndividual, fl.aac, fl.atmos, fl.flac, fl.noCache)
 	case "station":
-		b.enqueueStationDownload(chatID, item.id, replyToID, 0, transferModeTelegramIndividual, fl.aac, fl.atmos, fl.flac, fl.noCache, userID, username)
+		b.enqueueStationDownload(chatID, item.id, replyToID, 0, transferModeTelegramIndividual, fl.aac, fl.atmos, fl.flac, fl.noCache)
 	case "mv":
-		b.enqueueMvDownload(chatID, userID, item.storefront, item.id, replyToID, 0, transferModeMv, fl.noCache)
+		b.enqueueMvDownload(chatID, item.storefront, item.id, replyToID, 0, transferModeMv, fl.noCache)
 	}
 }
 
 // handleBulkDl handles a /dl command carrying two or more links.
-func (b *TelegramBot) handleBulkDl(chatID, userID int64, username string, links []string, replyToID int, fl dlFlags, forceArt bool) {
+func (b *TelegramBot) handleBulkDl(chatID int64, links []string, replyToID int, fl dlFlags, forceArt bool) {
 	if forceArt {
 		_ = b.sendMessageWithReply(chatID, "🎨 -art isn't supported with bulk /dl. Send artwork links one at a time.", nil, replyToID)
 		return
@@ -1781,7 +1695,7 @@ func (b *TelegramBot) handleBulkDl(chatID, userID int64, username string, links 
 	}
 
 	for _, it := range eligible {
-		b.enqueueBulkItem(it, fl, chatID, userID, username, replyToID)
+		b.enqueueBulkItem(it, fl, chatID, replyToID)
 	}
 
 	if skipped > 0 {
@@ -1793,8 +1707,6 @@ func (b *TelegramBot) handleBulkDl(chatID, userID int64, username string, links 
 // start (or schedule) a scoped rip once the user taps a button.
 type pendingArtistSel struct {
 	chatID     int64
-	userID     int64
-	username   string
 	storefront string
 	artistID   string
 	link       string
@@ -1834,27 +1746,21 @@ func (b *TelegramBot) promptArtistScope(chatID int64, sel *pendingArtistSel) {
 	b.artistSelMu.Unlock()
 }
 
-// handleArtistScope processes a scope-selector tap: owner-guard, then start
-// (admin) or schedule (non-admin) the chosen scope. Returns a non-empty alert to
-// reject an unauthorized or stale tap.
-func (b *TelegramBot) handleArtistScope(cb *CallbackQuery, choice string, clickerID int64) string {
+// handleArtistScope processes a scope-selector tap and queues the chosen scope.
+func (b *TelegramBot) handleArtistScope(cb *CallbackQuery, choice string) string {
 	chatID := cb.Message.Chat.ID
 	messageID := cb.Message.MessageID
 	key := profileKey(chatID, messageID)
 
 	b.artistSelMu.Lock()
 	sel, ok := b.pendingArtistSels[key]
+	if ok {
+		delete(b.pendingArtistSels, key)
+	}
 	b.artistSelMu.Unlock()
 	if !ok {
 		return ""
 	}
-	if sel.userID != 0 && clickerID != sel.userID {
-		return "This isn't your selection."
-	}
-
-	b.artistSelMu.Lock()
-	delete(b.pendingArtistSels, key)
-	b.artistSelMu.Unlock()
 
 	if time.Since(sel.createdAt) > pendingTTL {
 		_ = b.editMessageText(chatID, messageID, "Selection expired — send the artist link again.", nil)
@@ -1877,16 +1783,16 @@ func (b *TelegramBot) handleArtistScope(cb *CallbackQuery, choice string, clicke
 
 // startArtistScope enumerates and queues the chosen artist catalog scope.
 func (b *TelegramBot) startArtistScope(sel *pendingArtistSel, section string) {
-	b.runArtistRipScoped(sel.chatID, sel.userID, sel.username, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac)
+	b.runArtistRipScoped(sel.chatID, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac)
 }
 
-func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool, userID int64, username string) {
+func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if albumID == "" {
 		_ = b.sendMessage(chatID, "Album ID is empty.", nil)
 		return
 	}
-	format := b.resolveFormat(chatID, forceFlac)
-	b.enqueueDownload(chatID, userID, username, replyToID, statusMessageID, false, format, transferMode, albumID, noCache, func(ctx context.Context) error {
+	format := b.resolveFormat(forceFlac)
+	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, albumID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos {
 			if rs != nil {
@@ -1899,13 +1805,13 @@ func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyTo
 	})
 }
 
-func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, playlistID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool, userID int64, username string) {
+func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, playlistID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if playlistID == "" {
 		_ = b.sendMessage(chatID, "Playlist ID is empty.", nil)
 		return
 	}
-	format := b.resolveFormat(chatID, forceFlac)
-	b.enqueueDownload(chatID, userID, username, replyToID, statusMessageID, false, format, transferMode, playlistID, noCache, func(ctx context.Context) error {
+	format := b.resolveFormat(forceFlac)
+	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, playlistID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos {
 			if rs != nil {
@@ -1919,13 +1825,13 @@ func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, playlistID string, r
 }
 
 // enqueueStationDownload queues an Apple Music radio/station rip.
-func (b *TelegramBot) enqueueStationDownload(chatID int64, stationID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool, userID int64, username string) {
+func (b *TelegramBot) enqueueStationDownload(chatID int64, stationID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if stationID == "" {
 		_ = b.sendMessage(chatID, "Station ID is empty.", nil)
 		return
 	}
-	format := b.resolveFormat(chatID, forceFlac)
-	b.enqueueDownload(chatID, userID, username, replyToID, statusMessageID, false, format, transferMode, "", noCache, func(ctx context.Context) error {
+	format := b.resolveFormat(forceFlac)
+	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, "", noCache, func(ctx context.Context) error {
 		if rs := ripStateFrom(ctx); rs != nil {
 			if forceAtmos {
 				rs.Atmos = true
@@ -1945,7 +1851,7 @@ func (b *TelegramBot) enqueueStationDownload(chatID int64, stationID string, rep
 	})
 }
 
-func (b *TelegramBot) queueDownloadArtwork(chatID int64, link string, replyToID int, userID int64) {
+func (b *TelegramBot) queueDownloadArtwork(chatID int64, link string, replyToID int) {
 	_, albumID := checkUrl(link)
 	_, playlistID := checkUrlPlaylist(link)
 	_, stationID := checkUrlStation(link)
@@ -1953,23 +1859,21 @@ func (b *TelegramBot) queueDownloadArtwork(chatID int64, link string, replyToID 
 		_ = b.sendMessageWithReply(chatID, "Artwork extraction supports album, playlist, and station links.", nil, replyToID)
 		return
 	}
-	b.enqueueDownload(chatID, userID, "", replyToID, 0, true, "", transferModeArt, "", false, func(ctx context.Context) error {
+	b.enqueueDownload(chatID, replyToID, 0, true, "", transferModeArt, "", false, func(ctx context.Context) error {
 		return ripArtwork(link, b.appleToken, Config.Storefront, ctx)
 	})
 }
 
-func (b *TelegramBot) enqueueDownload(chatID int64, userID int64, username string, replyToID int, statusMessageID int, single bool, format string, transferMode string, albumID string, noCache bool, fn func(ctx context.Context) error) {
-	_ = b.enqueueDownloadWithAfter(chatID, userID, username, replyToID, statusMessageID, single, format, transferMode, albumID, noCache, fn, nil)
+func (b *TelegramBot) enqueueDownload(chatID int64, replyToID int, statusMessageID int, single bool, format string, transferMode string, albumID string, noCache bool, fn func(ctx context.Context) error) {
+	_ = b.enqueueDownloadWithAfter(chatID, replyToID, statusMessageID, single, format, transferMode, albumID, noCache, fn, nil)
 }
 
-func (b *TelegramBot) enqueueDownloadWithAfter(chatID int64, userID int64, username string, replyToID int, statusMessageID int, single bool, format string, transferMode string, albumID string, noCache bool, fn func(ctx context.Context) error, after func()) bool {
+func (b *TelegramBot) enqueueDownloadWithAfter(chatID int64, replyToID int, statusMessageID int, single bool, format string, transferMode string, albumID string, noCache bool, fn func(ctx context.Context) error, after func()) bool {
 	taskID := generateTaskID()
 	ctx, cancelFn := context.WithCancel(context.Background())
 	req := &downloadRequest{
 		taskID:          taskID,
 		chatID:          chatID,
-		userID:          userID,
-		username:        username,
 		replyToID:       replyToID,
 		single:          single,
 		format:          format,
@@ -3383,23 +3287,15 @@ func (b *TelegramBot) queueBoardSuffix() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "\n\n%s Queue · %d waiting", symQueue, len(reqs))
 	for i, r := range reqs {
-		user := r.username
-		if user == "" {
-			user = fmt.Sprintf("ID:%d", r.userID)
-		}
-		if user != "" && user[0] != '@' {
-			user = "@" + user
-		}
-		fmt.Fprintf(&sb, "\n#%d %s · %s · /stop_%s",
-			i+1, user, shortMode(r.transferMode), r.taskID)
+		fmt.Fprintf(&sb, "\n#%d %s · /stop_%s",
+			i+1, shortMode(r.transferMode), r.taskID)
 	}
 	return sb.String()
 }
 
 // queueBoardSuffixRich is the Rich-Markdown counterpart of queueBoardSuffix. It
 // renders the waiting queue as a small heading + ordered list so the leading
-// "#N" can't be mistaken for an H1 heading and pipes/underscores in usernames
-// can't smuggle in formatting.
+// "#N" can't be mistaken for an H1 heading.
 func (b *TelegramBot) queueBoardSuffixRich() string {
 	b.queueMu.Lock()
 	reqs := make([]*downloadRequest, len(b.queuedReqs))
@@ -3411,17 +3307,10 @@ func (b *TelegramBot) queueBoardSuffixRich() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "\n\n### %s Queue · %d waiting\n", symQueue, len(reqs))
 	for i, r := range reqs {
-		user := r.username
-		if user == "" {
-			user = fmt.Sprintf("ID:%d", r.userID)
-		}
-		if user != "" && user[0] != '@' {
-			user = "@" + user
-		}
 		// /stop_<id> stays bare (no code span) so Telegram auto-links it as a
 		// tappable command; task IDs are hex, safe from GFM emphasis.
-		fmt.Fprintf(&sb, "%d. %s · %s · /stop_%s\n",
-			i+1, escapeRichMD(user), escapeRichMD(shortMode(r.transferMode)), r.taskID)
+		fmt.Fprintf(&sb, "%d. %s · /stop_%s\n",
+			i+1, escapeRichMD(shortMode(r.transferMode)), r.taskID)
 	}
 	return sb.String()
 }
@@ -3507,8 +3396,6 @@ type DownloadStatus struct {
 	latestTotal    int64
 	dirty          bool
 	retired        bool // set once retired (idempotent); guarded by queueMu
-	userID         int64
-	username       string
 	speedSamples   []progressSample
 	tracks         map[string]trackProgressState
 	finishedTracks int
@@ -3556,8 +3443,6 @@ func newDownloadStatus(bot *TelegramBot, chatID int64, req *downloadRequest) *Do
 		mode:           req.transferMode,
 		startedAt:      req.startedAt,
 		phaseStartedAt: req.startedAt,
-		userID:         req.userID,
-		username:       req.username,
 		tracks:         make(map[string]trackProgressState),
 		finishedSizes:  nil,
 		workerLimit:    poolSize(),
@@ -4494,10 +4379,6 @@ func (s *DownloadStatus) formatProgressRich(phase string, done, total int64, per
 	if title == "" {
 		title = "Untitled"
 	}
-	user := "@" + s.username
-	if s.username == "" {
-		user = fmt.Sprintf("ID:%d", s.userID)
-	}
 
 	// Status line: phase + finished/total counter, mirroring formatHeader's
 	// double-counter guard for upload phases that bake in their own "i/N".
@@ -4585,16 +4466,16 @@ func (s *DownloadStatus) formatProgressRich(phase string, done, total int64, per
 		}
 	}
 
-	// Footer blockquote: three lines — speed+elapsed, who·mode, then the cancel
+	// Footer blockquote: three lines — speed+elapsed, mode, then the cancel
 	// command. Each non-final line ends in TWO spaces (a GFM hard break): without it
 	// Telegram's rich blockquote soft-wraps the lines into one run-on (the old
 	// four-line footer rendered as a single line). The stray "✕" is gone. /stop_<id>
 	// stays bare so Telegram auto-links it as a tappable command; task IDs are hex,
 	// safe from GFM emphasis.
-	fmt.Fprintf(&b, "\n> %s %s/s  %s %s  \n> by %s · %s  \n> cancel /stop_%s\n",
+	fmt.Fprintf(&b, "\n> %s %s/s  %s %s  \n> %s  \n> cancel /stop_%s\n",
 		symSpeed, formatBytes(int64(totalSpeed)),
 		symElapsed, elapsedStr,
-		escapeRichMD(user), escapeRichMD(shortMode(s.mode)),
+		escapeRichMD(shortMode(s.mode)),
 		s.taskID,
 	)
 	return b.String()
@@ -4609,7 +4490,7 @@ var phaseTrailingCounter = regexp.MustCompile(`^(.*\S)\s+(\d+/\d+)$`)
 //
 //	▸ <title>
 //	<phase> · <counter>
-//	by <user> · <mode>
+//	<mode>
 //	✕ cancel  /stop_<id>
 //
 // It's plain proportional-font text (the board uses no parse_mode). Each piece
@@ -4620,11 +4501,6 @@ func (s *DownloadStatus) formatHeader(phase string, snap progressSnapshot) strin
 		title = "Untitled"
 	}
 	title = truncateStatusTitle(title, 56)
-
-	user := "@" + s.username
-	if s.username == "" {
-		user = fmt.Sprintf("ID:%d", s.userID)
-	}
 
 	// Status line = phase plus the finished/total track counter. The upload phase
 	// bakes its own "i/N" file counter into the phase string, so only append the
@@ -4646,7 +4522,7 @@ func (s *DownloadStatus) formatHeader(phase string, snap progressSnapshot) strin
 	if statusLine != "" {
 		lines = append(lines, statusLine)
 	}
-	lines = append(lines, fmt.Sprintf("by %s · %s", user, shortMode(s.mode)))
+	lines = append(lines, shortMode(s.mode))
 	lines = append(lines, fmt.Sprintf("%s cancel  /stop_%s", symCancel, s.taskID))
 	return strings.Join(lines, "\n")
 }
@@ -5638,14 +5514,7 @@ func (b *TelegramBot) apiURL(method string) string {
 	return fmt.Sprintf("%s/bot%s/%s", b.apiBase, b.token, method)
 }
 
-func (b *TelegramBot) isAllowedChat(chatID int64) bool {
-	if len(b.allowedChats) == 0 {
-		return false
-	}
-	return b.allowedChats[chatID]
-}
-
-func (b *TelegramBot) setPending(chatID int64, userID int64, kind string, query string, offset int, items []apputils.SearchResultItem, hasNext bool, replyToID int, resultsMessageID int, title string) {
+func (b *TelegramBot) setPending(chatID int64, kind string, query string, offset int, items []apputils.SearchResultItem, hasNext bool, replyToID int, resultsMessageID int, title string) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
 	b.pending[chatID] = &PendingSelection{
@@ -5658,7 +5527,6 @@ func (b *TelegramBot) setPending(chatID int64, userID int64, kind string, query 
 		CreatedAt:        time.Now(),
 		ReplyToMessageID: replyToID,
 		ResultsMessageID: resultsMessageID,
-		UserID:           userID,
 	}
 }
 
@@ -6227,73 +6095,15 @@ func codecLabel(c string) string {
 	return ""
 }
 
-func buildTransferKeyboard() InlineKeyboardMarkup {
-	return InlineKeyboardMarkup{
-		InlineKeyboard: [][]InlineKeyboardButton{
-			{
-				{Text: "🎵 Telegram", CallbackData: "transfer:tg_individual"},
-				{Text: "❌ Cancel", CallbackData: "transfer:cancel"},
-			},
-		},
-	}
-}
-
-// buildMvTransferKeyboard offers the two delivery targets that make sense for a single
-// music video: a native Telegram video (with document/Gofile fallback) or a direct Gofile
-// link. ZIP is omitted — there's nothing to bundle.
-func buildMvTransferKeyboard() InlineKeyboardMarkup {
-	return InlineKeyboardMarkup{
-		InlineKeyboard: [][]InlineKeyboardButton{
-			{
-				{Text: "🎬 Telegram", CallbackData: "transfer:tg_individual"},
-				{Text: "📁 Gofile", CallbackData: "transfer:mv_gofile"},
-			},
-			{
-				{Text: "❌ Cancel", CallbackData: "transfer:cancel"},
-			},
-		},
-	}
-}
-
-func buildSettingsKeyboard(current string) InlineKeyboardMarkup {
-	current = normalizeTelegramFormat(current)
-	if current == "" {
-		current = defaultTelegramFormat
-	}
-	alacText := "ALAC"
-	flacText := "FLAC"
-	switch current {
-	case telegramFormatAlac:
-		alacText = "ALAC (current)"
-	case telegramFormatFlac:
-		flacText = "FLAC (current)"
-	}
-	return InlineKeyboardMarkup{
-		InlineKeyboard: [][]InlineKeyboardButton{
-			{
-				{Text: alacText, CallbackData: "setting:alac"},
-				{Text: flacText, CallbackData: "setting:flac"},
-			},
-		},
-	}
-}
-
-// cancelTask cancels a task by its ID. issuerID is the user running /stop; the
-// task's owner may cancel it, and admins may cancel anyone's task.
-func (b *TelegramBot) cancelTask(chatID int64, issuerID int64, taskID string, replyToID int) {
+// cancelTask cancels a task by its ID.
+func (b *TelegramBot) cancelTask(chatID int64, taskID string, replyToID int) {
 	if taskID == "" {
 		_ = b.sendMessageWithReply(chatID, "Usage: /stop_<task_id>", nil, replyToID)
 		return
 	}
-	const notYours = "You can only stop your own tasks."
 	b.queueMu.Lock()
 	// Check active task
 	if b.activeReq != nil && b.activeReq.taskID == taskID {
-		if b.activeReq.userID != 0 && issuerID != b.activeReq.userID && !b.isAdmin(issuerID) {
-			b.queueMu.Unlock()
-			_ = b.sendMessageWithReply(chatID, notYours, nil, replyToID)
-			return
-		}
 		if b.activeReq.cancel != nil {
 			b.activeReq.cancel()
 		}
@@ -6303,26 +6113,20 @@ func (b *TelegramBot) cancelTask(chatID int64, issuerID int64, taskID string, re
 	}
 	// Check queued tasks — drain and re-enqueue without the target
 	found := false
-	denied := false
 	queueLen := len(b.downloadQueue)
 drain:
 	for i := 0; i < queueLen; i++ {
 		select {
 		case req := <-b.downloadQueue:
-			switch {
-			case req.taskID != taskID:
+			if req.taskID != taskID {
 				b.downloadQueue <- req
-			case req.userID != 0 && issuerID != req.userID && !b.isAdmin(issuerID):
-				// Not the owner (and not an admin) — put it back untouched.
-				b.downloadQueue <- req
-				denied = true
-			default:
-				if req.cancel != nil {
-					req.cancel()
-				}
-				b.removeQueuedReqLocked(req.taskID)
-				found = true
+				continue
 			}
+			if req.cancel != nil {
+				req.cancel()
+			}
+			b.removeQueuedReqLocked(req.taskID)
+			found = true
 		default:
 			// A bare `break` here would only break the select, leaving the for loop
 			// spinning the remaining count. Break the loop once the queue is drained.
@@ -6330,12 +6134,9 @@ drain:
 		}
 	}
 	b.queueMu.Unlock()
-	switch {
-	case found:
+	if found {
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⛔ Queued task %s stopped.", taskID), nil, replyToID)
-	case denied:
-		_ = b.sendMessageWithReply(chatID, notYours, nil, replyToID)
-	default:
+	} else {
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Task %s not found.", taskID), nil, replyToID)
 	}
 }
@@ -6343,7 +6144,7 @@ drain:
 // cancelAllTasksLocked cancels every in-flight unit of work — the active task
 // and everything queued — and returns how many it stopped. It assumes b.queueMu
 // is already held.
-func (b *TelegramBot) cancelAllTasksLocked(_ bool) int {
+func (b *TelegramBot) cancelAllTasksLocked() int {
 	n := 0
 	if b.activeReq != nil {
 		if b.activeReq.cancel != nil {
@@ -6372,7 +6173,7 @@ drainAll:
 // and queued tasks, with a single summary reply.
 func (b *TelegramBot) cancelAllTasks(chatID int64, replyToID int) {
 	b.queueMu.Lock()
-	n := b.cancelAllTasksLocked(false)
+	n := b.cancelAllTasksLocked()
 	b.queueMu.Unlock()
 	if n == 0 {
 		_ = b.sendMessageWithReply(chatID, "No active or queued tasks to stop.", nil, replyToID)
@@ -6398,7 +6199,7 @@ func (b *TelegramBot) adminRestart(chatID int64, replyToID int) {
 	// self-skips on its busy / anyInUse() guards) and no rip is mid-decrypt on a
 	// wrapper we're about to cycle.
 	b.queueMu.Lock()
-	b.cancelAllTasksLocked(true) // synchronous quota refunds — must hit the DB before os.Exit
+	b.cancelAllTasksLocked()
 	b.queueMu.Unlock()
 
 	// Best-effort: the periodic purge ticker and the startup purge are backstops if a
@@ -6474,10 +6275,8 @@ func helpRich(panel string) string {
 | ` + "`/dl <link> [flags]`" + ` | Download a song, album, MV, station, artist, or playlist |
 | ` + "`/check <link>`" + ` | Inspect a link: track count + metadata, or an artist breakdown |
 | ` + "`/status`" + ` · ` + "`/queue`" + ` | Show the active task and queue |
-| ` + "`/scheduled`" + ` | List rips deferred to the sleeptime window |
 | ` + "`/profile`" + ` | Set your saved rip preferences (all buttons) |
 | ` + "`/stop_<id>`" + ` | Cancel a running or queued download |
-| ` + "`/cancel_<id>`" + ` | Cancel a scheduled (deferred) rip |
 | ` + "`/help`" + ` | Show this card |
 
 > Tip: set your defaults once in ` + "`/profile`" + ` and you can paste an Apple Music link directly without ` + "`/dl`" + `!
@@ -6504,7 +6303,7 @@ Append to any ` + "`/dl`" + `. Default quality is **ALAC**.
 
 **1-by-1 streaming** — tracks are downloaded, processed, uploaded directly to Telegram, and cleaned off disk one song at a time in track order.
 
-**Bulk** — pass several links (space- or line-separated) to queue them at once: up to **3** (regular) or **5** (donor), capped by your free task slots. Covers songs, albums, MVs, and stations; send playlists and artists one at a time. Flags apply to every link.
+**Bulk** — pass several links (space- or line-separated) to queue them at once. Covers songs, albums, MVs, and stations; send playlists and artists one at a time. Flags apply to every link.
 `)
 	case "examples":
 		return strings.TrimSpace(`
@@ -6540,10 +6339,8 @@ Commands:
 /dl <link> [flags]   download a song, album, MV, station, artist, or playlist
 /check <link>        inspect a link: track count + metadata, or artist breakdown
 /status or /queue    show the active task and queue
-/scheduled           list rips deferred to the sleeptime window
 /profile             set your saved rip preferences (buttons)
 /stop_<id>           cancel a running or queued download
-/cancel_<id>         cancel a scheduled (deferred) rip
 /help                show this message
 `)
 	case "flags":
@@ -6565,10 +6362,9 @@ Delivery & limits
 1-by-1 streaming: tracks are downloaded, processed, uploaded directly to
 Telegram, and cleaned off disk one song at a time in track order.
 
-Bulk: pass several links (space- or line-separated) to queue them at once —
-up to 3 (regular) or 5 (donor), capped by your free task slots. Covers songs,
-albums, music videos, and stations; send playlists and artists one at a time.
-Flags apply to every link.
+Bulk: pass several links (space- or line-separated) to queue them at once. Covers
+songs, albums, music videos, and stations; send playlists and artists one at a
+time. Flags apply to every link.
 `)
 	case "examples":
 		return strings.TrimSpace(`
@@ -6587,7 +6383,7 @@ Rips lossless ALAC, Dolby Atmos, and AAC from Apple Music straight to your chat.
 
 Quick start: paste an Apple Music link directly or send /dl <apple-music-link>.
 
-Commands: /dl, /check, /status, /scheduled, /profile, /stop_<id>, /cancel_<id>, /help
+Commands: /dl, /check, /status, /profile, /stop_<id>, /help
 Set your defaults in /profile.
 `)
 	}

@@ -60,44 +60,19 @@ func profileKey(chatID int64, messageID int) string {
 	return fmt.Sprintf("%d:%d", chatID, messageID)
 }
 
-// handleProfileCommand renders the root profile card and records its owner so only
-// they can operate its buttons.
-func (b *TelegramBot) handleProfileCommand(chatID int64, userID int64, replyToID int) {
-	if len(b.admins) > 0 && !b.isAdmin(userID) {
-		_ = b.sendMessageWithReply(chatID, "Only an admin can access the global profile.", nil, replyToID)
-		return
-	}
+// handleProfileCommand renders the root profile card.
+func (b *TelegramBot) handleProfileCommand(chatID int64, replyToID int) {
 	prefs := b.getGlobalPrefs()
 	rich, plain := b.renderProfile("root", prefs)
 	markup := b.profileMarkup("root", prefs)
-	res, err := b.sendRichMessage(chatID, rich, plain, markup, replyToID)
-	if err != nil || res.messageID == 0 {
-		return
-	}
-	b.profileMu.Lock()
-	if b.profileOwners == nil {
-		b.profileOwners = make(map[string]int64)
-	}
-	b.profileOwners[profileKey(chatID, res.messageID)] = userID
-	b.profileMu.Unlock()
+	_, _ = b.sendRichMessage(chatID, rich, plain, markup, replyToID)
 }
 
-// handleProfileCallback routes a "pf:*" callback: enforces ownership, mutates the
-// saved profile, and re-renders the same message in place. Returns a non-empty
-// alert string when the tap is rejected (shown as a toast).
-func (b *TelegramBot) handleProfileCallback(cb *CallbackQuery, data string, clickerID int64) string {
+// handleProfileCallback routes a "pf:*" callback, mutates the saved profile,
+// and re-renders the same message in place.
+func (b *TelegramBot) handleProfileCallback(cb *CallbackQuery, data string) string {
 	chatID := cb.Message.Chat.ID
 	messageID := cb.Message.MessageID
-	if len(b.admins) > 0 && !b.isAdmin(clickerID) {
-		return "Only an admin can edit the global profile."
-	}
-
-	b.profileMu.Lock()
-	owner, known := b.profileOwners[profileKey(chatID, messageID)]
-	b.profileMu.Unlock()
-	if known && owner != 0 && clickerID != owner {
-		return "This isn't your profile panel."
-	}
 
 	// data is "pf:<action>[:<rest>]".
 	rest := strings.TrimPrefix(data, "pf:")
@@ -115,29 +90,26 @@ func (b *TelegramBot) handleProfileCallback(cb *CallbackQuery, data string, clic
 	case "set":
 		if len(parts) >= 3 {
 			field, value := parts[1], parts[2]
-			b.setPrefs(clickerID, func(p *UserPrefs) { applyProfileSet(p, field, value) })
+			b.setPrefs(func(p *UserPrefs) { applyProfileSet(p, field, value) })
 		}
 		panel = panelForField(parts)
 	case "toggle":
 		if len(parts) >= 2 {
 			field := parts[1]
-			b.setPrefs(clickerID, func(p *UserPrefs) { applyProfileToggle(p, field) })
+			b.setPrefs(func(p *UserPrefs) { applyProfileToggle(p, field) })
 			panel = panelForToggle(field)
 		}
 	case "reset":
-		b.resetPrefs(clickerID)
+		b.resetPrefs()
 		panel = "root"
 	case "done":
-		b.profileMu.Lock()
-		delete(b.profileOwners, profileKey(chatID, messageID))
-		b.profileMu.Unlock()
-		prefs := b.getPrefs(clickerID)
+		prefs := b.getGlobalPrefs()
 		rich, plain := b.renderProfile("done", prefs)
 		_, _ = b.editMessageRich(chatID, messageID, rich, plain, nil)
 		return ""
 	}
 
-	prefs := b.getPrefs(clickerID)
+	prefs := b.getGlobalPrefs()
 	rich, plain := b.renderProfile(panel, prefs)
 	markup := b.profileMarkup(panel, prefs)
 	_, _ = b.editMessageRich(chatID, messageID, rich, plain, markup)

@@ -59,7 +59,7 @@ convert-skip-lossy-to-lossless: true # If true, skip converting detected lossy s
 # Telegram bot settings
 telegram-bot-token: "YOUR_TELEGRAM_BOT_TOKEN_HERE"            # Bot token or set TELEGRAM_BOT_TOKEN
 telegram-api-url: ""              # Optional API base URL override (default: https://api.telegram.org)
-telegram-allowed-chat-ids: []     # Optional chat ID allowlist. E.g. [-100123456789]
+telegram-admin-ids: []            # Optional admin/owner user IDs. E.g. [111111111]
 telegram-cache-chat-id: 0         # Optional hidden chat/channel ID for first inline uploads
 telegram-search-limit: 8          # Results per search
 telegram-search-language: ""      # Optional search language override (e.g. zh-Hans, zh-Hant)

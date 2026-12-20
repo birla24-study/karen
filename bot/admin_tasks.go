@@ -156,15 +156,14 @@ func (b *TelegramBot) hasGlobalPrefs() bool {
 	return b.globalProfile != nil
 }
 
-// getPrefs returns the single global profile regardless of userID so all
-// requests follow the admin's saved /profile.
-func (b *TelegramBot) getPrefs(_ int64) UserPrefs {
+// getPrefs returns the single global profile.
+func (b *TelegramBot) getPrefs() UserPrefs {
 	return b.getGlobalPrefs()
 }
 
 // setPrefs mutates the single global profile under stateMu via the supplied
 // callback, stamps UpdatedAtUnix, and persists the whole state file.
-func (b *TelegramBot) setPrefs(_ int64, mutate func(*UserPrefs)) {
+func (b *TelegramBot) setPrefs(mutate func(*UserPrefs)) {
 	if mutate == nil {
 		return
 	}
@@ -180,7 +179,7 @@ func (b *TelegramBot) setPrefs(_ int64, mutate func(*UserPrefs)) {
 
 // resetPrefs clears the global profile (every field back to inherit-global)
 // and persists. A no-op if already unset.
-func (b *TelegramBot) resetPrefs(_ int64) {
+func (b *TelegramBot) resetPrefs() {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
 	if b.globalProfile == nil {
@@ -258,7 +257,7 @@ func artistScopeFor(key string) (artistScope, bool) {
 // runArtistRipScoped enumerates one section of an artist's catalog and enqueues
 // it for 1-by-1 Telegram delivery. Music videos are queued per item.
 // Blocks on network — call in a goroutine from the update loop.
-func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac bool) {
+func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac bool) {
 	if storefront == "" {
 		storefront = Config.Storefront
 	}
@@ -282,21 +281,21 @@ func (b *TelegramBot) runArtistRipScoped(chatID, userID int64, username, storefr
 	}
 
 	if scope.isMV {
-		b.runArtistMusicVideos(chatID, userID, storefront, items, replyToID)
+		b.runArtistMusicVideos(chatID, storefront, items, replyToID)
 		return
 	}
 
-	b.runArtistRip(chatID, userID, username, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, scope.label)
+	b.runArtistRip(chatID, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, scope.label)
 }
 
 // runArtistMusicVideos queues each of an artist's music videos for Telegram delivery.
-func (b *TelegramBot) runArtistMusicVideos(chatID, userID int64, storefront string, items []ampapi.ArtistSectionItem, replyToID int) {
+func (b *TelegramBot) runArtistMusicVideos(chatID int64, storefront string, items []ampapi.ArtistSectionItem, replyToID int) {
 	queued := 0
 	for _, mv := range items {
 		if mv.ID == "" {
 			continue
 		}
-		b.enqueueMvDownload(chatID, userID, storefront, mv.ID, replyToID, 0, transferModeMv, false)
+		b.enqueueMvDownload(chatID, storefront, mv.ID, replyToID, 0, transferModeMv, false)
 		queued++
 	}
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📺 Queued %d music video(s).", queued), nil, replyToID)
@@ -304,9 +303,9 @@ func (b *TelegramBot) runArtistMusicVideos(chatID, userID int64, storefront stri
 
 // runArtistRip enqueues ONE download job that rips an artist's releases sequentially,
 // delivering each track 1-by-1 directly to Telegram and freeing disk as it goes.
-func (b *TelegramBot) runArtistRip(chatID, userID int64, username, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac bool, label string) {
-	format := b.resolveFormat(chatID, forceFlac)
-	b.enqueueDownload(chatID, userID, username, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, false, func(ctx context.Context) error {
+func (b *TelegramBot) runArtistRip(chatID int64, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac bool, label string) {
+	format := b.resolveFormat(forceFlac)
+	b.enqueueDownload(chatID, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, false, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos {
 			if rs != nil {
