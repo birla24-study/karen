@@ -1598,7 +1598,7 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 		}
 		_ = b.editInlineMessageText(inlineMessageID, "Download failed. Please check bot logs or cache chat permissions.")
 	}
-	ok := b.enqueueDownloadWithAfter(uploadChatID, 0, "", 0, 0, true, format, transferModeTelegramIndividual, "", false, func(ctx context.Context) error {
+	ok := b.enqueueDownloadWithAfter(uploadChatID, 0, 0, true, format, transferModeTelegramIndividual, "", false, func(ctx context.Context) error {
 		if forceAtmos {
 			if rs := ripStateFrom(ctx); rs != nil {
 				rs.Atmos = true
