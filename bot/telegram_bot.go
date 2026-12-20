@@ -2503,32 +2503,10 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 				status.UpdateSync("Cancelled", 0, 0)
 				return
 			}
-			// Last resort for this one file: Gofile.
-			if link, gerr := apputils.UploadToGofile(ctx, p, Config.GofileToken); gerr == nil {
-				_ = b.sendMessageWithReply(chatID, fmt.Sprintf("File: %s\nDownload Link: %s", filepath.Base(p), link), nil, replyToID)
-				sentAny = true
-			} else {
-				fmt.Printf("MV delivery failed for %s: %v (gofile: %v)\n", filepath.Base(p), err, gerr)
-			}
+			fmt.Printf("MV delivery failed for %s: %v\n", filepath.Base(p), err)
 		} else {
 			sentAny = true
 		}
-	}
-
-	// PHASE-MERGE: when the multi-account pool is ready, audio tracks upload in
-	// parallel across helper accounts to the dump channel and are copied to the
-	// user (DropAuthor). This is also the seam where a Phase-2 catalog HIT delivers
-	// straight from the dump and a MISS records the inline catalog row. The
-	// single-client group-upload path below is the fallback when the pool is absent.
-	if b.pool != nil && b.pool.Ready() && len(audioPaths) > 0 {
-		if b.deliverAudioViaPool(chatID, audioPaths, replyToID, format, status, ctx) {
-			sentAny = true
-		}
-		if sentAny {
-			status.Stop()
-			b.sendDeliverySummary(ctx, chatID, paths, format, replyToID)
-		}
-		return
 	}
 
 	// Send each audio track individually (never grouped via SendMultiMedia).
@@ -2556,125 +2534,8 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 	}
 }
 
-// deliverAudioViaPool delivers audio tracks through the multi-account upload pool.
-// Phase A uploads every track to the dump channel concurrently (capped at the
-// helper count, least-loaded scheduling); Phase B copies each stored message to
-// the user in original track order with no "forwarded from" header. A per-track
-// upload OR copy failure falls back to a direct single-client MTProto upload and
-// then Gofile, so a degraded pool never silently drops a track. Returns true if at
-// least one track reached the user.
-func (b *TelegramBot) deliverAudioViaPool(chatID int64, audioPaths []string, replyToID int, format string, status *DownloadStatus, ctx context.Context) bool {
-	type dumped struct {
-		path    string
-		dumpID  int64
-		msgID   int
-		meta    AudioMeta
-		hasMeta bool
-		err     error
-	}
-	results := make([]dumped, len(audioPaths))
-
-	// Phase A: upload to the dump in parallel across helpers.
-	var g errgroup.Group
-	if n := b.pool.Size(); n > 0 {
-		g.SetLimit(n)
-	}
-	var done atomic.Int64
-	total := len(audioPaths)
-	for i, path := range audioPaths {
-		results[i].path = path
-		g.Go(func() error {
-			if ctx != nil && ctx.Err() != nil {
-				results[i].err = ctx.Err()
-				return nil
-			}
-			meta, hasMeta := getDownloadedMeta(ctx, path)
-			results[i].meta, results[i].hasMeta = meta, hasMeta
-			m := buildTrackMeta(path, format, meta, hasMeta)
-			dumpID, msgID, err := b.pool.uploadToDump(ctx, path, m, status)
-			results[i].dumpID, results[i].msgID, results[i].err = dumpID, msgID, err
-			n := done.Add(1)
-			if status != nil {
-				status.Update(fmt.Sprintf("Uploading %d/%d", n, total), 0, 0)
-			}
-			return nil
-		})
-	}
-	_ = g.Wait() // per-item errors are captured in results; g.Go never returns non-nil
-
-	// Phase B: deliver. Batch the successful dump uploads into as few forward RPCs
-	// as possible (track order) so the main account takes one send per ~90 tracks
-	// instead of one per track; anything that failed to upload — or whose batch
-	// chunk failed — falls back to a direct per-track upload.
-	sentAny := false
-	delivered := make([]bool, len(results))
-	var ids []int
-	var idxOf []int
-	var dumpID int64
-	for i := range results {
-		if results[i].err == nil && results[i].msgID != 0 {
-			// Inline indexing (D8): record the catalog row for this own upload so
-			// repeat requests become copy-from-dump HITs. Best-effort and nil-safe —
-			// IndexInline no-ops when the catalog is disabled or the tier is
-			// non-cacheable. Rebuild the meta from the recorded fields (cheap).
-			if b.catalog != nil {
-				im := buildTrackMeta(results[i].path, format, results[i].meta, results[i].hasMeta)
-				if ierr := b.catalog.IndexInline(ctx, results[i].dumpID, results[i].msgID, im); ierr != nil {
-					fmt.Printf("catalog IndexInline (msg=%d): %v\n", results[i].msgID, ierr)
-				}
-			}
-			dumpID = results[i].dumpID
-			ids = append(ids, results[i].msgID)
-			idxOf = append(idxOf, i)
-		}
-	}
-	if len(ids) > 0 && (ctx == nil || ctx.Err() == nil) {
-		const fwdChunk = 90 // Telegram caps a single forward at 100 ids
-		for s := 0; s < len(ids); s += fwdChunk {
-			e := s + fwdChunk
-			if e > len(ids) {
-				e = len(ids)
-			}
-			if err := b.pool.DeliverManyFromDump(ctx, dumpID, ids[s:e], chatID, 0); err != nil {
-				fmt.Printf("dump batch copy failed: %v; affected tracks fall back to direct upload\n", err)
-				continue // this chunk's tracks stay undelivered → per-track fallback below
-			}
-			for k := s; k < e; k++ {
-				delivered[idxOf[k]] = true
-			}
-			sentAny = true
-		}
-	}
-
-	// Per-track fallback for anything not delivered above.
-	for i := range results {
-		if ctx != nil && ctx.Err() != nil {
-			status.UpdateSync("Cancelled", 0, 0)
-			return sentAny
-		}
-		if delivered[i] {
-			continue
-		}
-		r := results[i]
-		if r.err != nil && !errors.Is(r.err, context.Canceled) {
-			fmt.Printf("dump upload failed for %s: %v; falling back to direct upload\n", filepath.Base(r.path), r.err)
-		}
-		if b.deliverSingleTrackFallback(chatID, r.path, 0, format, r.meta, r.hasMeta, status, ctx) {
-			sentAny = true
-		}
-	}
-	return sentAny
-}
-
-// deliverSingleTrackFallback sends one track directly to the user via the main
-// MTProto client, then Gofile, when the pool path failed for that track. Returns
-// true on success.
-func (b *TelegramBot) deliverSingleTrackFallback(chatID int64, path string, replyToID int, format string, meta AudioMeta, hasMeta bool, status *DownloadStatus, ctx context.Context) bool {
-	return b.deliverSingleTrackWithPhase(chatID, path, replyToID, format, meta, hasMeta, "Uploading", status, ctx)
-}
-
 // deliverSingleTrackWithPhase sends one track directly to the user via the main
-// MTProto client (using phase for the status board), falling back to Gofile on failure.
+// MTProto client (using phase for the status board).
 func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, replyToID int, format string, meta AudioMeta, hasMeta bool, phase string, status *DownloadStatus, ctx context.Context) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return false
@@ -2710,17 +2571,13 @@ func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, rep
 		} else if ctx != nil && ctx.Err() != nil {
 			return false
 		} else {
-			fmt.Printf("direct MTProto upload failed for %s: %v; trying Gofile\n", filepath.Base(path), err)
+			fmt.Printf("direct MTProto upload failed for %s: %v\n", filepath.Base(path), err)
 		}
-	}
-	if link, gerr := apputils.UploadToGofile(ctx, path, Config.GofileToken); gerr == nil {
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("File: %s\nDownload Link: %s", filepath.Base(path), link), nil, replyToID)
-		return true
 	}
 	return false
 }
 
-// deliverTelegramIndividualFallback sends tracks via Bot API (limited to maxFileBytes) or Gofile.
+// deliverTelegramIndividualFallback sends tracks via Bot API (limited to maxFileBytes).
 func (b *TelegramBot) deliverTelegramIndividualFallback(chatID int64, paths []string, replyToID int, format string, status *DownloadStatus, ctx context.Context) {
 	sentAny := false
 	var lastErr error
@@ -2761,24 +2618,14 @@ func (b *TelegramBot) deliverTelegramIndividualFallback(chatID int64, paths []st
 				sentAny = true
 				continue
 			}
-			fmt.Printf("Bot API audio upload failed, falling back to Gofile: %v\n", err)
+			lastErr = err
+			fmt.Printf("Bot API audio upload failed for %s: %v\n", filepath.Base(path), err)
 		}
 
 		if ctx != nil && ctx.Err() != nil {
 			status.UpdateSync("Cancelled", 0, 0)
 			return
 		}
-		// Too large or Bot API failed — use Gofile
-		status.UpdateSync("Uploading to Gofile...", 0, 0)
-		downloadLink, err := apputils.UploadToGofile(ctx, path, Config.GofileToken)
-		if err != nil {
-			lastErr = err
-			status.UpdateSync(fmt.Sprintf("Gofile upload failed: %v", err), 0, 0)
-			continue
-		}
-		msg := fmt.Sprintf("File: %s\nDownload Link: %s", filepath.Base(path), downloadLink)
-		_ = b.sendMessage(chatID, msg, nil)
-		sentAny = true
 	}
 	if sentAny {
 		status.Stop()
@@ -2786,57 +2633,6 @@ func (b *TelegramBot) deliverTelegramIndividualFallback(chatID int64, paths []st
 		return
 	}
 	b.reportDeliveryFailure(chatID, replyToID, status, lastErr)
-}
-
-// deliverySummary snapshots the rip's headline facts for the delivery message,
-// read from the status board (which already tracks them for its live render):
-// the release title, delivered/total track counts, and wall-clock elapsed since
-// the rip started (rip + remux + upload). Zero values on a nil receiver.
-func (s *DownloadStatus) deliverySummary() (title string, done, total int, elapsed time.Duration) {
-	if s == nil {
-		return "", 0, 0, 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.releaseTitle, s.finishedTracks, s.trackTotal, time.Since(s.startedAt)
-}
-
-// formatGofileDelivery builds the user-facing Gofile message: a clean summary
-// (name · tracks · size · time taken) above the link, replacing the bare
-// "File: …\nDownload Link: …". Degrades gracefully (name + size + link) when the
-// status board isn't available.
-func formatGofileDelivery(displayName, link string, sizeBytes int64, status *DownloadStatus) string {
-	name := strings.TrimSuffix(displayName, ".zip")
-	var done, total int
-	var elapsed time.Duration
-	if status != nil {
-		if t, d, tot, el := status.deliverySummary(); t != "" || tot > 0 {
-			if t != "" {
-				name = t
-			}
-			done, total, elapsed = d, tot, el
-		}
-	}
-
-	var sb strings.Builder
-	sb.WriteString("✅ Upload complete\n\n")
-	fmt.Fprintf(&sb, "📀 %s\n", name)
-	switch {
-	case total > 0 && done > 0 && done < total:
-		fmt.Fprintf(&sb, "🔢 %d/%d tracks (some unavailable)\n", done, total)
-	case total == 1:
-		sb.WriteString("🔢 1 track\n")
-	case total > 0:
-		fmt.Fprintf(&sb, "🔢 %d tracks\n", total)
-	}
-	if sizeBytes > 0 {
-		fmt.Fprintf(&sb, "🗂️ %s\n", formatBytes(sizeBytes))
-	}
-	if elapsed > 0 {
-		fmt.Fprintf(&sb, "⏱️ Took %s\n", formatDuration(elapsed))
-	}
-	fmt.Fprintf(&sb, "🔗 %s", link)
-	return sb.String()
 }
 
 // reportDeliveryFailure gives the user a clear terminal message when nothing could be
@@ -2997,7 +2793,7 @@ func (b *TelegramBot) deliverMusicVideo(chatID int64, path string, replyToID int
 		sizeBytes = info.Size()
 	}
 
-	// MTProto upload ceiling (~2GB). Above it, or when MTProto is down, go straight to Gofile.
+	// MTProto upload ceiling (~2GB).
 	const mtprotoMaxBytes = 2 * 1000 * 1000 * 1024
 	if b.mtproto != nil && b.mtproto.IsReady() && (sizeBytes == 0 || sizeBytes <= mtprotoMaxBytes) {
 		err := b.sendVideoFileMTProto(chatID, path, replyToID, status, ctx)
@@ -3009,49 +2805,10 @@ func (b *TelegramBot) deliverMusicVideo(chatID int64, path string, replyToID int
 			status.UpdateSync("Cancelled", 0, 0)
 			return
 		}
-		fmt.Printf("MV upload failed: %v. Falling back to Gofile...\n", err)
-	}
-
-	// Gofile fallback.
-	if ctx != nil && ctx.Err() != nil {
-		status.UpdateSync("Cancelled", 0, 0)
-		return
-	}
-	var fileSize int64
-	if info, statErr := os.Stat(path); statErr == nil {
-		fileSize = info.Size()
-	}
-	status.UpdateSync("Uploading to Gofile...", 0, 0)
-	link, err := apputils.UploadToGofile(ctx, path, Config.GofileToken)
-	if err != nil {
 		b.reportDeliveryFailure(chatID, replyToID, status, err)
 		return
 	}
-	_ = b.sendMessageWithReply(chatID, formatGofileDelivery(filepath.Base(path), link, fileSize, status), nil, replyToID)
-	status.Stop()
-}
-
-// deliverMvGofile uploads a single music video straight to Gofile — no Telegram attempt,
-// no zip — used when the user explicitly picks Gofile at the prompt. The status board is
-// always resolved to a terminal state.
-func (b *TelegramBot) deliverMvGofile(chatID int64, path string, replyToID int, status *DownloadStatus, ctx context.Context) {
-	if ctx != nil && ctx.Err() != nil {
-		status.UpdateSync("Cancelled", 0, 0)
-		return
-	}
-	status.SetReleaseTitle(mvBoardTitle(ctx, path))
-	var fileSize int64
-	if info, statErr := os.Stat(path); statErr == nil {
-		fileSize = info.Size()
-	}
-	status.UpdateSync("Uploading to Gofile...", 0, 0)
-	link, err := apputils.UploadToGofile(ctx, path, Config.GofileToken)
-	if err != nil {
-		b.reportDeliveryFailure(chatID, replyToID, status, err)
-		return
-	}
-	_ = b.sendMessageWithReply(chatID, formatGofileDelivery(filepath.Base(path), link, fileSize, status), nil, replyToID)
-	status.Stop()
+	b.reportDeliveryFailure(chatID, replyToID, status, fmt.Errorf("MV exceeds Telegram limit or MTProto is unavailable"))
 }
 
 // deliverArtwork sends extracted artwork to Telegram: image files as photos and the
@@ -4425,8 +4182,6 @@ func shortMode(mode string) string {
 		return "TG"
 	case transferModeMv:
 		return "MV_TG"
-	case transferModeMvGofile:
-		return "MV_Gofile"
 	case transferModeArt:
 		return "Cover"
 	default:
