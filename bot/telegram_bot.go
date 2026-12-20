@@ -4494,13 +4494,9 @@ func (s *DownloadStatus) formatProgressRich(phase string, done, total int64, per
 	if title == "" {
 		title = "Untitled"
 	}
-	star := ""
-	if s.bot != nil {
-		star = s.bot.donorStar(s.userID, s.username)
-	}
-	user := star + "@" + s.username
+	user := "@" + s.username
 	if s.username == "" {
-		user = star + fmt.Sprintf("ID:%d", s.userID)
+		user = fmt.Sprintf("ID:%d", s.userID)
 	}
 
 	// Status line: phase + finished/total counter, mirroring formatHeader's
@@ -4625,13 +4621,9 @@ func (s *DownloadStatus) formatHeader(phase string, snap progressSnapshot) strin
 	}
 	title = truncateStatusTitle(title, 56)
 
-	star := ""
-	if s.bot != nil {
-		star = s.bot.donorStar(s.userID, s.username)
-	}
-	user := star + "@" + s.username
+	user := "@" + s.username
 	if s.username == "" {
-		user = star + fmt.Sprintf("ID:%d", s.userID)
+		user = fmt.Sprintf("ID:%d", s.userID)
 	}
 
 	// Status line = phase plus the finished/total track counter. The upload phase
@@ -6302,54 +6294,10 @@ func (b *TelegramBot) cancelTask(chatID int64, issuerID int64, taskID string, re
 			_ = b.sendMessageWithReply(chatID, notYours, nil, replyToID)
 			return
 		}
-		if b.activeReq.userID != 0 && issuerID == b.activeReq.userID {
-			b.activeReq.rip.markQuotaOwnerCancel() // user-cancel → eligible for the >50%/Part quota exemption
-		}
 		if b.activeReq.cancel != nil {
 			b.activeReq.cancel()
 		}
 		b.queueMu.Unlock()
-		b.bumpStats(issuerID, func(s *UserStats) { s.Cancels++ })
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⛔ Task %s stopped.", taskID), nil, replyToID)
-		return
-	}
-	// Check the sticky borrower (task-concurrency mode): it runs concurrently with
-	// the head and is neither activeReq nor still in the queue.
-	if b.schedBorrowReq != nil && b.schedBorrowReq.taskID == taskID {
-		if b.schedBorrowReq.userID != 0 && issuerID != b.schedBorrowReq.userID && !b.isAdmin(issuerID) {
-			b.queueMu.Unlock()
-			_ = b.sendMessageWithReply(chatID, notYours, nil, replyToID)
-			return
-		}
-		if b.schedBorrowReq.userID != 0 && issuerID == b.schedBorrowReq.userID {
-			b.schedBorrowReq.rip.markQuotaOwnerCancel()
-		}
-		if b.schedBorrowReq.cancel != nil {
-			b.schedBorrowReq.cancel()
-		}
-		b.queueMu.Unlock()
-		b.bumpStats(issuerID, func(s *UserStats) { s.Cancels++ })
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⛔ Task %s stopped.", taskID), nil, replyToID)
-		return
-	}
-	// Check in-flight uploads (task-concurrency head): once a head finishes its
-	// download phase the scheduler promotes the next head into activeReq, so a head
-	// still uploading is neither activeReq nor the borrower nor in the queue. Without
-	// this it would falsely report "not found" and the upload couldn't be stopped.
-	if req, ok := b.uploadingReqs[taskID]; ok {
-		if req.userID != 0 && issuerID != req.userID && !b.isAdmin(issuerID) {
-			b.queueMu.Unlock()
-			_ = b.sendMessageWithReply(chatID, notYours, nil, replyToID)
-			return
-		}
-		if req.userID != 0 && issuerID == req.userID {
-			req.rip.markQuotaOwnerCancel()
-		}
-		if req.cancel != nil {
-			req.cancel()
-		}
-		b.queueMu.Unlock()
-		b.bumpStats(issuerID, func(s *UserStats) { s.Cancels++ })
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⛔ Task %s stopped.", taskID), nil, replyToID)
 		return
 	}
@@ -6373,16 +6321,6 @@ drain:
 					req.cancel()
 				}
 				b.removeQueuedReqLocked(req.taskID)
-				// A queued task never reaches the worker's completion decrement
-				// (telegram_bot.go ~603), so release its slot here or the user stays
-				// pinned at the pending cap.
-				if req.userID != 0 && b.userTaskCount[req.userID] > 0 {
-					b.userTaskCount[req.userID]--
-				}
-				// Likewise its after() never fires (the worker never runs it), and it
-				// delivered nothing → return the per-day quota slot. quotaRefund only
-				// touches quotaMu (a leaf below queueMu) and defers the DB write.
-				b.quotaRefund(req.quotaChargeID, 0)
 				found = true
 			}
 		default:
@@ -6394,7 +6332,6 @@ drain:
 	b.queueMu.Unlock()
 	switch {
 	case found:
-		b.bumpStats(issuerID, func(s *UserStats) { s.Cancels++ })
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⛔ Queued task %s stopped.", taskID), nil, replyToID)
 	case denied:
 		_ = b.sendMessageWithReply(chatID, notYours, nil, replyToID)
@@ -6403,50 +6340,17 @@ drain:
 	}
 }
 
-// cancelAllTasksLocked cancels every in-flight unit of work — the active head, the
-// sticky scheduler borrower, any heads still uploading, and everything queued — and
-// returns how many it stopped. It assumes b.queueMu is already held. Unlike
-// cancelTask it does NO ownership check (admin-only) and emits no per-task message.
-// Scheduled (deferred sleeptime) jobs are intentionally left alone — they aren't
-// "running" and have their own /cancel_<id>.
-// syncDB picks how the quota refunds are persisted: synchronous (the /restart path,
-// which os.Exit's right after — the DB row MUST flip to refunded before exit or
-// boot-load would restore the charge as committed) vs. async fire-and-forget
-// (/stopall, which keeps running). A restart/stopall is never the requester, so these
-// always refund (no >50%/Part exemption); the refund is idempotent, so any after()
-// that still fires for an active/uploading task before exit just no-ops.
-func (b *TelegramBot) cancelAllTasksLocked(syncDB bool) int {
+// cancelAllTasksLocked cancels every in-flight unit of work — the active task
+// and everything queued — and returns how many it stopped. It assumes b.queueMu
+// is already held.
+func (b *TelegramBot) cancelAllTasksLocked(_ bool) int {
 	n := 0
-	refund := b.quotaRefund
-	if syncDB {
-		refund = b.quotaRefundSync
-	}
 	if b.activeReq != nil {
 		if b.activeReq.cancel != nil {
 			b.activeReq.cancel()
 		}
-		refund(b.activeReq.quotaChargeID, 0)
 		n++
 	}
-	if b.schedBorrowReq != nil {
-		if b.schedBorrowReq.cancel != nil {
-			b.schedBorrowReq.cancel()
-		}
-		refund(b.schedBorrowReq.quotaChargeID, 0)
-		n++
-	}
-	for _, req := range b.uploadingReqs {
-		if req != nil {
-			if req.cancel != nil {
-				req.cancel()
-			}
-			refund(req.quotaChargeID, 0)
-		}
-		n++
-	}
-	// Drain the queue, cancelling each and releasing its pending slot — a queued task
-	// never reaches the worker's completion decrement, so without this the owner stays
-	// pinned at the per-user cap (mirrors the queued branch of cancelTask).
 	queueLen := len(b.downloadQueue)
 drainAll:
 	for i := 0; i < queueLen; i++ {
@@ -6456,10 +6360,6 @@ drainAll:
 				req.cancel()
 			}
 			b.removeQueuedReqLocked(req.taskID)
-			if req.userID != 0 && b.userTaskCount[req.userID] > 0 {
-				b.userTaskCount[req.userID]--
-			}
-			refund(req.quotaChargeID, 0)
 			n++
 		default:
 			break drainAll
