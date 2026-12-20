@@ -16,6 +16,8 @@ import (
 	"github.com/AlecAivazis/survey/v2"
 )
 
+var searchHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
 // SearchResultItem is a unified struct to hold search results for display.
 type SearchResultItem struct {
 	Type          string
@@ -452,7 +454,7 @@ func FetchArtistAlbums(storefront, artistID, token string, limit int, pageOffset
 			query.Set("l", language)
 		}
 		req.URL.RawQuery = query.Encode()
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := searchHTTPClient.Do(req)
 		if err != nil {
 			return nil, false, err
 		}

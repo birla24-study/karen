@@ -95,7 +95,7 @@ type RipState struct {
 	// progressFactory builds the per-track progress callback for the status board.
 	progressFactory func(track *task.Track) apputils.ProgressFunc
 
-	// --- mid-rip Gofile flush removed; 1-by-1 streaming reclaims disk ---
+	// --- 1-by-1 streaming state ---
 	streamMu      sync.Mutex
 	trackReadyFn  func(ctx context.Context, path string) bool
 	streamedCount int
@@ -265,38 +265,23 @@ func ripStateFrom(ctx context.Context) *RipState {
 // is unchanged.
 
 func (rs *RipState) atmos() bool {
-	if rs == nil {
-		return dl_atmos
-	}
-	return rs.Atmos
+	return rs != nil && rs.Atmos
 }
 
 func (rs *RipState) aac() bool {
-	if rs == nil {
-		return dl_aac
-	}
-	return rs.AAC
+	return rs != nil && rs.AAC
 }
 
 func (rs *RipState) selectMode() bool {
-	if rs == nil {
-		return dl_select
-	}
-	return rs.Select
+	return rs != nil && rs.Select
 }
 
 func (rs *RipState) song() bool {
-	if rs == nil {
-		return dl_song
-	}
-	return rs.Song
+	return rs != nil && rs.Song
 }
 
 func (rs *RipState) noCache() bool {
-	if rs == nil {
-		return dl_noCache
-	}
-	return rs.NoCache
+	return rs != nil && rs.NoCache
 }
 
 func (rs *RipState) targetAudio() string {
@@ -344,7 +329,7 @@ func (rs *RipState) cacheQualityTier() string {
 
 func (rs *RipState) ctr() *structs.Counter {
 	if rs == nil {
-		return &counter
+		return &structs.Counter{}
 	}
 	return &rs.Counter
 }
@@ -527,33 +512,22 @@ func (rs *RipState) remainingTracks() int {
 
 func (rs *RipState) setProgressFactory(f func(track *task.Track) apputils.ProgressFunc) {
 	if rs == nil {
-		activeProgressFactory = f
 		return
 	}
 	rs.progressFactory = f
 }
 
 func (rs *RipState) progress(track *task.Track) apputils.ProgressFunc {
-	if rs == nil {
-		if activeProgressFactory != nil {
-			return activeProgressFactory(track)
-		}
+	if rs == nil || rs.progressFactory == nil {
 		return nil
 	}
-	if rs.progressFactory != nil {
-		return rs.progressFactory(track)
-	}
-	return nil
+	return rs.progressFactory(track)
 }
 
 // --- okDict ---------------------------------------------------------------
-// A nil receiver routes to the package-global okDict (CLI / flag-off path).
 
 func (rs *RipState) markDone(preID string, taskNum int) {
 	if rs == nil {
-		okDictMu.Lock()
-		okDict[preID] = append(okDict[preID], taskNum)
-		okDictMu.Unlock()
 		return
 	}
 	rs.okDictMu.Lock()
@@ -563,9 +537,7 @@ func (rs *RipState) markDone(preID string, taskNum int) {
 
 func (rs *RipState) isDone(preID string, taskNum int) bool {
 	if rs == nil {
-		okDictMu.Lock()
-		defer okDictMu.Unlock()
-		return isInArray(okDict[preID], taskNum)
+		return false
 	}
 	rs.okDictMu.Lock()
 	defer rs.okDictMu.Unlock()
@@ -575,13 +547,7 @@ func (rs *RipState) isDone(preID string, taskNum int) bool {
 // A staged file may need ripping again if its dump message disappears after
 // disk reclamation. Clear the old completion marks before that recovery rip.
 func (rs *RipState) forgetDone(preID string) {
-	if preID == "" {
-		return
-	}
-	if rs == nil {
-		okDictMu.Lock()
-		delete(okDict, preID)
-		okDictMu.Unlock()
+	if preID == "" || rs == nil {
 		return
 	}
 	rs.okDictMu.Lock()
@@ -593,9 +559,6 @@ func (rs *RipState) forgetDone(preID string) {
 
 func (rs *RipState) addPath(p string) {
 	if rs == nil {
-		lastPathsMu.Lock()
-		lastDownloadedPaths = append(lastDownloadedPaths, p)
-		lastPathsMu.Unlock()
 		return
 	}
 	rs.pathsMu.Lock()
@@ -607,9 +570,7 @@ func (rs *RipState) addPath(p string) {
 
 func (rs *RipState) snapshotPaths() []string {
 	if rs == nil {
-		lastPathsMu.Lock()
-		defer lastPathsMu.Unlock()
-		return append([]string{}, lastDownloadedPaths...)
+		return nil
 	}
 	rs.pathsMu.Lock()
 	defer rs.pathsMu.Unlock()
@@ -619,9 +580,7 @@ func (rs *RipState) snapshotPaths() []string {
 // remainderPaths returns the files not yet delivered by 1-by-1 streaming.
 func (rs *RipState) remainderPaths() []string {
 	if rs == nil {
-		lastPathsMu.Lock()
-		defer lastPathsMu.Unlock()
-		return append([]string{}, lastDownloadedPaths...)
+		return nil
 	}
 	rs.pathsMu.Lock()
 	defer rs.pathsMu.Unlock()
@@ -768,9 +727,6 @@ func (rs *RipState) removeFlushedFiles(paths []string) {
 
 func (rs *RipState) putMeta(path string, m AudioMeta) {
 	if rs == nil {
-		downloadedMetaMu.Lock()
-		downloadedMeta[path] = m
-		downloadedMetaMu.Unlock()
 		return
 	}
 	rs.metaMu.Lock()
@@ -780,10 +736,7 @@ func (rs *RipState) putMeta(path string, m AudioMeta) {
 
 func (rs *RipState) getMeta(path string) (AudioMeta, bool) {
 	if rs == nil {
-		downloadedMetaMu.Lock()
-		defer downloadedMetaMu.Unlock()
-		m, ok := downloadedMeta[path]
-		return m, ok
+		return AudioMeta{}, false
 	}
 	rs.metaMu.Lock()
 	defer rs.metaMu.Unlock()
@@ -795,18 +748,7 @@ func (rs *RipState) getMeta(path string) (AudioMeta, bool) {
 
 func (rs *RipState) recordFailure(msg string) {
 	msg = strings.TrimSpace(msg)
-	if msg == "" {
-		return
-	}
-	if rs == nil {
-		downloadFailureMu.Lock()
-		defer downloadFailureMu.Unlock()
-		for _, e := range lastDownloadFailures {
-			if e == msg {
-				return
-			}
-		}
-		lastDownloadFailures = append(lastDownloadFailures, msg)
+	if msg == "" || rs == nil {
 		return
 	}
 	rs.failMu.Lock()
@@ -821,9 +763,7 @@ func (rs *RipState) recordFailure(msg string) {
 
 func (rs *RipState) failureSummary() string {
 	if rs == nil {
-		downloadFailureMu.Lock()
-		defer downloadFailureMu.Unlock()
-		return summarizeFailures(lastDownloadFailures)
+		return ""
 	}
 	rs.failMu.Lock()
 	defer rs.failMu.Unlock()
@@ -832,13 +772,6 @@ func (rs *RipState) failureSummary() string {
 
 func (rs *RipState) hasRateLimitFailure() bool {
 	if rs == nil {
-		downloadFailureMu.Lock()
-		defer downloadFailureMu.Unlock()
-		for _, msg := range lastDownloadFailures {
-			if isAppleRateLimitMessage(msg) {
-				return true
-			}
-		}
 		return false
 	}
 	rs.failMu.Lock()
@@ -882,25 +815,17 @@ func isAppleRateLimitMessage(msg string) bool {
 
 func (rs *RipState) recordReleaseWarning(msg string) {
 	msg = strings.TrimSpace(msg)
-	if msg == "" {
-		return
-	}
-	if rs == nil {
-		releaseWarningMu.Lock()
-		defer releaseWarningMu.Unlock()
-		lastReleaseWarnings = append(lastReleaseWarnings, msg)
+	if msg == "" || rs == nil {
 		return
 	}
 	rs.releaseWarnMu.Lock()
+	defer rs.releaseWarnMu.Unlock()
 	rs.releaseWarnings = append(rs.releaseWarnings, msg)
-	rs.releaseWarnMu.Unlock()
 }
 
 func (rs *RipState) releaseWarningSummary() string {
 	if rs == nil {
-		releaseWarningMu.Lock()
-		defer releaseWarningMu.Unlock()
-		return summarizeFailures(lastReleaseWarnings)
+		return ""
 	}
 	rs.releaseWarnMu.Lock()
 	defer rs.releaseWarnMu.Unlock()

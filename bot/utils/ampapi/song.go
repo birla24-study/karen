@@ -34,7 +34,7 @@ func GetSongResp(storefront string, id string, language string, token string) (*
 	//query.Set("extend", "editorialVideo")
 	query.Set("l", language)
 	req.URL.RawQuery = query.Encode()
-	do, err := http.DefaultClient.Do(req)
+	do, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

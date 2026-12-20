@@ -1656,8 +1656,6 @@ func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, songID string, re
 		if forceAtmos {
 			if rs := ripStateFrom(ctx); rs != nil {
 				rs.Atmos = true
-			} else {
-				dl_atmos = true
 			}
 		}
 		return ripSong(songID, b.appleToken, Config.Storefront, forceAAC, ctx)
@@ -1696,8 +1694,6 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 		if forceAtmos {
 			if rs := ripStateFrom(ctx); rs != nil {
 				rs.Atmos = true
-			} else {
-				dl_atmos = true
 			}
 		}
 		return ripSong(songID, b.appleToken, Config.Storefront, forceAAC, ctx)
@@ -1890,12 +1886,8 @@ func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyTo
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, albumID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
-		if forceAtmos {
-			if rs != nil {
-				rs.Atmos = true
-			} else {
-				dl_atmos = true
-			}
+		if forceAtmos && rs != nil {
+			rs.Atmos = true
 		}
 		return ripAlbum(albumID, b.appleToken, Config.Storefront, "", forceAAC, ctx)
 	})
@@ -1909,12 +1901,8 @@ func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, playlistID string, r
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, playlistID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
-		if forceAtmos {
-			if rs != nil {
-				rs.Atmos = true
-			} else {
-				dl_atmos = true
-			}
+		if forceAtmos && rs != nil {
+			rs.Atmos = true
 		}
 		return ripPlaylist(playlistID, b.appleToken, Config.Storefront, forceAAC, ctx)
 	})
@@ -1934,13 +1922,6 @@ func (b *TelegramBot) enqueueStationDownload(chatID int64, stationID string, rep
 			}
 			if forceAAC {
 				rs.AAC = true
-			}
-		} else {
-			if forceAtmos {
-				dl_atmos = true
-			}
-			if forceAAC {
-				dl_aac = true
 			}
 		}
 		return ripStation(stationID, b.appleToken, Config.Storefront, ctx)
@@ -2248,19 +2229,10 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 			return
 		}
 	}
-	if rs != nil {
-		rs.ConvertAfterDownload = convertAfter
-		rs.ConvertFormat = convertFormat
-		rs.ConvertKeepOriginal = false
-		rs.ConvertSkipLossyToLossless = true
-	} else {
-		Config.ConvertAfterDownload = convertAfter
-		Config.ConvertFormat = convertFormat
-		if convertAfter {
-			Config.ConvertKeepOriginal = false
-			Config.ConvertSkipLossyToLossless = true
-		}
-	}
+	rs.ConvertAfterDownload = convertAfter
+	rs.ConvertFormat = convertFormat
+	rs.ConvertKeepOriginal = false
+	rs.ConvertSkipLossyToLossless = true
 
 	// Register this task into its chat's combined status board (head and sticky
 	// borrower stack into one message keyed by chat), retire any idle board left by
@@ -2268,7 +2240,6 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	status, err := b.attachBoard(chatID, replyToID, req)
 	if err != nil {
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Failed to create status message: %v", err), nil, replyToID)
-		dl_song = false
 		return
 	}
 	defer b.retireBoard(status)
@@ -2465,7 +2436,7 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 		return
 	}
 	if b.mtproto == nil || !b.mtproto.IsReady() {
-		// Fallback: try Bot API sendAudioFile for small files, or Gofile for large
+		// Fallback: try Bot API sendAudioFile for small files.
 		b.deliverTelegramIndividualFallback(chatID, paths, replyToID, format, status, ctx)
 		return
 	}
@@ -2685,7 +2656,7 @@ func isAnimatedArtwork(path string) bool {
 
 // sendVideoFileMTProto uploads a single video as a native Telegram video (inline player +
 // thumbnail) via MTProto, falling back to a document. It does NOT resolve the status board
-// or attempt Gofile — callers decide terminal handling and any further fallback. Returns nil
+// — callers decide terminal handling. Returns nil
 // once the file is delivered (as video or document), context.Canceled if cancelled mid-send,
 // or the last error otherwise (including when MTProto is unavailable or the file is too large).
 func (b *TelegramBot) sendVideoFileMTProto(chatID int64, path string, replyToID int, status *DownloadStatus, ctx context.Context) error {
@@ -2786,7 +2757,7 @@ func mvBoardTitle(ctx context.Context, path string) string {
 }
 
 // deliverMusicVideo sends a downloaded music video as a native Telegram video (inline
-// player + thumbnail), falling back to a document and then Gofile. The status board is
+// player + thumbnail), falling back to a document. The status board is
 // always resolved to a terminal state.
 func (b *TelegramBot) deliverMusicVideo(chatID int64, path string, replyToID int, status *DownloadStatus, ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
@@ -2822,8 +2793,8 @@ func (b *TelegramBot) deliverMusicVideo(chatID int64, path string, replyToID int
 }
 
 // deliverArtwork sends extracted artwork to Telegram: image files as photos and the
-// motion artwork (.mp4) as a video. These are small, so the Bot API is sufficient —
-// no MTProto or Gofile. The status board is always resolved to a terminal state.
+// motion artwork (.mp4) as a video. These are small, so the Bot API is sufficient.
+// The status board is always resolved to a terminal state.
 func (b *TelegramBot) deliverArtwork(chatID int64, paths []string, replyToID int, status *DownloadStatus, ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
 		status.UpdateSync("Cancelled", 0, 0)

@@ -207,7 +207,7 @@ type Songlist struct {
 }
 
 func extractKidBase64(b string, mvmode bool) (string, string, string, error) {
-	resp, err := http.Get(b)
+	resp, err := runv3HTTP.Get(b)
 	if err != nil {
 		return "", "", "", err
 	}

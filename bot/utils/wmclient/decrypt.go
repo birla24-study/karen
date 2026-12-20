@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/grafov/m3u8"
 	"github.com/itouakirai/mp4ff/mp4"
@@ -66,45 +67,64 @@ func keepFairPlayKeysOnly(playlist []byte) ([]byte, error) {
 	return []byte(strings.Join(out, "\n")), nil
 }
 
+var segmentHTTPClient = &http.Client{
+	Timeout: 30 * time.Second,
+}
+
 func downloadBytes(ctx context.Context, url string) ([]byte, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, url)
-	}
-	return io.ReadAll(resp.Body)
+	return downloadBytesWithRetry(ctx, url, false, 0, 0)
 }
 
 func downloadBytesRange(ctx context.Context, url string, offset, limit int64) ([]byte, error) {
+	return downloadBytesWithRetry(ctx, url, limit > 0, offset, limit)
+}
+
+func downloadBytesWithRetry(ctx context.Context, rawURL string, useRange bool, offset, limit int64) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		if useRange {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+limit-1))
+		}
+		resp, err := segmentHTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+		} else {
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if (resp.StatusCode == http.StatusOK || (useRange && resp.StatusCode == http.StatusPartialContent)) && readErr == nil {
+				return body, nil
+			}
+			if readErr != nil {
+				lastErr = readErr
+			} else {
+				lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, rawURL)
+				// Only retry 429 and 5xx; 4xx (except 429) is permanent.
+				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+					return nil, lastErr
+				}
+			}
+		}
+		if attempt < maxAttempts {
+			backoff := time.Duration(attempt) * 300 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
 	}
-	if limit > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+limit-1))
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, url)
-	}
-	return io.ReadAll(resp.Body)
+	return nil, lastErr
 }
 
 func parseMediaPlaylist(r io.Reader) ([]*m3u8.MediaSegment, error) {

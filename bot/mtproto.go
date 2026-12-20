@@ -105,7 +105,7 @@ func (m *MTProtoClient) snapshot() (*tg.Client, context.Context, bool) {
 }
 
 // uploadMaxAttempts bounds how many times a non-resumable upload (single audio/doc/
-// video) is retried across reconnects before the caller falls back to Gofile — each
+// video) is retried across reconnects before returning an error — each
 // retry restarts from byte zero, so it stays small. groupUploadMaxAttempts is larger
 // because the group upload resumes (see UploadAndSendAudioGroup): a retry re-sends only
 // the items that haven't registered yet, so the budget counts tolerated reconnects, not
@@ -156,7 +156,7 @@ const (
 // awaitReady blocks until the supervisor has a live, authenticated client again and
 // returns the fresh api. It returns (nil, false) if the caller's ctx ends, the client
 // is shutting down, or the wait times out — letting an upload ride out a reconnect
-// window instead of bailing straight to Gofile.
+// window instead of failing immediately.
 func (m *MTProtoClient) awaitReady(ctx context.Context, timeout time.Duration) (*tg.Client, bool) {
 	if api, _, ready := m.snapshot(); ready && api != nil {
 		return api, true
@@ -202,8 +202,8 @@ func isTransientConnErr(err error) bool {
 // withUploadRetry runs fn against a live client, retrying transient connection
 // teardowns after waiting for the supervisor to reconnect. It aborts immediately if
 // the caller's ctx is done (a real /stop or shutdown), so cancellation still
-// propagates. After exhausting attempts it returns the last error so the caller can
-// fall back to Gofile. fn must be safe to re-run: it should not post a Telegram message
+// propagates. After exhausting attempts it returns the last error. fn must be safe to
+// re-run: it should not post a Telegram message
 // until its uploads succeed (all callers register media first and send once at the end).
 func (m *MTProtoClient) withUploadRetry(ctx context.Context, op string, fn func(api *tg.Client) error) error {
 	return m.withUploadRetryN(ctx, op, uploadMaxAttempts, fn)
@@ -254,7 +254,7 @@ type FloodWaitMiddleware struct{}
 // maxFloodWaitTotal caps the cumulative time a single RPC will spend sleeping on
 // FLOOD_WAIT before giving up. Without it, one large FLOOD_WAIT (Telegram can hand
 // out hours) would block the single download worker indefinitely. Beyond the cap
-// the error propagates so the caller falls back to Gofile.
+// the error propagates.
 const maxFloodWaitTotal = 5 * time.Minute
 
 func (f FloodWaitMiddleware) Handle(next tg.Invoker) telegram.InvokeFunc {
@@ -442,7 +442,7 @@ func (m *MTProtoClient) Close() {
 }
 
 // IsReady returns true if the client is authenticated and ready. During a reconnect
-// window it returns false, so uploads fall back to Gofile until the connection recovers.
+// window it returns false until the connection recovers.
 func (m *MTProtoClient) IsReady() bool {
 	m.stateMu.RLock()
 	defer m.stateMu.RUnlock()
@@ -534,7 +534,7 @@ type MTProtoAudioResult struct {
 
 // UploadAndSendAudio uploads an audio file with metadata and thumbnail via MTProto.
 // It rides out reconnects: a connection teardown mid-upload is retried on a fresh
-// client before the caller falls back to Gofile.
+// client before returning an error.
 func (m *MTProtoClient) UploadAndSendAudio(
 	chatID int64,
 	filePath string,
@@ -700,7 +700,7 @@ func (m *MTProtoClient) UploadAndSendAudioGroup(
 	// and registered via MessagesUploadMedia. It persists across retry attempts so a
 	// reconnect mid-group resumes from the first unregistered item instead of re-uploading
 	// (and re-flooding) the whole album — re-uploading everything on every reconnect is
-	// what turned a transient FLOOD_WAIT into a full Gofile cascade. Document refs are
+	// what turned a transient FLOOD_WAIT into a cascade of failures. Document refs are
 	// account-level and survive reconnects, and the cached InputSingleMedia keeps its
 	// RandomID, so a re-sent MessagesSendMultiMedia is idempotent (Telegram dedups).
 	registered := make([]*tg.InputSingleMedia, len(items))
@@ -930,7 +930,7 @@ func (m *MTProtoClient) uploadAndSendDocumentOnce(
 
 // UploadAndSendVideo uploads a video file as a streamable Telegram video (inline player +
 // thumbnail) via MTProto. A connection teardown mid-upload is retried on a fresh client
-// before the caller falls back to a document/Gofile.
+// before the caller falls back to a document.
 func (m *MTProtoClient) UploadAndSendVideo(
 	chatID int64,
 	filePath string,

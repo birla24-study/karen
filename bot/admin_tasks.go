@@ -312,12 +312,8 @@ func (b *TelegramBot) runArtistRip(chatID int64, storefront, artistID, section s
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
-		if forceAtmos {
-			if rs != nil {
-				rs.Atmos = true
-			} else {
-				dl_atmos = true
-			}
+		if forceAtmos && rs != nil {
+			rs.Atmos = true
 		}
 		for i, alb := range albums {
 			if ctx.Err() != nil {

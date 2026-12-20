@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/beevik/etree"
 )
+
+var lyricsHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 type SongLyrics struct {
 	Data []struct {
@@ -96,7 +99,7 @@ func getSongLyrics(songId string, storefront string, token string, userToken str
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 	cookie := http.Cookie{Name: "media-user-token", Value: userToken}
 	req.AddCookie(&cookie)
-	do, err := http.DefaultClient.Do(req)
+	do, err := lyricsHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}

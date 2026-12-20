@@ -8,9 +8,7 @@ import (
 )
 
 // GetArtistName fetches just an artist's display name from the catalog. Best-effort:
-// returns "" on any failure, so callers fall back to a generic label. Used to name
-// an artist discography's Gofile ZIP parts after the artist instead of the collapsed
-// download-folder basename.
+// returns "" on any failure, so callers fall back to a generic label.
 func GetArtistName(storefront, artistID, language, token string) string {
 	if token == "" || artistID == "" {
 		return ""
@@ -24,7 +22,7 @@ func GetArtistName(storefront, artistID, language, token string) string {
 	q := url.Values{}
 	q.Set("l", language)
 	req.URL.RawQuery = q.Encode()
-	do, err := http.DefaultClient.Do(req)
+	do, err := httpClient.Do(req)
 	if err != nil {
 		return ""
 	}
@@ -121,7 +119,7 @@ func GetArtistAlbums(storefront, artistID, language, token string) ([]ArtistAlbu
 		}
 		req.URL.RawQuery = q.Encode()
 
-		do, err := http.DefaultClient.Do(req)
+		do, err := httpClient.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -194,7 +192,7 @@ func ListArtistSection(storefront, artistID, apiPath, language, token string) ([
 		}
 		req.URL.RawQuery = q.Encode()
 
-		do, err := http.DefaultClient.Do(req)
+		do, err := httpClient.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -256,7 +254,7 @@ func CountArtistRelationship(storefront, artistID, relationship, language, token
 		}
 		req.URL.RawQuery = q.Encode()
 
-		do, err := http.DefaultClient.Do(req)
+		do, err := httpClient.Do(req)
 		if err != nil {
 			return total, err
 		}

@@ -40,39 +40,13 @@ import (
 )
 
 var (
-	forbiddenNames        = regexp.MustCompile(`[/\\<>:"|?*]`)
-	dl_atmos              bool
-	dl_aac                bool
-	dl_select             bool
-	dl_song               bool
-	// dl_noCache forces a fresh re-rip even when the file already exists on disk:
-	// the skip checks delete the stale original/converted file and download anew.
-	// Set per-request from downloadRequest.noCache in runDownload (serial worker),
-	// reset there before each rip — mirrors how dl_atmos/dl_aac are managed.
-	dl_noCache            bool
-	wmClient              *wmclient.Client
-	artist_select         bool
-	debug_mode            bool
-	alac_max              *int
-	atmos_max             *int
-	mv_max                *int
-	mv_audio_type         *string
-	aac_type              *string
-	Config                structs.ConfigSet
-	counter               structs.Counter
-	okDictMu              sync.Mutex
-	okDict                = make(map[string][]int)
-	lastPathsMu           sync.Mutex
-	lastDownloadedPaths   []string
-	activeProgressFactory func(track *task.Track) apputils.ProgressFunc
-	downloadedMetaMu      sync.Mutex
-	downloadedMeta        = make(map[string]AudioMeta)
-	searchMetaMu          sync.Mutex
-	searchMetaByID        = make(map[string]AudioMeta)
-	downloadFailureMu     sync.Mutex
-	lastDownloadFailures  []string
-	releaseWarningMu      sync.Mutex
-	lastReleaseWarnings   []string
+	forbiddenNames = regexp.MustCompile(`[/\\<>:"|?*]`)
+	wmClient       *wmclient.Client
+	artist_select  bool
+	debug_mode     bool
+	Config         structs.ConfigSet
+	searchMetaMu   sync.Mutex
+	searchMetaByID = make(map[string]AudioMeta)
 )
 
 type AudioMeta struct {
@@ -395,15 +369,6 @@ func getDownloadedMeta(ctx context.Context, path string) (AudioMeta, bool) {
 	return ripStateFrom(ctx).getMeta(path)
 }
 
-func resetDownloadFailures() {
-	downloadFailureMu.Lock()
-	lastDownloadFailures = nil
-	downloadFailureMu.Unlock()
-	releaseWarningMu.Lock()
-	lastReleaseWarnings = nil
-	releaseWarningMu.Unlock()
-}
-
 func recordDownloadFailure(ctx context.Context, format string, args ...any) {
 	ripStateFrom(ctx).recordFailure(fmt.Sprintf(format, args...))
 }
@@ -560,6 +525,19 @@ func artistURLSection(link string) string {
 	}
 	return m[1]
 }
+var mainHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
+func httpGetWithTimeout(ctx context.Context, rawURL string) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	return mainHTTPClient.Do(req)
+}
+
 func resolveAppleMusicURL(rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -577,7 +555,7 @@ func resolveAppleMusicURL(rawURL string) string {
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := mainHTTPClient.Do(req)
 	if err != nil {
 		return rawURL
 	}
@@ -610,7 +588,7 @@ func getUrlArtistName(artistUrl string, token string) (string, string, error) {
 	query := url.Values{}
 	query.Set("l", Config.Language)
 	req.URL.RawQuery = query.Encode()
-	do, err := http.DefaultClient.Do(req)
+	do, err := mainHTTPClient.Do(req)
 	if err != nil {
 		return "", "", err
 	}
@@ -641,7 +619,7 @@ func checkArtist(artistUrl string, token string, relationship string) ([]string,
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
 		req.Header.Set("Origin", "https://music.apple.com")
-		do, err := http.DefaultClient.Do(req)
+		do, err := mainHTTPClient.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -898,24 +876,30 @@ func writeLyrics(sanAlbumFolder, filename string, lrc string) error {
 	return nil
 }
 
-func setDlFlags(quality string) {
-	dl_atmos = false
-	dl_aac = false
+func setDlFlags(rs *RipState, quality string) {
+	if rs != nil {
+		rs.Atmos = false
+		rs.AAC = false
+	}
 
 	switch quality {
 	case "atmos":
-		dl_atmos = true
+		if rs != nil {
+			rs.Atmos = true
+		}
 		fmt.Println("Quality set to: Dolby Atmos")
 	case "aac":
-		dl_aac = true
-		*aac_type = "aac"
+		if rs != nil {
+			rs.AAC = true
+		}
+		Config.AacType = "aac"
 		fmt.Println("Quality set to: High-Quality (AAC)")
 	case "alac":
 		fmt.Println("Quality set to: Lossless (ALAC)")
 	}
 }
 
-func handleSearch(searchType string, queryParts []string, token string) (string, error) {
+func handleSearch(searchType string, queryParts []string, token string, rs *RipState) (string, error) {
 	selection, err := apputils.HandleSearch(searchType, queryParts, token, Config.Storefront, Config.Language)
 	if err != nil {
 		return "", err
@@ -923,11 +907,11 @@ func handleSearch(searchType string, queryParts []string, token string) (string,
 	if selection == nil || selection.URL == "" {
 		return "", nil
 	}
-	if selection.IsSong {
-		dl_song = true
+	if selection.IsSong && rs != nil {
+		rs.Song = true
 	}
 	if selection.Quality != "" && selection.Quality != "default" {
-		setDlFlags(selection.Quality)
+		setDlFlags(rs, selection.Quality)
 	}
 	return selection.URL, nil
 }
@@ -2723,6 +2707,7 @@ func main() {
 	var search_type string
 	var bot_mode bool
 	var dl_flac bool
+	var dl_atmos, dl_aac, dl_select, dl_song, dl_noCache bool
 	pflag.StringVar(&search_type, "search", "", "Search for 'album', 'song', or 'artist'. Provide query after flags.")
 	pflag.BoolVar(&bot_mode, "bot", false, "Run Telegram bot mode")
 	pflag.BoolVar(&dl_atmos, "atmos", false, "Enable atmos download mode")
@@ -2733,11 +2718,11 @@ func main() {
 	pflag.BoolVar(&dl_noCache, "no-cache", false, "Force re-rip: delete any existing file and download fresh")
 	pflag.BoolVar(&artist_select, "all-album", false, "Download all artist albums")
 	pflag.BoolVar(&debug_mode, "debug", false, "Enable debug mode to show audio quality information")
-	alac_max = pflag.Int("alac-max", Config.AlacMax, "Specify the max quality for download alac")
-	atmos_max = pflag.Int("atmos-max", Config.AtmosMax, "Specify the max quality for download atmos")
-	aac_type = pflag.String("aac-type", Config.AacType, "Select AAC type, aac aac-binaural aac-downmix")
-	mv_audio_type = pflag.String("mv-audio-type", Config.MVAudioType, "Select MV audio type, atmos ac3 aac")
-	mv_max = pflag.Int("mv-max", Config.MVMax, "Specify the max quality for download MV")
+	alac_max := pflag.Int("alac-max", Config.AlacMax, "Specify the max quality for download alac")
+	atmos_max := pflag.Int("atmos-max", Config.AtmosMax, "Specify the max quality for download atmos")
+	aac_type := pflag.String("aac-type", Config.AacType, "Select AAC type, aac aac-binaural aac-downmix")
+	mv_audio_type := pflag.String("mv-audio-type", Config.MVAudioType, "Select MV audio type, atmos ac3 aac")
+	mv_max := pflag.Int("mv-max", Config.MVMax, "Specify the max quality for download MV")
 
 	pflag.Usage = func() {
 		bin := filepath.Base(os.Args[0])
@@ -2790,6 +2775,18 @@ func main() {
 	}
 
 	args := pflag.Args()
+	cliRS := newRipState()
+	cliRS.Atmos = dl_atmos
+	cliRS.AAC = dl_aac
+	cliRS.Select = dl_select
+	cliRS.Song = dl_song
+	cliRS.NoCache = dl_noCache
+	if dl_flac {
+		cliRS.ConvertAfterDownload = true
+		cliRS.ConvertFormat = "flac"
+		cliRS.ConvertKeepOriginal = false
+		cliRS.ConvertSkipLossyToLossless = false
+	}
 
 	if search_type != "" {
 		if len(args) == 0 {
@@ -2797,7 +2794,7 @@ func main() {
 			pflag.Usage()
 			return
 		}
-		selectedUrl, err := handleSearch(search_type, args, token)
+		selectedUrl, err := handleSearch(search_type, args, token, cliRS)
 		if err != nil {
 			fmt.Printf("\nSearch process failed: %v\n", err)
 			return
@@ -2819,6 +2816,8 @@ func main() {
 		os.Args = args
 	}
 
+	cliCtr := cliRS.ctr()
+	cliCtx := withRipState(context.Background(), cliRS)
 	type cliTarget struct {
 		url        string
 		artistName string
@@ -2831,13 +2830,13 @@ func main() {
 			urlArtistName, urlArtistID, err := getUrlArtistName(resolved, token)
 			if err != nil {
 				fmt.Printf("Failed to get artistname for %s: %v\n", resolved, err)
-				counter.Error++
+				cliCtr.Error++
 				continue
 			}
 			albumArgs, err := checkArtist(resolved, token, "albums")
 			if err != nil {
 				fmt.Printf("Failed to get artist albums for %s: %v\n", resolved, err)
-				counter.Error++
+				cliCtr.Error++
 			} else {
 				for _, u := range albumArgs {
 					targets = append(targets, cliTarget{url: u, artistName: urlArtistName, artistID: urlArtistID})
@@ -2867,7 +2866,7 @@ func main() {
 			if debug_mode {
 				continue
 			}
-			counter.Total++
+			cliCtr.Total++
 			mvSaveDir := strings.NewReplacer(
 				"{ArtistName}", LimitString(target.artistName),
 				"{UrlArtistName}", LimitString(target.artistName),
@@ -2880,13 +2879,13 @@ func main() {
 				mvSaveDir = Config.AlacSaveFolder
 			}
 			storefront, albumId = checkUrlMv(urlRaw)
-			err := mvDownloader(context.Background(), albumId, mvSaveDir, token, storefront, nil, nil)
+			err := mvDownloader(cliCtx, albumId, mvSaveDir, token, storefront, nil, nil)
 			if err != nil {
 				fmt.Println("\u26A0 Failed to dl MV:", err)
-				counter.Error++
+				cliCtr.Error++
 				continue
 			}
-			counter.Success++
+			cliCtr.Success++
 			continue
 		}
 		if strings.Contains(urlRaw, "/song/") {
@@ -2894,20 +2893,20 @@ func main() {
 			storefront, songId := checkUrlSong(urlRaw)
 			if storefront == "" || songId == "" {
 				fmt.Println("Invalid song URL format.")
-				counter.Error++
+				cliCtr.Error++
 				continue
 			}
-			err := ripSong(songId, token, storefront, false, nil)
+			err := ripSong(songId, token, storefront, false, cliCtx)
 			if err != nil {
 				fmt.Println("Failed to rip song:", err)
-				counter.Error++
+				cliCtr.Error++
 			}
 			continue
 		}
 		parse, err := url.Parse(urlRaw)
 		if err != nil {
 			fmt.Printf("Invalid URL %s: %v\n", urlRaw, err)
-			counter.Error++
+			cliCtr.Error++
 			continue
 		}
 		var urlArg_i = parse.Query().Get("i")
@@ -2915,34 +2914,34 @@ func main() {
 		if strings.Contains(urlRaw, "/album/") {
 			fmt.Println("Album")
 			storefront, albumId = checkUrl(urlRaw)
-			err := ripAlbum(albumId, token, storefront, urlArg_i, false, nil)
+			err := ripAlbum(albumId, token, storefront, urlArg_i, false, cliCtx)
 			if err != nil {
 				fmt.Println("Failed to rip album:", err)
-				counter.Error++
+				cliCtr.Error++
 			}
 		} else if strings.Contains(urlRaw, "/playlist/") {
 			fmt.Println("Playlist")
 			storefront, albumId = checkUrlPlaylist(urlRaw)
-			err := ripPlaylist(albumId, token, storefront, false, nil)
+			err := ripPlaylist(albumId, token, storefront, false, cliCtx)
 			if err != nil {
 				fmt.Println("Failed to rip playlist:", err)
-				counter.Error++
+				cliCtr.Error++
 			}
 		} else if strings.Contains(urlRaw, "/station/") {
 			fmt.Printf("Station")
 			storefront, albumId = checkUrlStation(urlRaw)
-			err := ripStation(albumId, token, storefront, nil)
+			err := ripStation(albumId, token, storefront, cliCtx)
 			if err != nil {
 				fmt.Println("Failed to rip station:", err)
-				counter.Error++
+				cliCtr.Error++
 			}
 		} else {
 			fmt.Println("Invalid type")
-			counter.Error++
+			cliCtr.Error++
 		}
 	}
-	fmt.Printf("=======  [\u2714 ] Completed: %d/%d  |  [\u26A0 ] Warnings: %d  |  [\u2716 ] Errors: %d  =======\n", counter.Success, counter.Total, counter.Unavailable+counter.NotSong, counter.Error)
-	if counter.Error > 0 {
+	fmt.Printf("=======  [\u2714 ] Completed: %d/%d  |  [\u26A0 ] Warnings: %d  |  [\u2716 ] Errors: %d  =======\n", cliCtr.Success, cliCtr.Total, cliCtr.Unavailable+cliCtr.NotSong, cliCtr.Error)
+	if cliCtr.Error > 0 {
 		wmClient.Close()
 		os.Exit(1)
 	}
@@ -3147,7 +3146,7 @@ func extractMvAudio(c, mvAudioType string) (string, error) {
 		return "", err
 	}
 
-	resp, err := http.Get(c)
+	resp, err := httpGetWithTimeout(context.Background(), c)
 	if err != nil {
 		return "", err
 	}
@@ -3331,7 +3330,7 @@ func extractMedia(ctx context.Context, b string, more_mode bool) (string, string
 	if err != nil {
 		return "", "", err
 	}
-	resp, err := http.Get(b)
+	resp, err := httpGetWithTimeout(ctx, b)
 	if err != nil {
 		return "", "", err
 	}
@@ -3605,7 +3604,7 @@ func extractVideo(ctx context.Context, c string) (string, error) {
 		return "", err
 	}
 
-	resp, err := http.Get(c)
+	resp, err := httpGetWithTimeout(ctx, c)
 	if err != nil {
 		return "", err
 	}
@@ -3727,11 +3726,12 @@ func ripSong(songId string, token string, storefront string, forceAAC bool, ctx 
 	albumId := songData.Relationships.Albums.Data[0].ID
 
 	// Use album approach but only download the specific song
-	if rs := ripStateFrom(ctx); rs != nil {
-		rs.Song = true
-	} else {
-		dl_song = true
+	rs := ripStateFrom(ctx)
+	if rs == nil {
+		rs = newRipState()
+		ctx = withRipState(ctx, rs)
 	}
+	rs.Song = true
 	err = ripAlbum(albumId, token, storefront, songId, forceAAC, ctx)
 	if err != nil {
 		fmt.Println("Failed to rip song:", err)
