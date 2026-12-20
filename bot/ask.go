@@ -435,15 +435,15 @@ func (b *TelegramBot) sendAskPrompt(p pendingAsk, note string) {
 	}})
 	markup := &InlineKeyboardMarkup{InlineKeyboard: rows}
 
-	msgID, err := b.sendRichMessage(p.chatID, rb.String(), pb.String(), markup, p.replyToID)
-	if err != nil || msgID == 0 {
+	res, err := b.sendRichMessage(p.chatID, rb.String(), pb.String(), markup, p.replyToID)
+	if err != nil || res.messageID == 0 {
 		return
 	}
 	b.askMu.Lock()
 	if b.pendingAsks == nil {
 		b.pendingAsks = make(map[string]*pendingAsk)
 	}
-	b.pendingAsks[profileKey(p.chatID, msgID)] = &p
+	b.pendingAsks[profileKey(p.chatID, res.messageID)] = &p
 	b.askMu.Unlock()
 }
 
