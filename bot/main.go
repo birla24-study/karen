@@ -186,6 +186,147 @@ func probeAudioFormat(ctx context.Context, path string) string {
 	return ""
 }
 
+// probeAudioSpec reads codec_name, sample_rate, and bit depth of the primary audio
+// stream via ffprobe. Returns ("", 0, 0) on error.
+func probeAudioSpec(ctx context.Context, path string) (string, int, int) {
+	if path == "" {
+		return "", 0, 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "stream=codec_name,sample_rate,bits_per_raw_sample,sample_fmt",
+		"-of", "default=nw=1",
+		path,
+	).Output()
+	if err != nil {
+		return "", 0, 0
+	}
+	var codec, sampleFmt string
+	var sampleRate, bitDepth int
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "codec_name="):
+			codec = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "codec_name=")))
+		case strings.HasPrefix(line, "sample_rate="):
+			sampleRate, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "sample_rate=")))
+		case strings.HasPrefix(line, "bits_per_raw_sample="):
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "bits_per_raw_sample="))
+			if raw != "" && raw != "N/A" {
+				bitDepth, _ = strconv.Atoi(raw)
+			}
+		case strings.HasPrefix(line, "sample_fmt="):
+			sampleFmt = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "sample_fmt=")))
+		}
+	}
+	if bitDepth == 0 {
+		switch {
+		case strings.HasPrefix(sampleFmt, "s16"):
+			bitDepth = 16
+		case strings.HasPrefix(sampleFmt, "s24"):
+			bitDepth = 24
+		case strings.HasPrefix(sampleFmt, "s32"):
+			bitDepth = 24 // ALAC/FLAC 24-bit is commonly decoded into s32p/s32
+		}
+	}
+	return codec, sampleRate, bitDepth
+}
+
+// resampleToRedBook converts a flat ALAC .m4a file in-place to 16-bit / 44.1 kHz
+// using ffmpeg's built-in swresample with triangular dither.
+func resampleToRedBook(ctx context.Context, trackPath string, progress apputils.ProgressFunc) error {
+	if progress != nil {
+		progress("Resampling 16/44.1", 0, 0)
+	}
+	outPath := trackPath + ".rb.m4a"
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-y",
+		"-i", trackPath,
+		"-map", "0:a",
+		"-c:a", "alac",
+		"-sample_fmt", "s16p",
+		"-ar", "44100",
+		"-af", "aresample=dither_method=triangular",
+		outPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(outPath)
+		return fmt.Errorf("ffmpeg redbook resample failed: %w: %s", err, string(out))
+	}
+	if err := os.Rename(outPath, trackPath); err != nil {
+		_ = os.Remove(outPath)
+		return fmt.Errorf("rename resampled file: %w", err)
+	}
+	return nil
+}
+
+// parseAudioGroupSpec parses the sample rate and bit depth from an ALAC audio group
+// ID such as "audio-alac-stereo-48000-24". Returns (0, 0, false) if unrecognized.
+func parseAudioGroupSpec(audio string) (sampleRate int, bitDepth int, ok bool) {
+	split := strings.Split(audio, "-")
+	if len(split) < 3 {
+		return 0, 0, false
+	}
+	sr, err1 := strconv.Atoi(split[len(split)-2])
+	bd, err2 := strconv.Atoi(split[len(split)-1])
+	if err1 != nil || err2 != nil || sr <= 0 || bd <= 0 {
+		return 0, 0, false
+	}
+	return sr, bd, true
+}
+
+// existingFileMatchesTarget reports whether a locally cached audio file satisfies
+// the currently requested codec and quality tier so stale Hi-Res/Red Book/Ask
+// outputs are never silently reused.
+func existingFileMatchesTarget(ctx context.Context, path string, rs *RipState, cfg structs.ConfigSet, expectedCodec string) bool {
+	if rs == nil {
+		return true
+	}
+	codec, sampleRate, bitDepth := probeAudioSpec(ctx, path)
+	if codec == "" {
+		return false
+	}
+	switch {
+	case rs.isRedBook():
+		return (codec == "alac" || codec == "flac") && sampleRate == 44100 && bitDepth == 16
+	case rs.targetAudio() != "":
+		if expectedCodec == "ATMOS" {
+			return strings.Contains(codec, "eac3") || strings.Contains(codec, "ec-3") || strings.Contains(codec, "ac3")
+		}
+		if expectedCodec == "AAC" {
+			return strings.Contains(codec, "aac")
+		}
+		if sr, bd, ok := parseAudioGroupSpec(rs.targetAudio()); ok {
+			return (codec == "alac" || codec == "flac") && sampleRate == sr && (bitDepth == 0 || bitDepth == bd)
+		}
+		return false
+	case rs.atmos():
+		return strings.Contains(codec, "eac3") || strings.Contains(codec, "ec-3") || strings.Contains(codec, "ac3")
+	case rs.aac():
+		return strings.Contains(codec, "aac")
+	case rs.Prefs != nil && rs.Prefs.Quality == "hires":
+		// Re-rip if the cached file was previously downsampled to Red Book.
+		if (codec == "alac" || codec == "flac") && sampleRate == 44100 && bitDepth == 16 {
+			return false
+		}
+		return codec == "alac" || codec == "flac"
+	default:
+		if cfg.AlacMax > 0 && sampleRate > cfg.AlacMax {
+			return false
+		}
+		if cfg.AlacMaxBitDepth > 0 && bitDepth > cfg.AlacMaxBitDepth {
+			return false
+		}
+		return codec == "alac" || codec == "flac"
+	}
+}
+
 func recordDownloadedTrack(ctx context.Context, track *task.Track) {
 	if track == nil || track.SavePath == "" {
 		return
@@ -1082,7 +1223,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		return trackSucceeded
 	}
 
-	needDlAacLc := (rs.aac() || track.Codec == "AAC") && (cfg.AacType == "" || cfg.AacType == "aac-lc")
+	needDlAacLc := rs.useWebPlayback() || (!rs.atmos() && rs.targetAudio() == "" && (rs.aac() || track.Codec == "AAC") && (cfg.AacType == "" || cfg.AacType == "aac-lc"))
 	if track.WebM3u8 == "" && !needDlAacLc {
 		if rs.atmos() {
 			fmt.Println("Unavailable")
@@ -1132,19 +1273,23 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	}
 
 	var Quality string
-	if rs.atmos() {
-		if variantURL, q, mErr := extractMedia(ctx, downloadM3u8, true); mErr == nil && variantURL != "" {
-			downloadM3u8 = variantURL
-			Quality = q
-		} else {
-			Quality = fmt.Sprintf("%dKbps", cfg.AtmosMax-2000)
-		}
-	} else if needDlAacLc {
+	if needDlAacLc {
 		Quality = "256Kbps"
 	} else {
 		var variantURL string
 		variantURL, Quality, err = extractMedia(ctx, downloadM3u8, true)
 		if err != nil {
+			if rs.atmos() {
+				fmt.Println("Failed to select Dolby Atmos variant:", err)
+				if errors.Is(err, errNoMatchingCodec) {
+					recordDownloadFailure(ctx, "%s: Dolby Atmos is unavailable", track.Name)
+					ctr.Inc(&ctr.Unavailable)
+					return trackUnavailable
+				}
+				recordDownloadFailure(ctx, "%s: failed to read Atmos manifest: %v", track.Name, err)
+				ctr.Inc(&ctr.Error)
+				return trackRetryableFailure
+			}
 			fmt.Println("Failed to extract quality from manifest.\n", err)
 			recordDownloadFailure(ctx, "%s: failed to read quality from manifest: %v", track.Name, err)
 			ctr.Inc(&ctr.Error)
@@ -1248,8 +1393,16 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		fmt.Println("Failed to check if track exists.")
 	}
 	// --no-cache: drop any cached copy so the checks below fall through to a fresh rip.
-	// Never unlink a copy another concurrent rip is currently delivering (content-keyed
-	// dirs are shared); in that rare case keep the cached file and reuse it instead.
+	// Also drop a local copy whose probed codec/spec doesn't match the requested tier
+	// (e.g. Hi-Res cached when Red Book requested, or vice versa). Never unlink a copy
+	// another concurrent rip is currently delivering (content-keyed dirs are shared).
+	if existsOriginal && !rs.noCache() && !existingFileMatchesTarget(ctx, trackPath, rs, cfg, track.Codec) {
+		if !isInUse(trackPath) {
+			fmt.Println("Existing local track does not match requested quality/codec; re-ripping fresh.")
+			_ = os.Remove(trackPath)
+			existsOriginal = false
+		}
+	}
 	if rs.noCache() && !isInUse(trackPath) {
 		if existsOriginal {
 			fmt.Println("--no-cache: removing existing track to re-rip fresh.")
@@ -1267,6 +1420,10 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		if conversionEnabled {
 			if considerConverted {
 				existsConverted, err2 := fileExists(convertedPath)
+				if err2 == nil && existsConverted && !existingFileMatchesTarget(ctx, convertedPath, rs, cfg, track.Codec) && !isInUse(convertedPath) {
+					_ = os.Remove(convertedPath)
+					existsConverted = false
+				}
 				if err2 == nil && existsConverted {
 					track.SavePath = convertedPath
 					track.SaveName = filepath.Base(convertedPath)
@@ -1287,6 +1444,10 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	}
 	if considerConverted {
 		existsConverted, err2 := fileExists(convertedPath)
+		if err2 == nil && existsConverted && !existingFileMatchesTarget(ctx, convertedPath, rs, cfg, track.Codec) && !isInUse(convertedPath) {
+			_ = os.Remove(convertedPath)
+			existsConverted = false
+		}
 		if err2 == nil && existsConverted {
 			fmt.Println("Converted track already exists locally.")
 			track.SavePath = convertedPath
@@ -1375,6 +1536,22 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 			recordDownloadFailure(ctx, "%s: rename failed: %v", track.Name, err)
 			ctr.Inc(&ctr.Error)
 			return trackRetryableFailure
+		}
+	}
+
+	// Enforce true Red Book (16-bit / 44.1 kHz) when requested: Apple often omits
+	// a 16/44.1 variant (or inflates/mislabeled manifests). Probe the real file and
+	// downsample with ffmpeg before tagging / optional FLAC conversion.
+	if rs.isRedBook() && track.Codec == "ALAC" {
+		if codec, sr, bd := probeAudioSpec(ctx, trackPath); codec == "alac" && (sr != 44100 || bd != 16) {
+			fmt.Printf("Red Book requested; resampling %d-bit/%d Hz ALAC -> 16-bit/44.1 kHz via ffmpeg\n", bd, sr)
+			if err := resampleToRedBook(ctx, trackPath, trackProgress); err != nil {
+				fmt.Println("Red Book resample failed:", err)
+				recordDownloadFailure(ctx, "%s: %v", track.Name, err)
+				ctr.Inc(&ctr.Error)
+				return trackRetryableFailure
+			}
+			track.Quality = "16B-44.1kHz"
 		}
 	}
 
@@ -1815,7 +1992,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 		ctx = context.Background()
 	}
 	rs := ripStateFrom(ctx)
-	if rs != nil && forceAAC {
+	if rs != nil && forceAAC && !rs.Atmos {
 		rs.AAC = true
 	}
 	ctr := rs.ctr()
@@ -2143,7 +2320,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		ctx = context.Background()
 	}
 	rs := ripStateFrom(ctx)
-	if rs != nil && forceAAC {
+	if rs != nil && forceAAC && !rs.Atmos {
 		rs.AAC = true
 	}
 	ctr := rs.ctr()
@@ -3096,6 +3273,57 @@ func formatAvailability(available bool, quality string) string {
 	return quality
 }
 
+var errNoMatchingCodec = errors.New("no codec found")
+
+func parseVariantBitrate(audio string) (int, bool) {
+	split := strings.Split(audio, "-")
+	if len(split) == 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(split[len(split)-1])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func formatAtmosQuality(audio string, bandwidth uint32) string {
+	if raw, ok := parseVariantBitrate(audio); ok {
+		if raw >= 2000 && raw < 3000 {
+			return fmt.Sprintf("%d Kbps", raw-2000)
+		}
+		return fmt.Sprintf("%d Kbps", raw)
+	}
+	if bandwidth > 0 {
+		return fmt.Sprintf("%d Kbps", bandwidth/1000)
+	}
+	return ""
+}
+
+func formatVariantQuality(variant *m3u8.Variant) string {
+	if variant == nil {
+		return ""
+	}
+	codec := strings.ToLower(variant.Codecs)
+	switch {
+	case strings.Contains(codec, "ec-3") || strings.Contains(codec, "ac-3"):
+		return formatAtmosQuality(variant.Audio, variant.Bandwidth)
+	case strings.Contains(codec, "alac"):
+		if sr, bd, ok := parseAudioGroupSpec(variant.Audio); ok {
+			return fmt.Sprintf("%dB-%.1fkHz", bd, float64(sr)/1000.0)
+		}
+	case strings.Contains(codec, "mp4a.40.2"):
+		split := strings.Split(variant.Audio, "-")
+		if len(split) >= 3 {
+			return fmt.Sprintf("%s Kbps", split[2])
+		}
+		if variant.Bandwidth > 0 {
+			return fmt.Sprintf("%d Kbps", variant.Bandwidth/1000)
+		}
+	}
+	return ""
+}
+
 func extractMedia(ctx context.Context, b string, more_mode bool) (string, string, error) {
 	rs := ripStateFrom(ctx)
 	cfg := rs.ripConfig()
@@ -3211,48 +3439,82 @@ func extractMedia(ctx context.Context, b string, more_mode bool) (string, string
 		return "", "", nil
 	}
 	var Quality string
-	var alacFallbackURL *url.URL
-	var alacFallbackQuality, alacFallbackBitDepth, alacFallbackSampleRate string
-	for _, variant := range master.Variants {
-		if rs.atmos() {
-			if variant.Codecs == "ec-3" && strings.Contains(variant.Audio, "atmos") {
-				if debug_mode && !more_mode {
-					fmt.Printf("Debug: Found Dolby Atmos variant - %s (Bitrate: %d Kbps)\n",
-						variant.Audio, variant.Bandwidth/1000)
-				}
-				split := strings.Split(variant.Audio, "-")
-				length := len(split)
-				length_int, err := strconv.Atoi(split[length-1])
-				if err != nil {
-					return "", "", err
-				}
-				if length_int <= cfg.AtmosMax {
-					if !debug_mode && !more_mode {
-						fmt.Printf("%s\n", variant.Audio)
-					}
-					streamUrlTemp, err := masterUrl.Parse(variant.URI)
-					if err != nil {
-						return "", "", err
-					}
-					streamUrl = streamUrlTemp
-					Quality = fmt.Sprintf("%s Kbps", split[len(split)-1])
-					break
-				}
-			} else if variant.Codecs == "ac-3" { // Add Dolby Audio support
-				if debug_mode && !more_mode {
-					fmt.Printf("Debug: Found Dolby Audio variant - %s (Bitrate: %d Kbps)\n",
-						variant.Audio, variant.Bandwidth/1000)
-				}
+	// If Ask mode pinned an exact HLS variant Audio group ID, pick it first.
+	if target := rs.targetAudio(); target != "" {
+		for _, variant := range master.Variants {
+			if variant != nil && variant.Audio == target {
 				streamUrlTemp, err := masterUrl.Parse(variant.URI)
 				if err != nil {
 					return "", "", err
 				}
-				streamUrl = streamUrlTemp
-				split := strings.Split(variant.Audio, "-")
-				Quality = fmt.Sprintf("%s Kbps", split[len(split)-1])
-				break
+				return streamUrlTemp.String(), formatVariantQuality(variant), nil
 			}
-		} else if rs.aac() {
+		}
+		fmt.Printf("Requested variant %q not found in manifest (%d variants); falling back to codec policy.\n", target, len(master.Variants))
+	}
+	if rs.atmos() {
+		// Two-pass selection: ALWAYS prefer E-AC-3 (Dolby Atmos) over AC-3 (Dolby Audio),
+		// and prefer "atmos"-tagged ec-3 within cfg.AtmosMax before relaxed ec-3 matches.
+		var bestEc3URL, bestUnlabeledEc3URL, bestAc3URL *url.URL
+		var bestEc3Q, bestUnlabeledEc3Q, bestAc3Q string
+		var bestEc3Audio, bestUnlabeledEc3Audio, bestAc3Audio string
+		for _, variant := range master.Variants {
+			if variant == nil {
+				continue
+			}
+			codec := strings.ToLower(variant.Codecs)
+			if strings.Contains(codec, "ec-3") {
+				audioLower := strings.ToLower(variant.Audio)
+				isAtmosTagged := strings.Contains(audioLower, "atmos")
+				if br, ok := parseVariantBitrate(variant.Audio); ok && cfg.AtmosMax > 0 && br > cfg.AtmosMax {
+					continue
+				}
+				streamUrlTemp, err := masterUrl.Parse(variant.URI)
+				if err != nil {
+					continue
+				}
+				q := formatAtmosQuality(variant.Audio, variant.Bandwidth)
+				if isAtmosTagged && bestEc3URL == nil {
+					bestEc3URL, bestEc3Q, bestEc3Audio = streamUrlTemp, q, variant.Audio
+				} else if !isAtmosTagged && bestUnlabeledEc3URL == nil {
+					bestUnlabeledEc3URL, bestUnlabeledEc3Q, bestUnlabeledEc3Audio = streamUrlTemp, q, variant.Audio
+				}
+			} else if strings.Contains(codec, "ac-3") && bestAc3URL == nil {
+				streamUrlTemp, err := masterUrl.Parse(variant.URI)
+				if err != nil {
+					continue
+				}
+				bestAc3URL = streamUrlTemp
+				bestAc3Q = formatAtmosQuality(variant.Audio, variant.Bandwidth)
+				bestAc3Audio = variant.Audio
+			}
+		}
+		switch {
+		case bestEc3URL != nil:
+			if !debug_mode && !more_mode {
+				fmt.Printf("%s\n", bestEc3Audio)
+			}
+			return bestEc3URL.String(), bestEc3Q, nil
+		case bestUnlabeledEc3URL != nil:
+			if !debug_mode && !more_mode {
+				fmt.Printf("%s\n", bestUnlabeledEc3Audio)
+			}
+			return bestUnlabeledEc3URL.String(), bestUnlabeledEc3Q, nil
+		case bestAc3URL != nil:
+			if !debug_mode && !more_mode {
+				fmt.Printf("%s (AC-3 fallback)\n", bestAc3Audio)
+			}
+			return bestAc3URL.String(), bestAc3Q, nil
+		default:
+			return "", "", errNoMatchingCodec
+		}
+	}
+	var alacFallbackURL, alacLowestURL *url.URL
+	var alacFallbackQuality, alacFallbackBitDepth, alacFallbackSampleRate string
+	var alacLowestQuality, alacLowestBitDepth string
+	var alacLowestRate, alacLowestBits int
+	for _, variant := range master.Variants {
+		if rs.aac() {
 			if variant.Codecs == "mp4a.40.2" {
 				if debug_mode && !more_mode {
 					fmt.Printf("Debug: Found AAC variant - %s (Bitrate: %d)\n", variant.Audio, variant.Bandwidth)
@@ -3269,44 +3531,45 @@ func extractMedia(ctx context.Context, b string, more_mode bool) (string, string
 					}
 					streamUrl = streamUrlTemp
 					split := strings.Split(variant.Audio, "-")
-					Quality = fmt.Sprintf("%s Kbps", split[2])
+					if len(split) >= 3 {
+						Quality = fmt.Sprintf("%s Kbps", split[2])
+					}
 					break
 				}
 			}
 		} else {
 			if variant.Codecs == "alac" {
-				split := strings.Split(variant.Audio, "-")
-				length := len(split)
-				if length < 3 {
+				length_int, bitDepth, ok := parseAudioGroupSpec(variant.Audio)
+				if !ok {
 					continue
 				}
-				length_int, err := strconv.Atoi(split[length-2])
+				bitDepthStr := strconv.Itoa(bitDepth)
+				sampleRateStr := strconv.Itoa(length_int)
+				streamUrlTemp, err := masterUrl.Parse(variant.URI)
 				if err != nil {
-					return "", "", err
+					continue
 				}
-				bitDepthStr := split[length-1]
-				bitDepth, err := strconv.Atoi(bitDepthStr)
-				if err != nil {
-					return "", "", err
+				KHZ := float64(length_int) / 1000.0
+				qualityStr := fmt.Sprintf("%sB-%.1fkHz", bitDepthStr, KHZ)
+				if alacLowestURL == nil || length_int < alacLowestRate || (length_int == alacLowestRate && bitDepth < alacLowestBits) {
+					alacLowestURL = streamUrlTemp
+					alacLowestQuality = qualityStr
+					alacLowestBitDepth = bitDepthStr
+					alacLowestRate = length_int
+					alacLowestBits = bitDepth
 				}
 				if length_int <= cfg.AlacMax {
-					streamUrlTemp, err := masterUrl.Parse(variant.URI)
-					if err != nil {
-						return "", "", err
-					}
-					KHZ := float64(length_int) / 1000.0
-					qualityStr := fmt.Sprintf("%sB-%.1fkHz", bitDepthStr, KHZ)
 					if cfg.AlacMaxBitDepth > 0 && bitDepth > cfg.AlacMaxBitDepth {
 						if alacFallbackURL == nil {
 							alacFallbackURL = streamUrlTemp
 							alacFallbackQuality = qualityStr
 							alacFallbackBitDepth = bitDepthStr
-							alacFallbackSampleRate = split[length-2]
+							alacFallbackSampleRate = sampleRateStr
 						}
 						continue
 					}
 					if !debug_mode && !more_mode {
-						fmt.Printf("%s-bit / %s Hz\n", bitDepthStr, split[length-2])
+						fmt.Printf("%s-bit / %s Hz\n", bitDepthStr, sampleRateStr)
 					}
 					streamUrl = streamUrlTemp
 					Quality = qualityStr
@@ -3322,8 +3585,17 @@ func extractMedia(ctx context.Context, b string, more_mode bool) (string, string
 		streamUrl = alacFallbackURL
 		Quality = alacFallbackQuality
 	}
+	// If Red Book (or a tight AlacMax) found no stream <= cap, pick the lowest
+	// available ALAC variant so ripTrack's ffmpeg resampler can convert it cleanly.
+	if streamUrl == nil && !rs.aac() && alacLowestURL != nil {
+		if !debug_mode && !more_mode {
+			fmt.Printf("%s-bit / %d Hz (will resample)\n", alacLowestBitDepth, alacLowestRate)
+		}
+		streamUrl = alacLowestURL
+		Quality = alacLowestQuality
+	}
 	if streamUrl == nil {
-		return "", "", errors.New("no codec found")
+		return "", "", errNoMatchingCodec
 	}
 	return streamUrl.String(), Quality, nil
 }

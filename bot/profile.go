@@ -28,7 +28,7 @@ type pfChoice struct {
 
 var (
 	pfCodecChoices = []pfChoice{
-		{"", "Default"}, {"alac", "ALAC"}, {"flac", "FLAC"}, {"aac", "AAC"}, {"atmos", "Atmos"},
+		{"", "Default"}, {"alac", "ALAC"}, {"flac", "FLAC"}, {"aac", "AAC"}, {"atmos", "Atmos"}, {"ask", "Ask"},
 	}
 	pfQualityChoices = []pfChoice{
 		{"", "Default"}, {"redbook", "Red Book 16/44.1"}, {"hires", "Hi-Res 24/192"},
@@ -37,7 +37,7 @@ var (
 		{"", "Default"}, {"aac-lc", "AAC-LC 256"}, {"aac", "AAC"}, {"aac-binaural", "Binaural"}, {"aac-downmix", "Downmix"},
 	}
 	pfLyricChoices = []pfChoice{
-		{"", "Default"}, {"off", "Off"}, {"static", "Static"}, {"synced", "Line-synced"}, {"word", "Word-by-word"},
+		{"", "Default"}, {"off", "Off"}, {"static", "Static"}, {"synced", "Line-synced"},
 	}
 	pfLyricProviderChoices = []pfChoice{
 		{"", "Default"}, {"lrclib", "LRCLIB (+NetEase)"}, {"netease", "NetEase only"},
@@ -342,12 +342,15 @@ func artworkSummaryRows(p UserPrefs) [][2]string {
 
 func deliverySummaryRows(p UserPrefs) [][2]string {
 	return [][2]string{
-		{"Lyric language", choiceLabel(pfLanguageChoices, p.Language)},
+		{"Catalog language", choiceLabel(pfLanguageChoices, p.Language)},
 		{"MV resolution", mvLabel(p.MVMax)},
 	}
 }
 
 func choiceLabel(choices []pfChoice, value string) string {
+	if value == "word" {
+		value = "synced"
+	}
 	for _, c := range choices {
 		if c.value == value {
 			if c.value == "" {

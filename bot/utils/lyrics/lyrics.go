@@ -36,17 +36,11 @@ func Fetch(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	if req.Provider == "netease" {
-		// NetEase preferred
 		neRes, neErr := fetchNetEase(ctx, req)
 		if neErr == nil && neRes != nil && neRes.LRC != "" {
 			return neRes, nil
 		}
-		// Fallback to LRCLIB
-		res, err := fetchLRCLIB(ctx, req)
-		if err == nil && res != nil && (res.Instrumental || res.LRC != "") {
-			return res, nil
-		}
-		return nil, fmt.Errorf("no lyrics found (netease: %v; lrclib: %v)", neErr, err)
+		return nil, fmt.Errorf("no lyrics found on netease (%v)", neErr)
 	}
 
 	// Default: LRCLIB primary (sentence-by-sentence synced lyrics)

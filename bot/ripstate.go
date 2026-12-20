@@ -26,11 +26,14 @@ import (
 // back to the package globals so behavior is byte-identical to before.
 type RipState struct {
 	// Download-mode flags, formerly the dl_* package globals.
-	Atmos   bool
-	AAC     bool
-	Select  bool
-	Song    bool
-	NoCache bool
+	Atmos          bool
+	AAC            bool
+	Select         bool
+	Song           bool
+	NoCache        bool
+	TargetAudio    string // exact HLS variant Audio group ID (from Ask mode)
+	ForceRedBook   bool   // enforce 16-bit/44.1 kHz ALAC (ffmpeg resample if needed)
+	UseWebPlayback bool   // force /webplayback AAC-LC (e.g. Ask mode on AAC-only track)
 
 	// Per-request conversion overrides, formerly mutated on the global Config.
 	ConvertAfterDownload       bool
@@ -296,6 +299,45 @@ func (rs *RipState) noCache() bool {
 	return rs.NoCache
 }
 
+func (rs *RipState) targetAudio() string {
+	if rs == nil {
+		return ""
+	}
+	return rs.TargetAudio
+}
+
+func (rs *RipState) useWebPlayback() bool {
+	return rs != nil && rs.UseWebPlayback
+}
+
+func (rs *RipState) isRedBook() bool {
+	if rs == nil || rs.Atmos || rs.AAC {
+		return false
+	}
+	if rs.ForceRedBook {
+		return true
+	}
+	if rs.TargetAudio != "" {
+		return false
+	}
+	return rs.Prefs != nil && rs.Prefs.Quality == "redbook"
+}
+
+// cacheQualityTier returns the quality tier key ("redbook", "hires", or "")
+// used to isolate Telegram file_id cache entries for lossless formats.
+func (rs *RipState) cacheQualityTier() string {
+	if rs == nil || rs.Atmos || rs.AAC || rs.TargetAudio != "" {
+		return ""
+	}
+	if rs.ForceRedBook {
+		return "redbook"
+	}
+	if rs.Prefs != nil && (rs.Prefs.Quality == "redbook" || rs.Prefs.Quality == "hires") {
+		return rs.Prefs.Quality
+	}
+	return ""
+}
+
 // --- counter --------------------------------------------------------------
 // ctr returns the counter to mutate: the per-rip one, or the package global on a
 // nil receiver. The returned pointer is stable for the rip's lifetime.
@@ -345,19 +387,16 @@ func applyPrefsToConfig(cfg *structs.ConfigSet, p *UserPrefs) {
 		return
 	}
 
-	// Lyrics sidecar mode → SaveLrcFile + LrcType. "static" shares the timed
-	// "lyrics" fetch with "synced"; ripTrack strips its timestamps on write.
-	// "off" disables all lyrics work (neither fetching, saving, nor embedding).
+	// Lyrics mode controls embed + timestamp stripping. SaveLrcFile stays at the
+	// global config default (Telegram does not deliver .lrc sidecars); "off"
+	// disables both saving and embedding. Legacy "word" maps to line-synced since
+	// ripTrack fetches from LRCLIB/NetEase rather than Apple syllable lyrics.
 	switch p.LyricMode {
 	case "off":
 		cfg.SaveLrcFile = false
 		cfg.EmbedLrc = false
-	case "synced", "static":
-		cfg.SaveLrcFile = true
+	case "synced", "static", "word":
 		cfg.LrcType = "lyrics"
-	case "word":
-		cfg.SaveLrcFile = true
-		cfg.LrcType = "syllable-lyrics"
 	}
 	if p.LyricProvider != "" {
 		cfg.LyricsProvider = p.LyricProvider
@@ -374,17 +413,14 @@ func applyPrefsToConfig(cfg *structs.ConfigSet, p *UserPrefs) {
 
 	// Quality tier caps the lossless stream: Red Book = 16-bit/44.1kHz, Hi-Res =
 	// 24-bit up to 192kHz. AlacMax is a sample-rate cap (Hz); AlacMaxBitDepth
-	// caps bit depth so Red Book ignores 24-bit streams when 16-bit is available;
-	// AtmosMax is a bitrate.
+	// caps bit depth. AtmosMax is intentionally left decoupled from this setting.
 	switch p.Quality {
 	case "redbook":
 		cfg.AlacMax = 44100
 		cfg.AlacMaxBitDepth = 16
-		cfg.AtmosMax = 2448
 	case "hires":
 		cfg.AlacMax = 192000
 		cfg.AlacMaxBitDepth = 24
-		cfg.AtmosMax = 2768
 	}
 
 	if p.AacType != "" {

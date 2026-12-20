@@ -42,8 +42,10 @@ const (
 )
 
 const (
-	telegramFormatAlac = "alac"
-	telegramFormatFlac = "flac"
+	telegramFormatAlac  = "alac"
+	telegramFormatFlac  = "flac"
+	telegramFormatAtmos = "atmos"
+	telegramFormatAac   = "aac"
 
 	transferModeTelegramIndividual = "tg_individual"
 	transferModeMv                 = "mv"  // music video → native Telegram video
@@ -103,6 +105,10 @@ type TelegramBot struct {
 	// keyed by "chatID:messageID" (mirrors the /profile owner-tracked panels).
 	artistSelMu       sync.Mutex
 	pendingArtistSels map[string]*pendingArtistSel
+
+	// askMu guards pendingAsks, the open quality-target prompts for Ask mode.
+	askMu       sync.Mutex
+	pendingAsks map[string]*pendingAsk
 
 	queueMu       sync.Mutex
 	downloadQueue chan *downloadRequest
@@ -165,7 +171,7 @@ type bulkItem struct {
 // dlFlags bundles the one-off force-flags parsed from a /dl command so they can be
 // threaded through the bulk helpers without a long parameter list.
 type dlFlags struct {
-	aac, atmos, flac, noCache bool
+	aac, atmos, flac, ask, noCache bool
 }
 
 type downloadRequest struct {
@@ -177,6 +183,8 @@ type downloadRequest struct {
 	transferMode    string
 	albumID         string
 	noCache         bool
+	prefs           *UserPrefs
+	setupRip        func(*RipState)
 	fn              func(ctx context.Context) error
 	after           func()
 	ctx             context.Context
@@ -322,6 +330,7 @@ type CachedAudio struct {
 	FileSize       int64     `json:"file_size"`
 	Compressed     bool      `json:"compressed"`
 	Format         string    `json:"format,omitempty"`
+	QualityTier    string    `json:"quality_tier,omitempty"`
 	SizeBytes      int64     `json:"size_bytes,omitempty"`
 	BitrateKbps    float64   `json:"bitrate_kbps,omitempty"`
 	DurationMillis int64     `json:"duration_millis,omitempty"`
@@ -694,15 +703,26 @@ func normalizeTelegramFormat(format string) string {
 		return telegramFormatAlac
 	case telegramFormatFlac:
 		return telegramFormatFlac
+	case telegramFormatAtmos:
+		return telegramFormatAtmos
+	case telegramFormatAac:
+		return telegramFormatAac
 	default:
 		return ""
 	}
 }
 
 func (b *TelegramBot) cacheKey(trackID, format string, compressed bool) string {
+	return b.cacheKeyForTier(trackID, format, "", compressed)
+}
+
+func (b *TelegramBot) cacheKeyForTier(trackID, format, tier string, compressed bool) string {
 	normalized := normalizeTelegramFormat(format)
 	if normalized == "" {
 		normalized = telegramFormatFlac
+	}
+	if (normalized == telegramFormatAlac || normalized == telegramFormatFlac) && (tier == "redbook" || tier == "hires") {
+		return fmt.Sprintf("%s|%s|%s|%t", trackID, normalized, tier, compressed)
 	}
 	return fmt.Sprintf("%s|%s|%t", trackID, normalized, compressed)
 }
@@ -882,11 +902,11 @@ func (b *TelegramBot) storeCachedAudio(trackID string, entry CachedAudio) {
 		entry.Format = telegramFormatFlac
 	}
 	entry.UpdatedAt = time.Now()
-	b.cache[b.cacheKey(trackID, entry.Format, entry.Compressed)] = entry
+	b.cache[b.cacheKeyForTier(trackID, entry.Format, entry.QualityTier, entry.Compressed)] = entry
 	b.saveCacheLocked()
 }
 
-func (b *TelegramBot) deleteCachedAudio(trackID, format string, compressed bool) {
+func (b *TelegramBot) deleteCachedAudio(trackID, format, tier string, compressed bool) {
 	if trackID == "" {
 		return
 	}
@@ -895,7 +915,7 @@ func (b *TelegramBot) deleteCachedAudio(trackID, format string, compressed bool)
 	if b.cache == nil {
 		return
 	}
-	delete(b.cache, b.cacheKey(trackID, format, compressed))
+	delete(b.cache, b.cacheKeyForTier(trackID, format, tier, compressed))
 	b.saveCacheLocked()
 }
 
@@ -939,7 +959,7 @@ func (b *TelegramBot) deleteCachedDocument(key string) {
 	b.saveCacheLocked()
 }
 
-func (b *TelegramBot) getCachedAudio(trackID string, maxBytes int64, format string) (CachedAudio, bool) {
+func (b *TelegramBot) getCachedAudio(trackID string, maxBytes int64, format string, tier string) (CachedAudio, bool) {
 	if trackID == "" {
 		return CachedAudio{}, false
 	}
@@ -951,13 +971,13 @@ func (b *TelegramBot) getCachedAudio(trackID string, maxBytes int64, format stri
 	var candidates []CachedAudio
 	normalized := normalizeTelegramFormat(format)
 	if normalized != "" {
-		if entry, ok := b.cache[b.cacheKey(trackID, normalized, false)]; ok {
+		if entry, ok := b.cache[b.cacheKeyForTier(trackID, normalized, tier, false)]; ok {
 			if entry.Format == "" {
 				entry.Format = normalized
 			}
 			candidates = append(candidates, entry)
 		}
-		if entry, ok := b.cache[b.cacheKey(trackID, normalized, true)]; ok {
+		if entry, ok := b.cache[b.cacheKeyForTier(trackID, normalized, tier, true)]; ok {
 			if entry.Format == "" {
 				entry.Format = normalized
 			}
@@ -1072,6 +1092,8 @@ func (b *TelegramBot) handleCallback(cb *CallbackQuery) {
 		alert = b.handleProfileCallback(cb, data)
 	} else if strings.HasPrefix(data, "artsel:") {
 		alert = b.handleArtistScope(cb, strings.TrimPrefix(data, "artsel:"))
+	} else if strings.HasPrefix(data, "ask:") {
+		alert = b.handleAskCallback(cb, strings.TrimPrefix(data, "ask:"))
 	}
 	if alert != "" {
 		_ = b.answerCallbackAlert(cb.ID, alert)
@@ -1129,7 +1151,7 @@ func (b *TelegramBot) answerInlineSearch(inlineQueryID string, kind string, term
 }
 
 func (b *TelegramBot) inlineCachedAudioResult(item apputils.SearchResultItem, index int) (InlineQueryResultCachedAudio, bool) {
-	entry, ok := b.getCachedAudio(item.ID, b.maxFileBytes, "")
+	entry, ok := b.getCachedAudio(item.ID, b.maxFileBytes, "", "")
 	if !ok {
 		return InlineQueryResultCachedAudio{}, false
 	}
@@ -1216,13 +1238,14 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 		}
 	case "dl":
 		if len(args) == 0 {
-			_ = b.sendMessageWithReply(chatID, "Usage: /dl <apple-music-link> [-aac|-atmos] [-flac] [-art] [-nc]", nil, replyToID)
+			_ = b.sendMessageWithReply(chatID, "Usage: /dl <apple-music-link> [-aac|-atmos|-flac|-ask] [-art] [-nc]", nil, replyToID)
 			return
 		}
 
 		forceAAC := false
 		forceAtmos := false
 		forceFlac := false
+		forceAsk := false
 		forceArt := false
 		forceNoCache := false
 		var links []string
@@ -1234,6 +1257,8 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 				forceAtmos = true
 			case "-flac", "flac":
 				forceFlac = true
+			case "-ask", "ask":
+				forceAsk = true
 			case "-art", "art":
 				forceArt = true
 			case "-nc", "nc":
@@ -1245,11 +1270,30 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 			}
 		}
 
+		switch {
+		case forceAAC && forceAtmos:
+			_ = b.sendMessageWithReply(chatID, "Pick one codec flag: -aac or -atmos.", nil, replyToID)
+			return
+		case forceAtmos && forceFlac:
+			_ = b.sendMessageWithReply(chatID, "Can't combine -atmos with -flac (Atmos is lossy E-AC-3). Use -atmos or -flac.", nil, replyToID)
+			return
+		case forceAAC && forceFlac:
+			_ = b.sendMessageWithReply(chatID, "Can't combine -aac with -flac (AAC is lossy). Use -aac or -flac.", nil, replyToID)
+			return
+		case forceAsk && (forceAAC || forceAtmos || forceFlac):
+			_ = b.sendMessageWithReply(chatID, "Can't combine -ask with -aac/-atmos/-flac.", nil, replyToID)
+			return
+		}
+
 		// Seed unset choices from the global admin profile so /dl runs zero-prompt.
 		// Explicit command flags ALWAYS win, and never mutate the stored profile.
-		forceAAC, forceAtmos, forceFlac = b.applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac)
+		forceAAC, forceAtmos, forceFlac, forceAsk = b.applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac, forceAsk)
 
 		if len(links) > 1 {
+			if forceAsk {
+				_ = b.sendMessageWithReply(chatID, "🎛 -ask supports one link at a time.", nil, replyToID)
+				return
+			}
 			b.handleBulkDl(chatID, links, replyToID,
 				dlFlags{aac: forceAAC, atmos: forceAtmos, flac: forceFlac, noCache: forceNoCache},
 				forceArt)
@@ -1281,24 +1325,40 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 			}
 		}
 		if songID != "" {
+			if forceAsk {
+				go b.promptAskQuality(chatID, "song", Config.Storefront, songID, replyToID, forceNoCache)
+				return
+			}
 			b.queueDownloadSongWithReply(chatID, songID, replyToID, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
 		_, albumID := checkUrl(link)
 		if albumID != "" {
+			if forceAsk {
+				go b.promptAskQuality(chatID, "album", Config.Storefront, albumID, replyToID, forceNoCache)
+				return
+			}
 			b.enqueueAlbumDownload(chatID, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
 		_, playlistID := checkUrlPlaylist(link)
 		if playlistID != "" {
+			if forceAsk {
+				go b.promptAskQuality(chatID, "playlist", Config.Storefront, playlistID, replyToID, forceNoCache)
+				return
+			}
 			b.enqueuePlaylistDownload(chatID, playlistID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
 		_, stationID := checkUrlStation(link)
 		if stationID != "" {
+			if forceAsk {
+				go b.promptAskQuality(chatID, "station", Config.Storefront, stationID, replyToID, forceNoCache)
+				return
+			}
 			b.enqueueStationDownload(chatID, stationID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
@@ -1314,6 +1374,8 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 				forceAAC:   forceAAC,
 				forceAtmos: forceAtmos,
 				forceFlac:  forceFlac,
+				forceAsk:   forceAsk,
+				noCache:    forceNoCache,
 			}
 			if section := artistURLSection(link); section != "" {
 				if _, ok := artistScopeFor(section); ok {
@@ -1383,12 +1445,12 @@ func (b *TelegramBot) searchLanguage() string {
 	return lang
 }
 
-func (b *TelegramBot) applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac bool) (bool, bool, bool) {
+func (b *TelegramBot) applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac, forceAsk bool) (bool, bool, bool, bool) {
 	if b == nil {
-		return forceAAC, forceAtmos, forceFlac
+		return forceAAC, forceAtmos, forceFlac, forceAsk
 	}
 	prefs := b.getGlobalPrefs()
-	if !forceAAC && !forceAtmos && !forceFlac {
+	if !forceAAC && !forceAtmos && !forceFlac && !forceAsk {
 		switch prefs.Codec {
 		case "aac":
 			forceAAC = true
@@ -1396,9 +1458,11 @@ func (b *TelegramBot) applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac
 			forceAtmos = true
 		case "flac":
 			forceFlac = true
+		case "ask":
+			forceAsk = true
 		}
 	}
-	return forceAAC, forceAtmos, forceFlac
+	return forceAAC, forceAtmos, forceFlac, forceAsk
 }
 
 func (b *TelegramBot) fetchSearchPage(kind string, query string, offset int) ([]apputils.SearchResultItem, bool, error) {
@@ -1435,10 +1499,18 @@ func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int) s
 	switch pending.Kind {
 	case "song":
 		setSearchMeta(selected.ID, selected.Name, selected.Artist)
-		forceAAC, forceAtmos, forceFlac := b.applyGlobalProfileDefaults(false, false, false)
+		forceAAC, forceAtmos, forceFlac, forceAsk := b.applyGlobalProfileDefaults(false, false, false, false)
+		if forceAsk {
+			go b.promptAskQuality(chatID, "song", Config.Storefront, selected.ID, replyToID, false)
+			return ""
+		}
 		b.queueDownloadSongWithReply(chatID, selected.ID, replyToID, forceAAC, forceAtmos, forceFlac, false)
 	case "album", "artist_album":
-		forceAAC, forceAtmos, forceFlac := b.applyGlobalProfileDefaults(false, false, false)
+		forceAAC, forceAtmos, forceFlac, forceAsk := b.applyGlobalProfileDefaults(false, false, false, false)
+		if forceAsk {
+			go b.promptAskQuality(chatID, "album", Config.Storefront, selected.ID, replyToID, false)
+			return ""
+		}
 		b.enqueueAlbumDownload(chatID, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false)
 	case "artist":
 		b.showArtistAlbums(chatID, selected.ID, selected.Name, replyToID)
@@ -1532,16 +1604,25 @@ func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int) string 
 	return ""
 }
 
-// resolveFormat returns the delivery format for a download: a one-off -flac flag
-// overrides the global profile, which otherwise falls back to defaultTelegramFormat.
-func (b *TelegramBot) resolveFormat(forceFlac bool) string {
-	if forceFlac {
+// resolveFormat returns the delivery format for a download from explicit flags
+// or the global profile, falling back to defaultTelegramFormat.
+func (b *TelegramBot) resolveFormat(forceAAC, forceAtmos, forceFlac bool) string {
+	switch {
+	case forceFlac:
 		return telegramFormatFlac
+	case forceAtmos:
+		return telegramFormatAtmos
+	case forceAAC:
+		return telegramFormatAac
 	}
 	if b != nil {
 		switch b.getGlobalPrefs().Codec {
 		case "flac":
 			return telegramFormatFlac
+		case "atmos":
+			return telegramFormatAtmos
+		case "aac":
+			return telegramFormatAac
 		case "alac":
 			return telegramFormatAlac
 		}
@@ -1549,14 +1630,26 @@ func (b *TelegramBot) resolveFormat(forceFlac bool) string {
 	return defaultTelegramFormat
 }
 
+func (b *TelegramBot) currentCacheTier(forceAAC, forceAtmos, forceFlac bool) string {
+	if forceAAC || forceAtmos || b == nil {
+		return ""
+	}
+	q := b.getGlobalPrefs().Quality
+	if q == "redbook" || q == "hires" {
+		return q
+	}
+	return ""
+}
+
 func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, songID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if songID == "" {
 		_ = b.sendMessage(chatID, "Song ID is empty.", nil)
 		return
 	}
-	format := b.resolveFormat(forceFlac)
+	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
+	tier := b.currentCacheTier(forceAAC, forceAtmos, forceFlac)
 	// --no-cache bypasses the file_id cache so the track is genuinely re-ripped.
-	if !noCache && !forceAAC && !forceAtmos && b.trySendCachedTrack(chatID, replyToID, songID, format) {
+	if !noCache && b.trySendCachedTrack(chatID, replyToID, songID, format, tier) {
 		return
 	}
 	b.enqueueDownload(chatID, replyToID, 0, true, format, transferModeTelegramIndividual, "", noCache, func(ctx context.Context) error {
@@ -1576,9 +1669,10 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 		_ = b.sendMessage(chatID, "Song ID is empty.", nil)
 		return
 	}
-	forceAAC, forceAtmos, forceFlac := b.applyGlobalProfileDefaults(false, false, false)
-	format := b.resolveFormat(forceFlac)
-	if inlineMessageID != "" && !forceAAC && !forceAtmos && b.tryEditInlineCachedTrack(inlineMessageID, songID, format) {
+	forceAAC, forceAtmos, forceFlac, _ := b.applyGlobalProfileDefaults(false, false, false, false)
+	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
+	tier := b.currentCacheTier(forceAAC, forceAtmos, forceFlac)
+	if inlineMessageID != "" && b.tryEditInlineCachedTrack(inlineMessageID, songID, format, tier) {
 		return
 	}
 	uploadChatID := chatID
@@ -1593,7 +1687,7 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 		if inlineMessageID == "" {
 			return
 		}
-		if b.tryEditInlineCachedTrack(inlineMessageID, songID, format) {
+		if b.tryEditInlineCachedTrack(inlineMessageID, songID, format, tier) {
 			return
 		}
 		_ = b.editInlineMessageText(inlineMessageID, "Download failed. Please check bot logs or cache chat permissions.")
@@ -1714,6 +1808,8 @@ type pendingArtistSel struct {
 	forceAAC   bool
 	forceAtmos bool
 	forceFlac  bool
+	forceAsk   bool
+	noCache    bool
 	createdAt  time.Time
 }
 
@@ -1783,7 +1879,7 @@ func (b *TelegramBot) handleArtistScope(cb *CallbackQuery, choice string) string
 
 // startArtistScope enumerates and queues the chosen artist catalog scope.
 func (b *TelegramBot) startArtistScope(sel *pendingArtistSel, section string) {
-	b.runArtistRipScoped(sel.chatID, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac)
+	b.runArtistRipScoped(sel.chatID, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac, sel.forceAsk, sel.noCache)
 }
 
 func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
@@ -1791,7 +1887,7 @@ func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyTo
 		_ = b.sendMessage(chatID, "Album ID is empty.", nil)
 		return
 	}
-	format := b.resolveFormat(forceFlac)
+	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, albumID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos {
@@ -1810,7 +1906,7 @@ func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, playlistID string, r
 		_ = b.sendMessage(chatID, "Playlist ID is empty.", nil)
 		return
 	}
-	format := b.resolveFormat(forceFlac)
+	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, playlistID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos {
@@ -1830,7 +1926,7 @@ func (b *TelegramBot) enqueueStationDownload(chatID int64, stationID string, rep
 		_ = b.sendMessage(chatID, "Station ID is empty.", nil)
 		return
 	}
-	format := b.resolveFormat(forceFlac)
+	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, "", noCache, func(ctx context.Context) error {
 		if rs := ripStateFrom(ctx); rs != nil {
 			if forceAtmos {
@@ -1869,8 +1965,17 @@ func (b *TelegramBot) enqueueDownload(chatID int64, replyToID int, statusMessage
 }
 
 func (b *TelegramBot) enqueueDownloadWithAfter(chatID int64, replyToID int, statusMessageID int, single bool, format string, transferMode string, albumID string, noCache bool, fn func(ctx context.Context) error, after func()) bool {
+	return b.enqueueDownloadConfigured(chatID, replyToID, statusMessageID, single, format, transferMode, albumID, noCache, nil, fn, after)
+}
+
+func (b *TelegramBot) enqueueDownloadConfigured(chatID int64, replyToID int, statusMessageID int, single bool, format string, transferMode string, albumID string, noCache bool, setupRip func(*RipState), fn func(ctx context.Context) error, after func()) bool {
 	taskID := generateTaskID()
 	ctx, cancelFn := context.WithCancel(context.Background())
+	var prefsCopy *UserPrefs
+	if b != nil && b.hasGlobalPrefs() {
+		p := b.getGlobalPrefs()
+		prefsCopy = &p
+	}
 	req := &downloadRequest{
 		taskID:          taskID,
 		chatID:          chatID,
@@ -1880,6 +1985,8 @@ func (b *TelegramBot) enqueueDownloadWithAfter(chatID int64, replyToID int, stat
 		transferMode:    transferMode,
 		albumID:         albumID,
 		noCache:         noCache,
+		prefs:           prefsCopy,
+		setupRip:        setupRip,
 		fn:              fn,
 		after:           after,
 		ctx:             ctx,
@@ -1921,23 +2028,23 @@ func (b *TelegramBot) enqueueDownloadWithAfter(chatID int64, replyToID int, stat
 	return true
 }
 
-func (b *TelegramBot) trySendCachedTrack(chatID int64, replyToID int, trackID string, format string) bool {
-	entry, ok := b.getCachedAudio(trackID, b.maxFileBytes, format)
+func (b *TelegramBot) trySendCachedTrack(chatID int64, replyToID int, trackID string, format string, tier string) bool {
+	entry, ok := b.getCachedAudio(trackID, b.maxFileBytes, format, tier)
 	if !ok {
 		return false
 	}
 	if err := b.sendAudioByFileID(chatID, entry, 0, trackID); err != nil {
-		b.deleteCachedAudio(trackID, entry.Format, entry.Compressed)
+		b.deleteCachedAudio(trackID, entry.Format, entry.QualityTier, entry.Compressed)
 		return false
 	}
 	return true
 }
 
-func (b *TelegramBot) tryEditInlineCachedTrack(inlineMessageID string, trackID string, format string) bool {
+func (b *TelegramBot) tryEditInlineCachedTrack(inlineMessageID string, trackID string, format string, tier string) bool {
 	if inlineMessageID == "" {
 		return false
 	}
-	entry, ok := b.getCachedAudio(trackID, b.maxFileBytes, format)
+	entry, ok := b.getCachedAudio(trackID, b.maxFileBytes, format, tier)
 	if !ok {
 		return false
 	}
@@ -2117,22 +2224,21 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	}
 	defer b.cleanupDownloadsIfNeeded()
 
-	// Each rip carries its own RipState through ctx.
+	// Each rip carries its own RipState through ctx (snapshotted at enqueue time).
 	rs := req.rip
 	if rs == nil {
 		rs = newRipState()
 		rs.NoCache = req.noCache
 		rs.Song = single
-		if b.hasGlobalPrefs() {
-			p := b.getGlobalPrefs()
-			rs.Prefs = &p
-		}
+		rs.Prefs = req.prefs
+	}
+	if req.setupRip != nil {
+		req.setupRip(rs)
 	}
 	rctx := withRipState(req.ctx, rs)
 	defer rs.releaseAllHeld()
 
-	// Conversion overrides: written to the per-rip state when concurrent, else to the
-	// global Config as before.
+	// Conversion overrides: written to the per-rip state.
 	convertAfter := format == telegramFormatFlac
 	convertFormat := ""
 	if format == telegramFormatFlac {
@@ -2146,13 +2252,13 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 		rs.ConvertAfterDownload = convertAfter
 		rs.ConvertFormat = convertFormat
 		rs.ConvertKeepOriginal = false
-		rs.ConvertSkipLossyToLossless = false
+		rs.ConvertSkipLossyToLossless = true
 	} else {
 		Config.ConvertAfterDownload = convertAfter
 		Config.ConvertFormat = convertFormat
 		if convertAfter {
 			Config.ConvertKeepOriginal = false
-			Config.ConvertSkipLossyToLossless = false
+			Config.ConvertSkipLossyToLossless = true
 		}
 	}
 
@@ -2938,9 +3044,9 @@ func (b *TelegramBot) sendAudioFile(ctx context.Context, chatID int64, filePath 
 		if ext != ".flac" {
 			return fmt.Errorf("output is not FLAC: %s", filepath.Base(filePath))
 		}
-	case telegramFormatAlac:
+	case telegramFormatAlac, telegramFormatAtmos, telegramFormatAac:
 		if ext != ".m4a" && ext != ".mp4" {
-			return fmt.Errorf("output is not ALAC: %s", filepath.Base(filePath))
+			return fmt.Errorf("output is not %s: %s", strings.ToUpper(format), filepath.Base(filePath))
 		}
 	}
 	sendPath := filePath
@@ -3105,11 +3211,16 @@ func (b *TelegramBot) sendAudioFile(ctx context.Context, chatID int64, filePath 
 		return fmt.Errorf("telegram sendAudio error: %s", b.sanitizeTelegramText(apiResp.Description))
 	}
 	if hasMeta && meta.TrackID != "" && apiResp.Result.Audio.FileID != "" {
+		tier := ""
+		if rs := ripStateFrom(ctx); rs != nil {
+			tier = rs.cacheQualityTier()
+		}
 		b.storeCachedAudio(meta.TrackID, CachedAudio{
 			FileID:         apiResp.Result.Audio.FileID,
 			FileSize:       apiResp.Result.Audio.FileSize,
 			Compressed:     compressed,
 			Format:         format,
+			QualityTier:    tier,
 			SizeBytes:      sizeBytes,
 			BitrateKbps:    bitrateKbps,
 			DurationMillis: durationMillis,
@@ -5576,14 +5687,14 @@ func isRecognizedDlFlag(token string, requireHyphen bool) bool {
 	lower := strings.ToLower(token)
 	if requireHyphen {
 		switch lower {
-		case "-aac", "-atmos", "-flac", "-art", "-nc", "-tgu", "-tgz", "-go":
+		case "-aac", "-atmos", "-flac", "-ask", "-art", "-nc", "-tgu", "-tgz", "-go":
 			return true
 		default:
 			return false
 		}
 	}
 	switch lower {
-	case "-aac", "aac", "-atmos", "atmos", "-flac", "flac", "-art", "art",
+	case "-aac", "aac", "-atmos", "atmos", "-flac", "flac", "-ask", "ask", "-art", "art",
 		"-nc", "nc", "-tgu", "tgu", "-tgz", "tgz", "-go", "go":
 		return true
 	default:
@@ -6291,11 +6402,12 @@ Append to any ` + "`/dl`" + `. Default quality is **ALAC**.
 |:-----|:-------|
 | ` + "`-aac`" + ` | Download in AAC-LC format |
 | ` + "`-atmos`" + ` | Download in Dolby Atmos format |
-| ` + "`-flac`" + ` | Re-encode the download to FLAC |
+| ` + "`-flac`" + ` | Re-encode lossless ALAC to FLAC |
+| ` + "`-ask`" + ` | List available quality targets first and pick one |
 | ` + "`-art`" + ` | Grab cover + motion artwork (no audio) |
 | ` + "`-nc`" + ` | No-cache: delete any cached copy, re-rip fresh |
 
-> ` + "`-aac`/`-atmos`" + ` pick the source codec; ` + "`-flac`" + ` re-encodes after download. Combine codec flags and one wins.
+> ` + "`-aac`" + `, ` + "`-atmos`" + `, ` + "`-flac`" + `, and ` + "`-ask`" + ` are mutually exclusive.
 `)
 	case "delivery":
 		return strings.TrimSpace(`
@@ -6348,12 +6460,12 @@ Commands:
 Flags (append to any /dl; default quality is ALAC):
   -aac     download in AAC-LC format
   -atmos   download in Dolby Atmos format
-  -flac    re-encode the download to FLAC
+  -flac    re-encode lossless ALAC to FLAC
+  -ask     list available quality targets first and pick one
   -art     grab cover + motion artwork (no audio)
   -nc      no-cache: delete any cached copy and re-rip fresh
 
--aac/-atmos pick the source codec; -flac re-encodes after download.
-If you combine codec flags, one wins.
+-aac, -atmos, -flac, and -ask are mutually exclusive.
 `)
 	case "delivery":
 		return strings.TrimSpace(`

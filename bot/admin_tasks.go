@@ -27,7 +27,7 @@ import (
 // "never set".
 type UserPrefs struct {
 	// Core
-	Codec          string `json:"codec"`                     // "" | alac | flac | aac | atmos
+	Codec          string `json:"codec"`                     // "" | alac | flac | aac | atmos | ask
 	Quality        string `json:"quality"`                   // "" | redbook | hires  (AlacMax/AtmosMax)
 	LyricMode      string `json:"lyric_mode"`                // "" | off | static | synced | word
 	LyricProvider  string `json:"lyric_provider,omitempty"`  // "" | lrclib | netease
@@ -257,7 +257,7 @@ func artistScopeFor(key string) (artistScope, bool) {
 // runArtistRipScoped enumerates one section of an artist's catalog and enqueues
 // it for 1-by-1 Telegram delivery. Music videos are queued per item.
 // Blocks on network — call in a goroutine from the update loop.
-func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac bool) {
+func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac, forceAsk, noCache bool) {
 	if storefront == "" {
 		storefront = Config.Storefront
 	}
@@ -285,7 +285,12 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 		return
 	}
 
-	b.runArtistRip(chatID, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, scope.label)
+	if forceAsk {
+		b.promptAskArtist(chatID, storefront, artistID, sectionKey, items, replyToID, scope.label, noCache)
+		return
+	}
+
+	b.runArtistRip(chatID, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, noCache, scope.label)
 }
 
 // runArtistMusicVideos queues each of an artist's music videos for Telegram delivery.
@@ -303,9 +308,9 @@ func (b *TelegramBot) runArtistMusicVideos(chatID int64, storefront string, item
 
 // runArtistRip enqueues ONE download job that rips an artist's releases sequentially,
 // delivering each track 1-by-1 directly to Telegram and freeing disk as it goes.
-func (b *TelegramBot) runArtistRip(chatID int64, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac bool, label string) {
-	format := b.resolveFormat(forceFlac)
-	b.enqueueDownload(chatID, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, false, func(ctx context.Context) error {
+func (b *TelegramBot) runArtistRip(chatID int64, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac, noCache bool, label string) {
+	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
+	b.enqueueDownload(chatID, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos {
 			if rs != nil {

@@ -177,7 +177,7 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 			if uri, ok := firstVariantWithCodec(master.Variants, "ec-3"); ok {
 				mediaURL = uri
 			} else {
-				fmt.Printf("Atmos requested but no ec-3 variant among %d master variants; using default variant\n", len(master.Variants))
+				return fmt.Errorf("Atmos requested but no ec-3 variant among %d master variants", len(master.Variants))
 			}
 		}
 		if !strings.HasPrefix(mediaURL, "http") {
