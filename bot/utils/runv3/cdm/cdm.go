@@ -34,22 +34,18 @@ type Key struct {
 }
 
 // Creates a new CDM object with the specified device information.
-func NewCDM(privateKey string, clientID []byte, initData []byte) (CDM, error) {
+func NewCDM(privateKey string, clientID []byte, initData []byte) (*CDM, error) {
 	block, _ := pem.Decode([]byte(privateKey))
 	if block == nil || block.Type != "RSA PRIVATE KEY" {
-		return CDM{}, errors.New("failed to decode device private key")
+		return nil, errors.New("failed to decode device private key")
 	}
 	keyParsed, err := x509.ParsePKCS1PrivateKey(block.Bytes)
 	if err != nil {
-		return CDM{}, err
+		return nil, err
 	}
 
-	var widevineCencHeader WidevineCencHeader
 	if len(initData) < 32 {
-		return CDM{}, errors.New("initData not long enough")
-	}
-	if err := proto.Unmarshal(initData[32:], &widevineCencHeader); err != nil {
-		return CDM{}, err
+		return nil, errors.New("initData not long enough")
 	}
 
 	sessionID := func() (s [32]byte) {
@@ -65,18 +61,19 @@ func NewCDM(privateKey string, clientID []byte, initData []byte) (CDM, error) {
 		return s
 	}()
 
-	return CDM{
+	cdm := &CDM{
 		privateKey: keyParsed,
 		clientID:   clientID,
-
-		widevineCencHeader: widevineCencHeader,
-
-		sessionID: sessionID,
-	}, nil
+		sessionID:  sessionID,
+	}
+	if err := proto.Unmarshal(initData[32:], &cdm.widevineCencHeader); err != nil {
+		return nil, err
+	}
+	return cdm, nil
 }
 
 // Creates a new CDM object using the default device configuration.
-func NewDefaultCDM(initData []byte) (CDM, error) {
+func NewDefaultCDM(initData []byte) (*CDM, error) {
 	return NewCDM(DefaultPrivateKey, DefaultClientID, initData)
 }
 

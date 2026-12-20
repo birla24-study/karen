@@ -317,11 +317,12 @@ func conventSyllableTTMLToLRC(ttml string) (string, error) {
 		}
 		m += h * 60
 		ms = ms / 10
-		if newLine == 0 {
+		switch newLine {
+		case 0:
 			return fmt.Sprintf("[%02d:%02d.%02d]<%02d:%02d.%02d>", m, s, ms, m, s, ms), nil
-		} else if newLine == -1 {
+		case -1:
 			return fmt.Sprintf("[%02d:%02d.%02d]", m, s, ms), nil
-		} else {
+		default:
 			return fmt.Sprintf("<%02d:%02d.%02d>", m, s, ms), nil
 		}
 	}
@@ -329,7 +330,7 @@ func conventSyllableTTMLToLRC(ttml string) (string, error) {
 	for _, div := range divs {
 		for _, item := range div.ChildElements() {     //LINES
 			var lrcSyllables []string
-			var i int = 0
+			i := 0
 			var endTime, translitLine, transLine string
 			for _, lyrics := range item.Child {    //WORDS
 				if _, ok := lyrics.(*etree.CharData); ok {   //是否为span之间的空格

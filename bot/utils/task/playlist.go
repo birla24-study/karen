@@ -117,16 +117,18 @@ func (a *Playlist) ShowSelect() []int {
 		tablewriter.Colors{tablewriter.Bold, tablewriter.FgBlackColor},
 		tablewriter.Colors{tablewriter.Bold, tablewriter.FgBlackColor})
 	for _, row := range data {
-		if row[2] == "explicit" {
+		switch row[2] {
+		case "explicit":
 			row[2] = "E"
-		} else if row[2] == "clean" {
+		case "clean":
 			row[2] = "C"
-		} else {
+		default:
 			row[2] = "None"
 		}
-		if row[3] == "music-videos" {
+		switch row[3] {
+		case "music-videos":
 			row[3] = "MV"
-		} else if row[3] == "songs" {
+		case "songs":
 			row[3] = "SONG"
 		}
 		table.Append(row)
@@ -135,7 +137,7 @@ func (a *Playlist) ShowSelect() []int {
 	table.Render()
 	fmt.Println("Please select from the track options above (multiple options separated by commas, ranges supported, or type 'all' to select all)")
 	cyanColor := color.New(color.FgCyan)
-	cyanColor.Print("select: ")
+	_, _ = cyanColor.Print("select: ")
 	reader := bufio.NewReader(os.Stdin)
 	input, err := reader.ReadString('\n')
 	if err != nil {

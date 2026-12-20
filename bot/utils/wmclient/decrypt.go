@@ -18,22 +18,6 @@ import (
 
 type ProgressFunc func(phase string, done, total int64)
 
-type progressWriter struct {
-	cb    ProgressFunc
-	phase string
-	total int64
-	done  int64
-}
-
-func (p *progressWriter) Write(b []byte) (int, error) {
-	n := len(b)
-	p.done += int64(n)
-	if p.cb != nil {
-		p.cb(p.phase, p.done, p.total)
-	}
-	return n, nil
-}
-
 const prefetchKey = "skd://itunes.apple.com/P000000000/s1/e1"
 
 // fairPlayKeyScheme is the URI scheme of Apple's FairPlay Streaming key. Some
@@ -94,7 +78,7 @@ func downloadBytes(ctx context.Context, url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, url)
 	}
@@ -116,7 +100,7 @@ func downloadBytesRange(ctx context.Context, url string, offset, limit int64) ([
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, url)
 	}
@@ -177,7 +161,8 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 	}
 
 	var mediaURL string
-	if listType == m3u8.MASTER {
+	switch listType {
+	case m3u8.MASTER:
 		master := masterPlaylist.(*m3u8.MasterPlaylist)
 		if len(master.Variants) == 0 {
 			return errors.New("no variants in master playlist")
@@ -201,9 +186,9 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 				mediaURL = playlistURL[:lastSlash+1] + mediaURL
 			}
 		}
-	} else if listType == m3u8.MEDIA {
+	case m3u8.MEDIA:
 		mediaURL = playlistURL
-	} else {
+	default:
 		return fmt.Errorf("unexpected playlist type: %d", listType)
 	}
 
@@ -318,7 +303,7 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 	if err != nil {
 		return fmt.Errorf("create output: %w", err)
 	}
-	defer ofh.Close()
+	defer func() { _ = ofh.Close() }()
 	outBuf := bufio.NewWriter(ofh)
 
 	err = initSeg.Encode(outBuf)

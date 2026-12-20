@@ -17,7 +17,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -255,19 +254,6 @@ func getDownloadedMeta(ctx context.Context, path string) (AudioMeta, bool) {
 	return ripStateFrom(ctx).getMeta(path)
 }
 
-// clearDownloadState clears the package-global download state. It is only used by
-// the CLI single-shot path and the flag-off serial worker; per-rip state lives on
-// the RipState and is garbage-collected with the request, so nothing to clear there.
-func clearDownloadState() {
-	lastPathsMu.Lock()
-	lastDownloadedPaths = nil
-	lastPathsMu.Unlock()
-	downloadedMetaMu.Lock()
-	downloadedMeta = make(map[string]AudioMeta)
-	downloadedMetaMu.Unlock()
-	debug.FreeOSMemory()
-}
-
 func resetDownloadFailures() {
 	downloadFailureMu.Lock()
 	lastDownloadFailures = nil
@@ -471,18 +457,6 @@ func resolveAppleMusicURL(rawURL string) string {
 	}
 	return rawURL
 }
-func getUrlSong(songUrl string, token string) (string, error) {
-	storefront, songId := checkUrlSong(songUrl)
-	manifest, err := ampapi.GetSongResp(storefront, songId, Config.Language, token)
-	if err != nil {
-		fmt.Println("\u26A0 Failed to get manifest:", err)
-		counter.NotSong++
-		return "", err
-	}
-	albumId := manifest.Data[0].Relationships.Albums.Data[0].ID
-	songAlbumUrl := fmt.Sprintf("https://music.apple.com/%s/album/1/%s?i=%s", storefront, albumId, songId)
-	return songAlbumUrl, nil
-}
 func getUrlArtistName(artistUrl string, token string) (string, string, error) {
 	storefront, artistId := checkUrlArtist(artistUrl)
 	req, err := http.NewRequest("GET", fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/artists/%s", storefront, artistId), nil)
@@ -555,9 +529,10 @@ func checkArtist(artistUrl string, token string, relationship string) ([]string,
 	})
 
 	table := tablewriter.NewWriter(os.Stdout)
-	if relationship == "albums" {
+	switch relationship {
+	case "albums":
 		table.SetHeader([]string{"", "Album Name", "Date", "Album ID"})
-	} else if relationship == "music-videos" {
+	case "music-videos":
 		table.SetHeader([]string{"", "MV Name", "Date", "MV ID"})
 	}
 	table.SetRowLine(false)
@@ -637,10 +612,6 @@ func checkArtist(artistUrl string, token string, relationship string) ([]string,
 		}
 	}
 	return args, nil
-}
-
-func writeCover(sanAlbumFolder, name string, rawURL string) (string, error) {
-	return writeCoverWithConfig(&Config, sanAlbumFolder, name, rawURL)
 }
 
 func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, rawURL string) (string, error) {
@@ -784,15 +755,6 @@ func writeLyrics(sanAlbumFolder, filename string, lrc string) error {
 		return err
 	}
 	return nil
-}
-
-func contains(slice []string, item string) bool {
-	for _, v := range slice {
-		if v == item {
-			return true
-		}
-	}
-	return false
 }
 
 func setDlFlags(quality string) {
@@ -1120,10 +1082,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		return trackSucceeded
 	}
 
-	needDlAacLc := false
-	if (rs.aac() || track.Codec == "AAC") && (cfg.AacType == "" || cfg.AacType == "aac-lc") {
-		needDlAacLc = true
-	}
+	needDlAacLc := (rs.aac() || track.Codec == "AAC") && (cfg.AacType == "" || cfg.AacType == "aac-lc")
 	if track.WebM3u8 == "" && !needDlAacLc {
 		if rs.atmos() {
 			fmt.Println("Unavailable")
@@ -1247,7 +1206,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 			considerConverted = true
 		}
 	}
-	var lrc string = ""
+	lrc := ""
 	track.LyricsSync = "none"
 	if cfg.EmbedLrc || cfg.SaveLrcFile {
 		lrcReq := lyrics.Request{
@@ -2539,11 +2498,12 @@ func writeMP4Tags(track *task.Track, lrc string, cfg *structs.ConfigSet) error {
 		t.Publisher = track.AlbumData.Attributes.RecordLabel
 	}
 
-	if track.Resp.Attributes.ContentRating == "explicit" {
+	switch track.Resp.Attributes.ContentRating {
+	case "explicit":
 		t.ItunesAdvisory = mp4tag.ItunesAdvisoryExplicit
-	} else if track.Resp.Attributes.ContentRating == "clean" {
+	case "clean":
 		t.ItunesAdvisory = mp4tag.ItunesAdvisoryClean
-	} else {
+	default:
 		t.ItunesAdvisory = mp4tag.ItunesAdvisoryNone
 	}
 
@@ -2577,7 +2537,7 @@ func main() {
 	token, err := ampapi.GetToken()
 	if err != nil {
 		if Config.AuthorizationToken != "" && Config.AuthorizationToken != "your-authorization-token" {
-			token = strings.Replace(Config.AuthorizationToken, "Bearer ", "", -1)
+			token = strings.ReplaceAll(Config.AuthorizationToken, "Bearer ", "")
 		} else {
 			fmt.Println("Failed to get token.")
 			return
@@ -2929,11 +2889,12 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 		fmt.Sprintf("ISRC=%s", MVInfo.Data[0].Attributes.Isrc),
 	}
 
-	if MVInfo.Data[0].Attributes.ContentRating == "explicit" {
+	switch MVInfo.Data[0].Attributes.ContentRating {
+	case "explicit":
 		tags = append(tags, "rating=1")
-	} else if MVInfo.Data[0].Attributes.ContentRating == "clean" {
+	case "clean":
 		tags = append(tags, "rating=2")
-	} else {
+	default:
 		tags = append(tags, "rating=0")
 	}
 
@@ -3126,20 +3087,6 @@ func mvAudioBitrate(groupID, prefix string) int {
 		return 0
 	}
 	return bitrate
-}
-
-func checkM3u8(b string, f string) (string, error) {
-	if wmClient == nil {
-		return "", errors.New("wrapper-manager client not initialized")
-	}
-	m3u8URL, err := wmClient.M3U8(context.Background(), b)
-	if err != nil {
-		return "none", fmt.Errorf("M3U8 HTTP request failed for %s: %w", b, err)
-	}
-	if f == "song" {
-		fmt.Println("Received URL:", m3u8URL)
-	}
-	return m3u8URL, nil
 }
 
 func formatAvailability(available bool, quality string) string {

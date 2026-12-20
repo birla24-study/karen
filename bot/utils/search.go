@@ -416,9 +416,9 @@ func BuildSearchItems(kind string, resp *ampapi.SearchResp) ([]SearchResultItem,
 // FormatSearchResults creates a Telegram-friendly list of results.
 func FormatSearchResults(kind, query string, items []SearchResultItem) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Search %s: %s\n", kind, query))
+	fmt.Fprintf(&b, "Search %s: %s\n", kind, query)
 	for i, item := range items {
-		b.WriteString(fmt.Sprintf("%d. %s\n", i+1, formatSearchItem(item)))
+		fmt.Fprintf(&b, "%d. %s\n", i+1, formatSearchItem(item))
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -426,7 +426,7 @@ func FormatSearchResults(kind, query string, items []SearchResultItem) string {
 // FormatArtistAlbums formats artist album search results.
 func FormatArtistAlbums(artistName string, items []SearchResultItem) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Albums by %s:\n", artistName))
+	fmt.Fprintf(&b, "Albums by %s:\n", artistName)
 	for i, item := range items {
 		b.WriteString(fmt.Sprintf("%d. %s\n", i+1, formatSearchItemWithParenDetail(item)))
 	}

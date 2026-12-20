@@ -162,11 +162,6 @@ func (b *TelegramBot) getPrefs(_ int64) UserPrefs {
 	return b.getGlobalPrefs()
 }
 
-// hasPrefs reports whether the global profile is configured.
-func (b *TelegramBot) hasPrefs(_ int64) bool {
-	return b.hasGlobalPrefs()
-}
-
 // setPrefs mutates the single global profile under stateMu via the supplied
 // callback, stamps UpdatedAtUnix, and persists the whole state file.
 func (b *TelegramBot) setPrefs(_ int64, mutate func(*UserPrefs)) {

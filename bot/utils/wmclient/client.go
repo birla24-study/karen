@@ -105,7 +105,7 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	if err != nil {
 		return nil, fmt.Errorf("wrapper HTTP %s: %w", path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, fmt.Errorf("wrapper HTTP %s: %w", path, err)
@@ -264,7 +264,7 @@ func (s *DecryptSession) DecryptSamples(ctx context.Context, keyURI string, samp
 	}
 	plain, err := template.DecryptPar(samples)
 	if err != nil {
-		return nil, fmt.Errorf("Temari decrypt: %w", err)
+		return nil, fmt.Errorf("temari decrypt: %w", err)
 	}
 	return plain, nil
 }

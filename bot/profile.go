@@ -375,16 +375,6 @@ func deliverySummaryRows(p UserPrefs) [][2]string {
 	}
 }
 
-// profileSummaryRows returns all rows (used by callers that need the full list).
-func profileSummaryRows(p UserPrefs) [][2]string {
-	var all [][2]string
-	all = append(all, audioSummaryRows(p)...)
-	all = append(all, lyricsSummaryRows(p)...)
-	all = append(all, artworkSummaryRows(p)...)
-	all = append(all, deliverySummaryRows(p)...)
-	return all
-}
-
 func choiceLabel(choices []pfChoice, value string) string {
 	for _, c := range choices {
 		if c.value == value {

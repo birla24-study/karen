@@ -87,12 +87,20 @@ func getPSSH(contentId string, kidBase64 string) (string, error) {
 	return pssh, nil
 }
 
+type ctxKey string
+
+const (
+	ctxKeyPSSH      ctxKey = "pssh"
+	ctxKeyAdamID    ctxKey = "adamId"
+	ctxKeyURIPrefix ctxKey = "uriPrefix"
+)
+
 func BeforeRequest(cl *resty.Client, ctx context.Context, url string, body []byte) (*resty.Response, error) {
 	jsondata := map[string]interface{}{
 		"challenge":      base64.StdEncoding.EncodeToString(body), // 'body' is passed in directly
 		"key-system":     "com.widevine.alpha",
-		"uri":            ctx.Value("uriPrefix").(string) + "," + ctx.Value("pssh").(string),
-		"adamId":         ctx.Value("adamId").(string),
+		"uri":            ctx.Value(ctxKeyURIPrefix).(string) + "," + ctx.Value(ctxKeyPSSH).(string),
+		"adamId":         ctx.Value(ctxKeyAdamID).(string),
 		"isLibrary":      false,
 		"user-initiated": true,
 	}
@@ -313,9 +321,9 @@ func Run(ctx context.Context, adamId string, trackpath string, authtoken string,
 			return "", err
 		}
 	}
-	ctx = context.WithValue(ctx, "pssh", kidBase64)
-	ctx = context.WithValue(ctx, "adamId", adamId)
-	ctx = context.WithValue(ctx, "uriPrefix", uriPrefix)
+	ctx = context.WithValue(ctx, ctxKeyPSSH, kidBase64)
+	ctx = context.WithValue(ctx, ctxKeyAdamID, adamId)
+	ctx = context.WithValue(ctx, ctxKeyURIPrefix, uriPrefix)
 	pssh, err := getPSSH("", kidBase64)
 	//fmt.Println(pssh)
 	if err != nil {
@@ -365,7 +373,7 @@ func Run(ctx context.Context, adamId string, trackpath string, authtoken string,
 		fmt.Printf("创建文件失败: %v\n", err)
 		return "", err
 	}
-	defer ofh.Close()
+	defer func() { _ = ofh.Close() }()
 	err = DecryptMP4(&body, keybt, ofh)
 	if err != nil {
 		fmt.Print("Decryption failed\n")
@@ -481,8 +489,8 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 		fmt.Printf("创建文件失败：%v\n", err)
 		return err
 	}
-	defer os.Remove(tempFile.Name())
-	defer tempFile.Close()
+	defer func() { _ = os.Remove(tempFile.Name()) }()
+	defer func() { _ = tempFile.Close() }()
 
 	var downloadWg, writerWg sync.WaitGroup
 	var failed int32

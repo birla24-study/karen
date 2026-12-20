@@ -35,7 +35,6 @@ const (
 	pendingTTL                   = 10 * time.Minute
 	defaultTelegramFormat        = "alac"
 	defaultTelegramDownloadMaxGB = 22
-	defaultTelegramTimeoutSecs   = 3600
 	// downloadPurgeInterval is how often the background routine wipes the local
 	// download cache folders. This is a hard time-based purge (separate from the
 	// size-threshold cleanupDownloadsIfNeeded) so the disk never creeps over time.
@@ -191,7 +190,6 @@ type downloadRequest struct {
 	format          string
 	transferMode    string
 	albumID         string
-	forceAtmos      bool
 	noCache         bool
 	fn              func(ctx context.Context) error
 	after           func()
@@ -443,14 +441,6 @@ func telegramDownloadMaxBytes() int64 {
 		gb = defaultTelegramDownloadMaxGB
 	}
 	return int64(gb) * 1024 * 1024 * 1024
-}
-
-func telegramRequestTimeout() time.Duration {
-	seconds := Config.TelegramRequestTimeoutSeconds
-	if seconds <= 0 {
-		seconds = defaultTelegramTimeoutSecs
-	}
-	return time.Duration(seconds) * time.Second
 }
 
 func (b *TelegramBot) sanitizeTelegramError(err error) error {
@@ -1439,39 +1429,6 @@ func (b *TelegramBot) handleCommand(chatID int64, userID int64, username string,
 	}
 }
 
-func (b *TelegramBot) handleSearch(chatID int64, userID int64, kind string, query string, replyToID int) {
-	query = strings.TrimSpace(query)
-	if query == "" {
-		_ = b.sendMessageWithReply(chatID, "Please provide a search query.", nil, replyToID)
-		return
-	}
-	kind = strings.ToLower(kind)
-	if kind != "song" && kind != "album" && kind != "artist" {
-		_ = b.sendMessageWithReply(chatID, "Search type must be song, album, or artist.", nil, replyToID)
-		return
-	}
-	offset := 0
-	items, hasNext, err := b.fetchSearchPage(kind, query, offset)
-	if err != nil {
-		if isAppleRateLimitErr(err) {
-			b.sendAppleRateLimitNotice(chatID, replyToID)
-			return
-		}
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Search failed: %v", err), nil, replyToID)
-		return
-	}
-	if len(items) == 0 {
-		_ = b.sendMessageWithReply(chatID, "No results found.", nil, replyToID)
-		return
-	}
-	message := apputils.FormatSearchResults(kind, query, items)
-	messageID, err := b.sendMessageWithReplyReturn(chatID, message, buildInlineKeyboard(len(items), offset > 0, hasNext), replyToID)
-	if err != nil {
-		return
-	}
-	b.setPending(chatID, userID, kind, query, offset, items, hasNext, replyToID, messageID, "")
-}
-
 func (b *TelegramBot) effectiveConfig() structs.ConfigSet {
 	cfg := Config
 	if b != nil && b.hasGlobalPrefs() {
@@ -1678,10 +1635,6 @@ func (b *TelegramBot) resolveFormat(chatID int64, forceFlac bool) string {
 	return b.getChatFormat(chatID)
 }
 
-func (b *TelegramBot) queueDownloadSong(chatID int64, songID string) {
-	b.queueDownloadSongWithReply(chatID, 0, songID, 0, false, false, false, false)
-}
-
 func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, userID int64, songID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if songID == "" {
 		_ = b.sendMessage(chatID, "Song ID is empty.", nil)
@@ -1744,10 +1697,6 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 	if !ok && inlineMessageID != "" {
 		_ = b.editInlineMessageText(inlineMessageID, "Download queue is full. Please try again later.")
 	}
-}
-
-func (b *TelegramBot) queueDownloadAlbum(chatID int64, albumID string) {
-	b.queueDownloadAlbumWithReply(chatID, 0, albumID, 0, false, false, false, false)
 }
 
 func (b *TelegramBot) queueDownloadAlbumWithReply(chatID int64, userID int64, albumID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
@@ -3351,7 +3300,7 @@ func (b *TelegramBot) sendAudioFile(ctx context.Context, chatID int64, filePath 
 	}
 	if info.Size() > b.maxFileBytes {
 		if format != telegramFormatFlac {
-			return fmt.Errorf("ALAC file exceeds the %dMB Telegram limit. Re-run /dl with -flac to compress it under the limit, or raise telegram-max-file-mb.", b.maxFileBytes/1024/1024)
+			return fmt.Errorf("ALAC file exceeds the %dMB Telegram limit; re-run /dl with -flac to compress it under the limit, or raise telegram-max-file-mb", b.maxFileBytes/1024/1024)
 		}
 		if status != nil {
 			status.Update("Compressing", 0, 0)
@@ -3362,9 +3311,9 @@ func (b *TelegramBot) sendAudioFile(ctx context.Context, chatID int64, filePath 
 		}
 		sendPath = compressedPath
 		compressed = true
-		cleanup = func() {
+		defer func() {
 			_ = os.Remove(compressedPath)
-		}
+		}()
 		info, err = os.Stat(sendPath)
 		if err != nil {
 			return err
@@ -4440,21 +4389,6 @@ func (s *DownloadStatus) rollingSpeedBytesPerSec() float64 {
 		return 0
 	}
 	return float64(db) / dt
-}
-
-func formatUploadMode(mode string) string {
-	switch mode {
-	case transferModeTelegramIndividual:
-		return "Telegram"
-	case transferModeMv:
-		return "Music video (Telegram)"
-	case transferModeMvGofile:
-		return "Music video (Gofile)"
-	case transferModeArt:
-		return "Artwork"
-	default:
-		return mode
-	}
 }
 
 func formatDuration(d time.Duration) string {
@@ -6581,9 +6515,10 @@ func buildSettingsKeyboard(current string) InlineKeyboardMarkup {
 	}
 	alacText := "ALAC"
 	flacText := "FLAC"
-	if current == telegramFormatAlac {
+	switch current {
+	case telegramFormatAlac:
 		alacText = "ALAC (current)"
-	} else if current == telegramFormatFlac {
+	case telegramFormatFlac:
 		flacText = "FLAC (current)"
 	}
 	return InlineKeyboardMarkup{
