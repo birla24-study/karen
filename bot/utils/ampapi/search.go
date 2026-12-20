@@ -14,9 +14,10 @@ type SearchResp struct {
 
 // SearchResults contains the different types of search results.
 type SearchResults struct {
-	Songs   *SongResults   `json:"songs,omitempty"`
-	Albums  *AlbumResults  `json:"albums,omitempty"`
-	Artists *ArtistResults `json:"artists,omitempty"`
+	Songs     *SongResults     `json:"songs,omitempty"`
+	Albums    *AlbumResults    `json:"albums,omitempty"`
+	Artists   *ArtistResults   `json:"artists,omitempty"`
+	Playlists *PlaylistResults `json:"playlists,omitempty"`
 }
 
 // SongResults contains a list of song search results.
@@ -55,6 +56,33 @@ type ArtistResults struct {
 			Name       string   `json:"name"`
 			GenreNames []string `json:"genreNames"`
 			URL        string   `json:"url"`
+		} `json:"attributes"`
+	} `json:"data"`
+}
+
+// PlaylistResults contains a list of playlist search results.
+type PlaylistResults struct {
+	Href string `json:"href"`
+	Next string `json:"next"`
+	Data []struct {
+		ID         string `json:"id"`
+		Type       string `json:"type"`
+		Href       string `json:"href"`
+		Attributes struct {
+			Artwork struct {
+				Width      int    `json:"width"`
+				Height     int    `json:"height"`
+				URL        string `json:"url"`
+				BgColor    string `json:"bgColor"`
+				TextColor1 string `json:"textColor1"`
+				TextColor2 string `json:"textColor2"`
+				TextColor3 string `json:"textColor3"`
+				TextColor4 string `json:"textColor4"`
+			} `json:"artwork"`
+			Name        string `json:"name"`
+			CuratorName string `json:"curatorName"`
+			URL         string `json:"url"`
+			IsChart     bool   `json:"isChart"`
 		} `json:"attributes"`
 	} `json:"data"`
 }

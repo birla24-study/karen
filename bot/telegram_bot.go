@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	apputils "main/utils"
 	"main/utils/ampapi"
@@ -99,7 +100,7 @@ type TelegramBot struct {
 	richUnavailable atomic.Bool
 
 	pendingMu sync.Mutex
-	pending   map[int64]*PendingSelection
+	pending   map[string]*PendingSelection
 
 	// artistSelMu guards pendingArtistSels, the open artist-scope selector prompts
 	// keyed by "chatID:messageID" (mirrors the /profile owner-tracked panels).
@@ -489,7 +490,7 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 		cacheChatID:     Config.TelegramCacheChatID,
 		searchLimit:     searchLimit,
 		maxFileBytes:    maxFileBytes,
-		pending:         make(map[int64]*PendingSelection),
+		pending:         make(map[string]*PendingSelection),
 		downloadQueue:   make(chan *downloadRequest, defaultQueueSize),
 		activeBoards:    make(map[string]*DownloadStatus),
 		chatBoards:      make(map[int64]*chatBoard),
@@ -1061,6 +1062,10 @@ func (b *TelegramBot) handleMessage(msg *Message) {
 		b.handleCommand(msg.Chat.ID, "dl", dlArgs, msg.MessageID)
 		return
 	}
+	// Plain-text search in private chats: respond with a "Search in:" picker.
+	if msg.Chat.Type == "private" && isPlainSearchQuery(text) {
+		b.promptSearchType(msg.Chat.ID, text, msg.MessageID)
+	}
 }
 
 func (b *TelegramBot) handleCallback(cb *CallbackQuery) {
@@ -1094,6 +1099,8 @@ func (b *TelegramBot) handleCallback(cb *CallbackQuery) {
 		alert = b.handleArtistScope(cb, strings.TrimPrefix(data, "artsel:"))
 	} else if strings.HasPrefix(data, "ask:") {
 		alert = b.handleAskCallback(cb, strings.TrimPrefix(data, "ask:"))
+	} else if strings.HasPrefix(data, "srch:") {
+		alert = b.handleSearchCallback(cb, strings.TrimPrefix(data, "srch:"))
 	}
 	if alert != "" {
 		_ = b.answerCallbackAlert(cb.ID, alert)
@@ -1401,6 +1408,13 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 			return
 		}
 		go b.handleCount(chatID, args[0], replyToID)
+	case "search":
+		query := strings.TrimSpace(strings.Join(args, " "))
+		if query == "" {
+			_ = b.sendMessageWithReply(chatID, "Usage: /search <song, artist, album, or playlist name>", nil, replyToID)
+			return
+		}
+		b.promptSearchType(chatID, query, replyToID)
 	case "purge":
 		b.adminPurge(chatID, replyToID)
 	case "sys":
@@ -1465,6 +1479,105 @@ func (b *TelegramBot) applyGlobalProfileDefaults(forceAAC, forceAtmos, forceFlac
 	return forceAAC, forceAtmos, forceFlac, forceAsk
 }
 
+func isPlainSearchQuery(text string) bool {
+	if text == "" || strings.HasPrefix(text, "/") {
+		return false
+	}
+	n := utf8.RuneCountInString(text)
+	if n < 2 || n > 200 {
+		return false
+	}
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") || isAppleMusicURL(text) {
+		return false
+	}
+	return true
+}
+
+func isValidSearchKind(kind string) bool {
+	switch kind {
+	case "song", "album", "artist", "playlist":
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *TelegramBot) promptSearchType(chatID int64, query string, replyToID int) {
+	text := fmt.Sprintf("Search %q in:", query)
+	messageID, err := b.sendMessageWithReplyReturn(chatID, text, searchTypeKeyboard(), replyToID)
+	if err != nil || messageID == 0 {
+		return
+	}
+	b.setPending(chatID, messageID, "", query, 0, nil, false, replyToID, "")
+}
+
+func (b *TelegramBot) handleSearchCallback(cb *CallbackQuery, rest string) string {
+	chatID := cb.Message.Chat.ID
+	messageID := cb.Message.MessageID
+
+	if rest == "nop" {
+		return ""
+	}
+
+	pending, ok := b.getPending(chatID, messageID)
+	if !ok {
+		_ = b.editMessageText(chatID, messageID, "Search expired. Send your query again.", nil)
+		return ""
+	}
+	if time.Since(pending.CreatedAt) > pendingTTL {
+		b.clearPending(chatID, messageID)
+		_ = b.editMessageText(chatID, messageID, "Search expired. Send your query again.", nil)
+		return ""
+	}
+
+	switch {
+	case rest == "cancel":
+		b.clearPending(chatID, messageID)
+		_ = b.editMessageText(chatID, messageID, "Search cancelled.", nil)
+		return ""
+	case rest == "back":
+		if pending.Query == "" {
+			return ""
+		}
+		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Search %q in:", pending.Query), searchTypeKeyboard())
+		b.setPending(chatID, messageID, "", pending.Query, 0, nil, false, pending.ReplyToMessageID, "")
+		return ""
+	case strings.HasPrefix(rest, "type:"):
+		kind := strings.TrimPrefix(rest, "type:")
+		if !isValidSearchKind(kind) || pending.Query == "" {
+			return ""
+		}
+		b.renderSearchPage(chatID, messageID, kind, pending.Query, 0, pending.ReplyToMessageID)
+		return ""
+	}
+	return ""
+}
+
+func (b *TelegramBot) renderSearchPage(chatID int64, messageID int, kind string, query string, offset int, replyToID int) {
+	items, hasNext, err := b.fetchSearchPage(kind, query, offset)
+	if err != nil {
+		msg := fmt.Sprintf("Search failed: %v", err)
+		if isAppleRateLimitErr(err) {
+			msg = appleRateLimitUserNotice
+		}
+		_ = b.editMessageText(chatID, messageID, msg, searchEmptyKeyboard())
+		return
+	}
+	if len(items) == 0 {
+		if offset == 0 {
+			_ = b.editMessageText(chatID, messageID, fmt.Sprintf("No %ss found for %q.", kind, query), searchEmptyKeyboard())
+			b.setPending(chatID, messageID, "", query, 0, nil, false, replyToID, "")
+		}
+		return
+	}
+	page := offset/b.searchLimit + 1
+	message := apputils.FormatSearchResultsPage(kind, query, page, items)
+	markup := buildSearchKeyboard(len(items), page, offset > 0, hasNext, true)
+	_ = b.editMessageText(chatID, messageID, message, markup)
+	b.setPending(chatID, messageID, kind, query, offset, items, hasNext, replyToID, "")
+}
+
 func (b *TelegramBot) fetchSearchPage(kind string, query string, offset int) ([]apputils.SearchResultItem, bool, error) {
 	apiType := kind + "s"
 	resp, err := ampapi.Search(Config.Storefront, query, apiType, b.searchLanguage(), b.appleToken, b.searchLimit, offset)
@@ -1477,17 +1590,14 @@ func (b *TelegramBot) fetchSearchPage(kind string, query string, offset int) ([]
 
 // handleSelection processes a numbered selection button.
 func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int) string {
-	pending, ok := b.getPending(chatID)
+	pending, ok := b.getPending(chatID, messageID)
 	if !ok {
-		_ = b.sendMessage(chatID, "No active selection. Start with /search_song or /search_album.", nil)
-		return ""
-	}
-	if pending.ResultsMessageID != 0 && messageID != pending.ResultsMessageID {
+		_ = b.sendMessage(chatID, "No active selection. Send a song, artist, album, or playlist name (or /search <query>) to search.", nil)
 		return ""
 	}
 	replyToID := pending.ReplyToMessageID
 	if time.Since(pending.CreatedAt) > pendingTTL {
-		b.clearPending(chatID)
+		b.clearPending(chatID, messageID)
 		_ = b.sendMessageWithReply(chatID, "Selection expired. Please search again.", nil, replyToID)
 		return ""
 	}
@@ -1512,10 +1622,17 @@ func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int) s
 			return ""
 		}
 		b.enqueueAlbumDownload(chatID, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false)
+	case "playlist":
+		forceAAC, forceAtmos, forceFlac, forceAsk := b.applyGlobalProfileDefaults(false, false, false, false)
+		if forceAsk {
+			go b.promptAskQuality(chatID, "playlist", Config.Storefront, selected.ID, replyToID, false)
+			return ""
+		}
+		b.enqueuePlaylistDownload(chatID, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false)
 	case "artist":
 		b.showArtistAlbums(chatID, selected.ID, selected.Name, replyToID)
 	default:
-		b.clearPending(chatID)
+		b.clearPending(chatID, messageID)
 	}
 	return ""
 }
@@ -1539,19 +1656,16 @@ func (b *TelegramBot) showArtistAlbums(chatID int64, artistID string, artistName
 		return
 	}
 	message := apputils.FormatArtistAlbums(artistName, albums)
-	messageID, err := b.sendMessageWithReplyReturn(chatID, message, buildInlineKeyboard(len(albums), false, hasNext), replyToID)
+	messageID, err := b.sendMessageWithReplyReturn(chatID, message, buildSearchKeyboard(len(albums), 1, false, hasNext, false), replyToID)
 	if err != nil {
 		return
 	}
-	b.setPending(chatID, "artist_album", artistID, 0, albums, hasNext, replyToID, messageID, artistName)
+	b.setPending(chatID, messageID, "artist_album", artistID, 0, albums, hasNext, replyToID, artistName)
 }
 
 func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int) string {
-	pending, ok := b.getPending(chatID)
+	pending, ok := b.getPending(chatID, messageID)
 	if !ok {
-		return ""
-	}
-	if pending.ResultsMessageID != messageID {
 		return ""
 	}
 	if pending.Query == "" {
@@ -1561,29 +1675,11 @@ func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int) string 
 	if newOffset < 0 {
 		return ""
 	}
-	var (
-		items   []apputils.SearchResultItem
-		hasNext bool
-		err     error
-		message string
-	)
 	switch pending.Kind {
-	case "song", "album", "artist":
-		items, hasNext, err = b.fetchSearchPage(pending.Kind, pending.Query, newOffset)
-		if err != nil {
-			msg := fmt.Sprintf("Search failed: %v", err)
-			if isAppleRateLimitErr(err) {
-				msg = appleRateLimitUserNotice
-			}
-			_ = b.editMessageText(chatID, messageID, msg, nil)
-			return ""
-		}
-		if len(items) == 0 {
-			return ""
-		}
-		message = apputils.FormatSearchResults(pending.Kind, pending.Query, items)
+	case "song", "album", "artist", "playlist":
+		b.renderSearchPage(chatID, messageID, pending.Kind, pending.Query, newOffset, pending.ReplyToMessageID)
 	case "artist_album":
-		items, hasNext, err = apputils.FetchArtistAlbums(Config.Storefront, pending.Query, b.appleToken, b.searchLimit, newOffset, b.searchLanguage())
+		items, hasNext, err := apputils.FetchArtistAlbums(Config.Storefront, pending.Query, b.appleToken, b.searchLimit, newOffset, b.searchLanguage())
 		if err != nil {
 			msg := fmt.Sprintf("Failed to load artist albums: %v", err)
 			if isAppleRateLimitErr(err) {
@@ -1595,12 +1691,11 @@ func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int) string 
 		if len(items) == 0 {
 			return ""
 		}
-		message = apputils.FormatArtistAlbums(pending.Title, items)
-	default:
-		return ""
+		page := newOffset/b.searchLimit + 1
+		message := apputils.FormatArtistAlbums(pending.Title, items)
+		_ = b.editMessageText(chatID, messageID, message, buildSearchKeyboard(len(items), page, newOffset > 0, hasNext, false))
+		b.setPending(chatID, messageID, pending.Kind, pending.Query, newOffset, items, hasNext, pending.ReplyToMessageID, pending.Title)
 	}
-	_ = b.editMessageText(chatID, messageID, message, buildInlineKeyboard(len(items), newOffset > 0, hasNext))
-	b.setPending(chatID, pending.Kind, pending.Query, newOffset, items, hasNext, pending.ReplyToMessageID, messageID, pending.Title)
 	return ""
 }
 
@@ -5596,33 +5691,39 @@ func (b *TelegramBot) apiURL(method string) string {
 	return fmt.Sprintf("%s/bot%s/%s", b.apiBase, b.token, method)
 }
 
-func (b *TelegramBot) setPending(chatID int64, kind string, query string, offset int, items []apputils.SearchResultItem, hasNext bool, replyToID int, resultsMessageID int, title string) {
+func (b *TelegramBot) setPending(chatID int64, messageID int, kind string, query string, offset int, items []apputils.SearchResultItem, hasNext bool, replyToID int, title string) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
-	b.pending[chatID] = &PendingSelection{
+	now := time.Now()
+	for k, v := range b.pending {
+		if now.Sub(v.CreatedAt) > pendingTTL {
+			delete(b.pending, k)
+		}
+	}
+	b.pending[profileKey(chatID, messageID)] = &PendingSelection{
 		Kind:             kind,
 		Query:            query,
 		Title:            title,
 		Offset:           offset,
 		HasNext:          hasNext,
 		Items:            items,
-		CreatedAt:        time.Now(),
+		CreatedAt:        now,
 		ReplyToMessageID: replyToID,
-		ResultsMessageID: resultsMessageID,
+		ResultsMessageID: messageID,
 	}
 }
 
-func (b *TelegramBot) getPending(chatID int64) (*PendingSelection, bool) {
+func (b *TelegramBot) getPending(chatID int64, messageID int) (*PendingSelection, bool) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
-	pending, ok := b.pending[chatID]
+	pending, ok := b.pending[profileKey(chatID, messageID)]
 	return pending, ok
 }
 
-func (b *TelegramBot) clearPending(chatID int64) {
+func (b *TelegramBot) clearPending(chatID int64, messageID int) {
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
-	delete(b.pending, chatID)
+	delete(b.pending, profileKey(chatID, messageID))
 }
 
 // parseCommand splits a "/cmd@bot args..." message. It returns the lowercased command,
@@ -5856,7 +5957,36 @@ func inlineSearchReplyMarkup(item apputils.SearchResultItem) *InlineKeyboardMark
 	}
 }
 
-func buildInlineKeyboard(count int, hasPrev bool, hasNext bool) InlineKeyboardMarkup {
+func searchTypeKeyboard() InlineKeyboardMarkup {
+	return InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{
+			{
+				{Text: "🎵 Songs", CallbackData: "srch:type:song", Style: "primary"},
+				{Text: "💿 Albums", CallbackData: "srch:type:album", Style: "primary"},
+			},
+			{
+				{Text: "🎤 Artists", CallbackData: "srch:type:artist", Style: "primary"},
+				{Text: "📃 Playlists", CallbackData: "srch:type:playlist", Style: "primary"},
+			},
+			{
+				{Text: "✕ Cancel", CallbackData: "srch:cancel", Style: "danger"},
+			},
+		},
+	}
+}
+
+func searchEmptyKeyboard() InlineKeyboardMarkup {
+	return InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{
+			{
+				{Text: "‹ Change type", CallbackData: "srch:back"},
+				{Text: "✕ Cancel", CallbackData: "srch:cancel", Style: "danger"},
+			},
+		},
+	}
+}
+
+func buildSearchKeyboard(count int, page int, hasPrev bool, hasNext bool, allowBack bool) InlineKeyboardMarkup {
 	rowSize := 4
 	rows := [][]InlineKeyboardButton{}
 	row := []InlineKeyboardButton{}
@@ -5873,21 +6003,35 @@ func buildInlineKeyboard(count int, hasPrev bool, hasNext bool) InlineKeyboardMa
 	if len(row) > 0 {
 		rows = append(rows, row)
 	}
-	navRow := []InlineKeyboardButton{}
-	if hasPrev {
+	if hasPrev || hasNext {
+		navRow := []InlineKeyboardButton{}
+		if hasPrev {
+			navRow = append(navRow, InlineKeyboardButton{
+				Text:         "‹ Prev",
+				CallbackData: "page:-1",
+			})
+		}
 		navRow = append(navRow, InlineKeyboardButton{
-			Text:         "Prev",
-			CallbackData: "page:-1",
+			Text:         fmt.Sprintf("Page %d", page),
+			CallbackData: "srch:nop",
 		})
-	}
-	if hasNext {
-		navRow = append(navRow, InlineKeyboardButton{
-			Text:         "Next",
-			CallbackData: "page:1",
-		})
-	}
-	if len(navRow) > 0 {
+		if hasNext {
+			navRow = append(navRow, InlineKeyboardButton{
+				Text:         "Next ›",
+				CallbackData: "page:1",
+			})
+		}
 		rows = append(rows, navRow)
+	}
+	if allowBack {
+		rows = append(rows, []InlineKeyboardButton{
+			{Text: "‹ Change type", CallbackData: "srch:back"},
+			{Text: "✕ Cancel", CallbackData: "srch:cancel", Style: "danger"},
+		})
+	} else {
+		rows = append(rows, []InlineKeyboardButton{
+			{Text: "✕ Close", CallbackData: "srch:cancel", Style: "danger"},
+		})
 	}
 	return InlineKeyboardMarkup{
 		InlineKeyboard: rows,
@@ -6355,6 +6499,7 @@ func helpRich(panel string) string {
 | Command | What it does |
 |:--------|:-------------|
 | ` + "`/dl <link> [flags]`" + ` | Download a song, album, MV, station, artist, or playlist |
+| ` + "`/search <query>`" + ` | Search Apple Music (or type a name directly in DM) |
 | ` + "`/check <link>`" + ` | Inspect a link: track count + metadata, or an artist breakdown |
 | ` + "`/status`" + ` · ` + "`/queue`" + ` | Show the active task and queue |
 | ` + "`/profile`" + ` | Set your saved rip preferences (all buttons) |
@@ -6420,6 +6565,7 @@ func helpPlain(panel string) string {
 		return strings.TrimSpace(`
 Commands:
 /dl <link> [flags]   download a song, album, MV, station, artist, or playlist
+/search <query>      search Apple Music (or type a name directly in DM)
 /check <link>        inspect a link: track count + metadata, or artist breakdown
 /status or /queue    show the active task and queue
 /profile             set your saved rip preferences (buttons)

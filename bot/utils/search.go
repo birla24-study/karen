@@ -411,14 +411,38 @@ func BuildSearchItems(kind string, resp *ampapi.SearchResp) ([]SearchResultItem,
 			})
 		}
 		hasNext = resp.Results.Artists.Next != ""
+	case "playlist":
+		if resp.Results.Playlists == nil {
+			return items, false
+		}
+		for _, item := range resp.Results.Playlists.Data {
+			items = append(items, SearchResultItem{
+				Type:       "Playlist",
+				Name:       item.Attributes.Name,
+				Detail:     item.Attributes.CuratorName,
+				URL:        item.Attributes.URL,
+				ID:         item.ID,
+				ArtworkURL: item.Attributes.Artwork.URL,
+			})
+		}
+		hasNext = resp.Results.Playlists.Next != ""
 	}
 	return items, hasNext
 }
 
 // FormatSearchResults creates a Telegram-friendly list of results.
 func FormatSearchResults(kind, query string, items []SearchResultItem) string {
+	return FormatSearchResultsPage(kind, query, 1, items)
+}
+
+// FormatSearchResultsPage creates a Telegram-friendly list of results with page info.
+func FormatSearchResultsPage(kind, query string, page int, items []SearchResultItem) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Search %s: %s\n", kind, query)
+	if page > 1 {
+		fmt.Fprintf(&b, "Search %s: %s (Page %d)\n", kind, query, page)
+	} else {
+		fmt.Fprintf(&b, "Search %s: %s\n", kind, query)
+	}
 	for i, item := range items {
 		fmt.Fprintf(&b, "%d. %s\n", i+1, formatSearchItem(item))
 	}
