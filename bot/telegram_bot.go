@@ -1062,8 +1062,8 @@ func (b *TelegramBot) handleMessage(msg *Message) {
 		b.handleCommand(msg.Chat.ID, "dl", dlArgs, msg.MessageID)
 		return
 	}
-	// Plain-text search in private chats: respond with a "Search in:" picker.
-	if msg.Chat.Type == "private" && isPlainSearchQuery(text) {
+	// Anything else (not a command and not an Apple Music URL) is treated as a search keyword.
+	if isPlainSearchQuery(text) {
 		b.promptSearchType(msg.Chat.ID, text, msg.MessageID)
 	}
 }
@@ -1483,15 +1483,7 @@ func isPlainSearchQuery(text string) bool {
 	if text == "" || strings.HasPrefix(text, "/") {
 		return false
 	}
-	n := utf8.RuneCountInString(text)
-	if n < 2 || n > 200 {
-		return false
-	}
-	lower := strings.ToLower(text)
-	if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") || isAppleMusicURL(text) {
-		return false
-	}
-	return true
+	return utf8.RuneCountInString(text) <= 200
 }
 
 func isValidSearchKind(kind string) bool {
