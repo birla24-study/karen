@@ -143,6 +143,8 @@ func panelForToggle(field string) string {
 		return "artwork"
 	case "apple_master":
 		return "audio"
+	case "artist_dry_run", "artist_skip_deluxe":
+		return "discography"
 	}
 	return "root"
 }
@@ -186,6 +188,10 @@ func applyProfileToggle(p *UserPrefs, field string) {
 		p.AnimatedArt = togglePtr(p.AnimatedArt)
 	case "apple_master":
 		p.AppleMaster = togglePtr(p.AppleMaster)
+	case "artist_dry_run":
+		p.ArtistDryRun = togglePtr(p.ArtistDryRun)
+	case "artist_skip_deluxe":
+		p.ArtistSkipDeluxe = togglePtr(p.ArtistSkipDeluxe)
 	}
 }
 
@@ -230,6 +236,9 @@ func (b *TelegramBot) renderProfile(panel string, p UserPrefs) (rich, plain stri
 		return rb.String(), pb.String()
 	case "delivery":
 		writeProfilePanelHeader(&rb, &pb, "📤 Delivery", deliverySummaryRows(p))
+		return rb.String(), pb.String()
+	case "discography":
+		writeProfilePanelHeader(&rb, &pb, "🎼 Discography", discographySummaryRows(p))
 		return rb.String(), pb.String()
 	default: // root
 		rb.WriteString("# ⚙︎ Global rip profile\n")
@@ -309,6 +318,7 @@ func profileGroups(p UserPrefs) []profileGroup {
 		{"🎤", join(lyricsSummaryRows(p))},
 		{"🖼", join(artworkSummaryRows(p))},
 		{"📤", join(deliverySummaryRows(p))},
+		{"🎼", join(discographySummaryRows(p))},
 	}
 }
 
@@ -344,6 +354,13 @@ func deliverySummaryRows(p UserPrefs) [][2]string {
 	return [][2]string{
 		{"Catalog language", choiceLabel(pfLanguageChoices, p.Language)},
 		{"MV resolution", mvLabel(p.MVMax)},
+	}
+}
+
+func discographySummaryRows(p UserPrefs) [][2]string {
+	return [][2]string{
+		{"Dry run", boolLabel(p.ArtistDryRun)},
+		{"Skip deluxe", boolLabel(p.ArtistSkipDeluxe)},
 	}
 }
 
@@ -424,6 +441,12 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 			choiceRows("mv_max", pfMVChoices, strconv.Itoa(p.MVMax)),
 			backRow(),
 		)}
+	case "discography":
+		return InlineKeyboardMarkup{InlineKeyboard: concatRows(
+			toggleRow("artist_dry_run", "Dry run", p.ArtistDryRun),
+			toggleRow("artist_skip_deluxe", "Skip deluxe", p.ArtistSkipDeluxe),
+			backRow(),
+		)}
 	default: // root
 		return InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 			{
@@ -433,6 +456,9 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 			{
 				{Text: "🖼 Artwork", CallbackData: "pf:nav:artwork", Style: "primary"},
 				{Text: "📤 Delivery", CallbackData: "pf:nav:delivery", Style: "primary"},
+			},
+			{
+				{Text: "🎼 Discography", CallbackData: "pf:nav:discography", Style: "primary"},
 			},
 			{
 				{Text: "↺ Reset", CallbackData: "pf:reset", Style: "danger"},

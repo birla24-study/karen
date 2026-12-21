@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,9 +44,11 @@ type UserPrefs struct {
 	CoverFormat    string `json:"cover_format"`    // "" | jpg | png | original
 	CoverSize      string `json:"cover_size"`      // "" | e.g. 1000x1000 | 3000x3000
 	Language       string `json:"language"`        // "" | metadata/lyric locale (e.g. ja, en)
-	MVMax          int    `json:"mv_max"`          // 0=inherit | 360|480|720|1080|2160 (max cap)
-	SilentDelivery *bool  `json:"silent_delivery"` // disable_notification on sends
-	UpdatedAtUnix  int64  `json:"updated_at_unix"`
+	MVMax            int    `json:"mv_max"`                       // 0=inherit | 360|480|720|1080|2160 (max cap)
+	SilentDelivery   *bool  `json:"silent_delivery"`              // disable_notification on sends
+	ArtistDryRun     *bool  `json:"artist_dry_run,omitempty"`     // send dummy track lists instead of ripping
+	ArtistSkipDeluxe *bool  `json:"artist_skip_deluxe,omitempty"` // skip deluxe/alternate editions when original exists
+	UpdatedAtUnix    int64  `json:"updated_at_unix"`
 }
 
 // telegramStateFile persists the single global /profile. UserPrefs is kept only
@@ -305,6 +308,65 @@ func sortAndDedupeArtistReleases(items []ampapi.ArtistSectionItem) []ampapi.Arti
 	return out
 }
 
+// artistEditionSuffixRe matches trailing edition qualifiers on Apple Music
+// release titles such as "(Deluxe)", "[Expanded Edition]", or " - Special Edition".
+var artistEditionSuffixRe = regexp.MustCompile(`(?i)\s*(?:\([^)]*\b(?:deluxe|expanded|special|collector'?s?|bonus\s+tracks?|anniversary|tour\s+edition|international|platinum|diamond|complete\s+(?:edition|collection)|limited\s+edition|exclusive\s+edition|reissue|extended\s+(?:edition|version)|remaster(?:ed)?)\b[^)]*\)|\[[^\]]*\b(?:deluxe|expanded|special|collector'?s?|bonus\s+tracks?|anniversary|tour\s+edition|international|platinum|diamond|complete\s+(?:edition|collection)|limited\s+edition|exclusive\s+edition|reissue|extended\s+(?:edition|version)|remaster(?:ed)?)\b[^\]]*\]|\s+-\s+(?:super\s+)?(?:deluxe|expanded|special|collector'?s?|anniversary|tour|international|platinum|diamond|complete|limited|exclusive|extended|remaster(?:ed)?)\b.*)$`)
+
+// splitReleaseEdition strips any trailing deluxe/alternate edition qualifier
+// and reports whether one was found.
+func splitReleaseEdition(name string) (base string, isVariant bool) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", false
+	}
+	stripped := strings.TrimSpace(artistEditionSuffixRe.ReplaceAllString(trimmed, ""))
+	if stripped == "" || stripped == trimmed {
+		return trimmed, false
+	}
+	// Strip repeatedly in case a title stacks suffixes like "(Remastered) (Deluxe Edition)".
+	for {
+		next := strings.TrimSpace(artistEditionSuffixRe.ReplaceAllString(stripped, ""))
+		if next == "" || next == stripped {
+			break
+		}
+		stripped = next
+	}
+	return stripped, true
+}
+
+// filterSkipDeluxeReleases drops deluxe and other alternate edition releases
+// whenever an original (non-variant) release with the same base title exists.
+// Input should already be sorted chronologically (oldest first) so that if no
+// un-suffixed original exists, the earliest edition is kept.
+func filterSkipDeluxeReleases(items []ampapi.ArtistSectionItem) (filtered []ampapi.ArtistSectionItem, skipped int) {
+	hasOriginal := make(map[string]bool, len(items))
+	for _, it := range items {
+		base, isVariant := splitReleaseEdition(it.Name)
+		key := strings.ToLower(base)
+		if key != "" && !isVariant {
+			hasOriginal[key] = true
+		}
+	}
+	keptVariant := make(map[string]bool, len(items))
+	out := make([]ampapi.ArtistSectionItem, 0, len(items))
+	for _, it := range items {
+		base, isVariant := splitReleaseEdition(it.Name)
+		key := strings.ToLower(base)
+		if !isVariant || key == "" {
+			out = append(out, it)
+			continue
+		}
+		if hasOriginal[key] || keptVariant[key] {
+			skipped++
+			continue
+		}
+		// No un-suffixed original exists in the catalog; keep the earliest variant.
+		keptVariant[key] = true
+		out = append(out, it)
+	}
+	return out, skipped
+}
+
 // runArtistRipScoped enumerates one section of an artist's catalog and enqueues
 // it for 1-by-1 Telegram delivery. Music videos are queued per item.
 // Blocks on network — call in a goroutine from the update loop.
@@ -338,9 +400,20 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 	}
 
 	items = sortAndDedupeArtistReleases(items)
+	prefs := b.getGlobalPrefs()
+	if !dryRun && prefs.ArtistDryRun != nil && *prefs.ArtistDryRun {
+		dryRun = true
+	}
+	skippedDeluxe := 0
+	if prefs.ArtistSkipDeluxe != nil && *prefs.ArtistSkipDeluxe {
+		items, skippedDeluxe = filterSkipDeluxeReleases(items)
+	}
 	label := scope.label
 	if artistName := strings.TrimSpace(ampapi.GetArtistName(storefront, artistID, lang, b.appleToken)); artistName != "" {
 		label = fmt.Sprintf("%s — %s", artistName, scope.label)
+	}
+	if skippedDeluxe > 0 {
+		label = fmt.Sprintf("%s (skipped %d deluxe/alt)", label, skippedDeluxe)
 	}
 
 	if dryRun {
