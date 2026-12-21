@@ -860,12 +860,15 @@ func (c countCard) render() (rich, plain string) {
 	return rb.String(), strings.TrimRight(pb.String(), "\n")
 }
 
-// probeCardQuality reads exact per-track audio quality from EVERY track's HLS
-// manifest (no cap — Go handles the fan-out) and fills the card's preciseQuality +
-// qualityReports. Bounded-concurrency network work; runs silently (the result folds
-// into the single /check card, so no interim progress message).
+// probeCardQuality reads exact per-track audio quality for up to countTracklistCap
+// rendered tracks from each track's HLS manifest and fills the card's
+// preciseQuality + qualityReports. Bounded-concurrency network work; runs silently
+// (the result folds into the single /check card, so no interim progress message).
 func (b *TelegramBot) probeCardQuality(chatID int64, card *countCard, replyToID int) {
 	shown := card.tracks
+	if len(shown) > countTracklistCap {
+		shown = shown[:countTracklistCap]
+	}
 	urls := make([]string, len(shown))
 	withURL := 0
 	for i, t := range shown {

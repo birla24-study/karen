@@ -492,9 +492,9 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 			for j := range samples {
 				samples[j].Data = decrypted[j]
 				totalDecrypted += int64(len(decrypted[j]))
-				if progress != nil {
-					progress("Decrypting", totalDecrypted, totalBytes)
-				}
+			}
+			if progress != nil {
+				progress("Decrypting", totalDecrypted, totalBytes)
 			}
 			allTracks = append(allTracks, trackSamples{traf.Tfhd.TrackID, samples})
 		}

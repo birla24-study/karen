@@ -51,7 +51,13 @@ type RipState struct {
 	Counter structs.Counter
 
 	okDictMu sync.Mutex
-	okDict   map[string][]int
+	okDict   map[string]map[int]struct{}
+
+	coverCacheMu sync.Mutex
+	coverCache   map[string][]byte
+
+	probeCacheMu sync.Mutex
+	probeCache   map[string]probedAudioSpec
 
 	pathsMu sync.Mutex
 	paths   []string
@@ -107,11 +113,19 @@ type RipState struct {
 	releasesDone    atomic.Int64
 }
 
+type probedAudioSpec struct {
+	codec      string
+	sampleRate int
+	bitDepth   int
+}
+
 func newRipState() *RipState {
 	return &RipState{
-		okDict: make(map[string][]int),
-		meta:   make(map[string]AudioMeta),
-		held:   make(map[string]int),
+		okDict:     make(map[string]map[int]struct{}),
+		meta:       make(map[string]AudioMeta),
+		held:       make(map[string]int),
+		coverCache: make(map[string][]byte),
+		probeCache: make(map[string]probedAudioSpec),
 	}
 }
 
@@ -624,7 +638,12 @@ func (rs *RipState) markDone(preID string, taskNum int) {
 		return
 	}
 	rs.okDictMu.Lock()
-	rs.okDict[preID] = append(rs.okDict[preID], taskNum)
+	set := rs.okDict[preID]
+	if set == nil {
+		set = make(map[int]struct{})
+		rs.okDict[preID] = set
+	}
+	set[taskNum] = struct{}{}
 	rs.okDictMu.Unlock()
 }
 
@@ -633,8 +652,71 @@ func (rs *RipState) isDone(preID string, taskNum int) bool {
 		return false
 	}
 	rs.okDictMu.Lock()
-	defer rs.okDictMu.Unlock()
-	return isInArray(rs.okDict[preID], taskNum)
+	_, ok := rs.okDict[preID][taskNum]
+	rs.okDictMu.Unlock()
+	return ok
+}
+
+func (rs *RipState) readCoverCached(path string) ([]byte, error) {
+	if path == "" {
+		return nil, os.ErrNotExist
+	}
+	if rs == nil {
+		return os.ReadFile(path)
+	}
+	rs.coverCacheMu.Lock()
+	if data, ok := rs.coverCache[path]; ok {
+		rs.coverCacheMu.Unlock()
+		return data, nil
+	}
+	rs.coverCacheMu.Unlock()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	rs.coverCacheMu.Lock()
+	if rs.coverCache == nil {
+		rs.coverCache = make(map[string][]byte)
+	}
+	rs.coverCache[path] = data
+	rs.coverCacheMu.Unlock()
+	return data, nil
+}
+
+func (rs *RipState) getProbedSpec(path string) (string, int, int, bool) {
+	if rs == nil || path == "" {
+		return "", 0, 0, false
+	}
+	rs.probeCacheMu.Lock()
+	spec, ok := rs.probeCache[path]
+	rs.probeCacheMu.Unlock()
+	return spec.codec, spec.sampleRate, spec.bitDepth, ok
+}
+
+func (rs *RipState) setProbedSpec(path, codec string, sampleRate, bitDepth int) {
+	if rs == nil || path == "" || codec == "" {
+		return
+	}
+	rs.probeCacheMu.Lock()
+	if rs.probeCache == nil {
+		rs.probeCache = make(map[string]probedAudioSpec)
+	}
+	rs.probeCache[path] = probedAudioSpec{
+		codec:      codec,
+		sampleRate: sampleRate,
+		bitDepth:   bitDepth,
+	}
+	rs.probeCacheMu.Unlock()
+}
+
+func (rs *RipState) invalidateProbedSpec(path string) {
+	if rs == nil || path == "" {
+		return
+	}
+	rs.probeCacheMu.Lock()
+	delete(rs.probeCache, path)
+	rs.probeCacheMu.Unlock()
 }
 
 // A staged file may need ripping again if its dump message disappears after

@@ -116,37 +116,7 @@ func loadConfig() error {
 // for the #karenidx caption + catalog tier — unlike the requested codec, it reflects
 // fallbacks (lossless→AAC, Widevine AAC) and -atmos degradation. Returns "" on any
 // error (ffprobe missing, unreadable file), so callers keep the requested format.
-func probeAudioFormat(ctx context.Context, path string) string {
-	if path == "" {
-		return ""
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	// Hard cap: ffprobe on a local file returns in well under a second, but this runs
-	// in EVERY track's completion path on the hours-long rip context. An unbounded
-	// call that ever stalls would wedge that track — and a wedged track blocks the
-	// per-release drain + the 20 GB mid-rip flush, stalling the whole batch rip
-	// (observed: artist rips stuck at N-1/N and ballooning past the flush threshold).
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ffprobe",
-		"-v", "error",
-		"-select_streams", "a:0",
-		"-show_entries", "stream=codec_name,channels",
-		"-of", "default=nw=1",
-		path,
-	).Output()
-	if err != nil {
-		return ""
-	}
-	var codec string
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "codec_name=") {
-			codec = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "codec_name=")))
-		}
-	}
+func canonicalAudioFormat(codec string) string {
 	switch {
 	case codec == "alac":
 		return "alac"
@@ -160,8 +130,25 @@ func probeAudioFormat(ctx context.Context, path string) string {
 	return ""
 }
 
+func formatProbedQuality(codec string, sampleRate, bitDepth int) string {
+	switch canonicalAudioFormat(codec) {
+	case "alac", "flac":
+		if bitDepth > 0 && sampleRate > 0 {
+			return fmt.Sprintf("%dB-%gkHz", bitDepth, float64(sampleRate)/1000)
+		}
+	case "aac":
+		return "256Kbps"
+	}
+	return ""
+}
+
+func probeAudioFormat(ctx context.Context, path string) string {
+	codec, _, _ := probeAudioSpec(ctx, path)
+	return canonicalAudioFormat(codec)
+}
+
 // probeAudioSpec reads codec_name, sample_rate, and bit depth of the primary audio
-// stream via ffprobe. Returns ("", 0, 0) on error.
+// stream via ffprobe (cached per RipState path). Returns ("", 0, 0) on error.
 func probeAudioSpec(ctx context.Context, path string) (string, int, int) {
 	if path == "" {
 		return "", 0, 0
@@ -169,6 +156,14 @@ func probeAudioSpec(ctx context.Context, path string) (string, int, int) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	rs := ripStateFrom(ctx)
+	if codec, sr, bd, ok := rs.getProbedSpec(path); ok {
+		return codec, sr, bd
+	}
+	// Hard cap: ffprobe on a local file returns in well under a second, but this runs
+	// in EVERY track's completion path on the hours-long rip context. An unbounded
+	// call that ever stalls would wedge that track — and a wedged track blocks the
+	// per-release drain + the 20 GB mid-rip flush, stalling the whole batch rip.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "ffprobe",
@@ -209,6 +204,7 @@ func probeAudioSpec(ctx context.Context, path string) (string, int, int) {
 			bitDepth = 24 // ALAC/FLAC 24-bit is commonly decoded into s32p/s32
 		}
 	}
+	rs.setProbedSpec(path, codec, sampleRate, bitDepth)
 	return codec, sampleRate, bitDepth
 }
 
@@ -451,9 +447,22 @@ func fileExists(path string) (bool, error) {
 	return false, err
 }
 
+var (
+	albumURLRe           = regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music|classical\.music)\.apple\.com\/(\w{2})(?:\/album|\/album\/.+))\/(?:id)?(\d[^\D]+)(?:$|\?)`)
+	mvURLRe              = regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music)\.apple\.com\/(\w{2})(?:\/music-video|\/music-video\/.+))\/(?:id)?(\d[^\D]+)(?:$|\?)`)
+	songURLRe            = regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music|classical\.music)\.apple\.com\/(\w{2})(?:\/song|\/song\/.+))\/(?:id)?(\d[^\D]+)(?:$|\?)`)
+	playlistURLRe        = regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music|classical\.music)\.apple\.com\/(\w{2})(?:\/playlist|\/playlist\/.+))\/(?:id)?(pl\.[\w-]+)(?:$|\?)`)
+	stationURLRe         = regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music)\.apple\.com\/(\w{2})(?:\/station|\/station\/.+))\/(?:id)?(ra\.[\w-]+)(?:$|\?)`)
+	artistURLRe          = regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music|classical\.music)\.apple\.com\/(\w{2})(?:\/artist|\/artist\/.+))\/(?:id)?(\d[^\D]+)(?:$|\?|\/)`)
+	artistSectionRe      = regexp.MustCompile(`(?:beta\.music|music|classical\.music)\.apple\.com\/\w{2}\/artist\/[^\/]+\/(?:id)?\d[^\D]*\/([a-z-]+)(?:$|\?)`)
+	appleMusicURLMatchRe = regexp.MustCompile(`https://(?:beta\.)?music\.apple\.com/[a-z]{2}/(?:album|song|playlist|station|music-video|artist)/[^"'<>\s?]+(?:\?[^"'<>\s]*)?`)
+	extractAudioGroupRe  = regexp.MustCompile(`_gr(\d+)_`)
+	extractMediaAACRe    = regexp.MustCompile(`audio-stereo-\d+`)
+	extractVideoDimRe    = regexp.MustCompile(`_(\d+)x(\d+)`)
+)
+
 func checkUrl(url string) (string, string) {
-	pat := regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music|classical\.music)\.apple\.com\/(\w{2})(?:\/album|\/album\/.+))\/(?:id)?(\d[^\D]+)(?:$|\?)`)
-	matches := pat.FindAllStringSubmatch(url, -1)
+	matches := albumURLRe.FindAllStringSubmatch(url, -1)
 
 	if matches == nil {
 		return "", ""
@@ -462,8 +471,7 @@ func checkUrl(url string) (string, string) {
 	}
 }
 func checkUrlMv(url string) (string, string) {
-	pat := regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music)\.apple\.com\/(\w{2})(?:\/music-video|\/music-video\/.+))\/(?:id)?(\d[^\D]+)(?:$|\?)`)
-	matches := pat.FindAllStringSubmatch(url, -1)
+	matches := mvURLRe.FindAllStringSubmatch(url, -1)
 
 	if matches == nil {
 		return "", ""
@@ -472,8 +480,7 @@ func checkUrlMv(url string) (string, string) {
 	}
 }
 func checkUrlSong(url string) (string, string) {
-	pat := regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music|classical\.music)\.apple\.com\/(\w{2})(?:\/song|\/song\/.+))\/(?:id)?(\d[^\D]+)(?:$|\?)`)
-	matches := pat.FindAllStringSubmatch(url, -1)
+	matches := songURLRe.FindAllStringSubmatch(url, -1)
 
 	if matches == nil {
 		return "", ""
@@ -482,8 +489,7 @@ func checkUrlSong(url string) (string, string) {
 	}
 }
 func checkUrlPlaylist(url string) (string, string) {
-	pat := regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music|classical\.music)\.apple\.com\/(\w{2})(?:\/playlist|\/playlist\/.+))\/(?:id)?(pl\.[\w-]+)(?:$|\?)`)
-	matches := pat.FindAllStringSubmatch(url, -1)
+	matches := playlistURLRe.FindAllStringSubmatch(url, -1)
 
 	if matches == nil {
 		return "", ""
@@ -493,8 +499,7 @@ func checkUrlPlaylist(url string) (string, string) {
 }
 
 func checkUrlStation(url string) (string, string) {
-	pat := regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music)\.apple\.com\/(\w{2})(?:\/station|\/station\/.+))\/(?:id)?(ra\.[\w-]+)(?:$|\?)`)
-	matches := pat.FindAllStringSubmatch(url, -1)
+	matches := stationURLRe.FindAllStringSubmatch(url, -1)
 
 	if matches == nil {
 		return "", ""
@@ -506,8 +511,7 @@ func checkUrlStation(url string) (string, string) {
 func checkUrlArtist(url string) (string, string) {
 	// Trailing anchor allows a section suffix (…/<id>/full-albums) to still match
 	// and return (storefront, id); the section itself is read by artistURLSection.
-	pat := regexp.MustCompile(`^(?:https:\/\/(?:beta\.music|music|classical\.music)\.apple\.com\/(\w{2})(?:\/artist|\/artist\/.+))\/(?:id)?(\d[^\D]+)(?:$|\?|\/)`)
-	matches := pat.FindAllStringSubmatch(url, -1)
+	matches := artistURLRe.FindAllStringSubmatch(url, -1)
 
 	if matches == nil {
 		return "", ""
@@ -521,14 +525,17 @@ func checkUrlArtist(url string) (string, string) {
 // link. The web routes use these words; the API path mapping lives in the bot
 // package (artistSectionPath).
 func artistURLSection(link string) string {
-	pat := regexp.MustCompile(`(?:beta\.music|music|classical\.music)\.apple\.com\/\w{2}\/artist\/[^\/]+\/(?:id)?\d[^\D]*\/([a-z-]+)(?:$|\?)`)
-	m := pat.FindStringSubmatch(link)
+	m := artistSectionRe.FindStringSubmatch(link)
 	if m == nil {
 		return ""
 	}
 	return m[1]
 }
-var mainHTTPClient = &http.Client{Timeout: 30 * time.Second}
+var (
+	mainHTTPClient  = &http.Client{Timeout: 30 * time.Second}
+	coverHTTPClient = &http.Client{Timeout: 45 * time.Second}
+	mvHTTPClient    = &http.Client{Timeout: 15 * time.Second}
+)
 
 func httpGetWithTimeout(ctx context.Context, rawURL string) (*http.Response, error) {
 	if ctx == nil {
@@ -573,8 +580,7 @@ func resolveAppleMusicURL(rawURL string) string {
 	if err != nil {
 		return rawURL
 	}
-	pat := regexp.MustCompile(`https://(?:beta\.)?music\.apple\.com/[a-z]{2}/(?:album|song|playlist|station|music-video|artist)/[^"'<>\s?]+(?:\?[^"'<>\s]*)?`)
-	if match := pat.Find(body); match != nil {
+	if match := appleMusicURLMatchRe.Find(body); match != nil {
 		return string(match)
 	}
 	return rawURL
@@ -813,9 +819,7 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 	{
 		u := rawURL
 		if coverFormat == "png" && strings.Contains(u, ".jpg") {
-			re := regexp.MustCompile(`\{w\}x\{h\}`)
-			parts := re.Split(u, 2)
-			if len(parts) == 2 {
+			if parts := strings.SplitN(u, "{w}x{h}", 2); len(parts) == 2 {
 				u = parts[0] + "{w}x{h}" + strings.Replace(parts[1], ".jpg", ".png", 1)
 			}
 		}
@@ -829,7 +833,6 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 		candidates = append(candidates, u)
 	}
 
-	client := &http.Client{Timeout: 45 * time.Second}
 	var resp *http.Response
 	var lastErr error
 	for _, targetURL := range candidates {
@@ -839,7 +842,7 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 			continue
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-		r, err := client.Do(req)
+		r, err := coverHTTPClient.Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -1238,6 +1241,215 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		track.Codec = "AAC"
 	}
 
+	stringsToJoin := []string{}
+	if track.Resp.Attributes.IsAppleDigitalMaster {
+		if cfg.AppleMasterChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.AppleMasterChoice)
+		}
+	}
+	if track.Resp.Attributes.ContentRating == "explicit" {
+		if cfg.ExplicitChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.ExplicitChoice)
+		}
+	}
+	if track.Resp.Attributes.ContentRating == "clean" {
+		if cfg.CleanChoice != "" {
+			stringsToJoin = append(stringsToJoin, cfg.CleanChoice)
+		}
+	}
+	Tag_string := strings.Join(stringsToJoin, " ")
+
+	lrcExt := cfg.LrcFormat
+	if lrcExt == "" || lrcExt == "ttml" {
+		lrcExt = "lrc"
+	}
+	conversionEnabled := cfg.ConvertAfterDownload &&
+		cfg.ConvertFormat != "" &&
+		strings.ToLower(cfg.ConvertFormat) != "copy"
+	considerConverted := conversionEnabled && !cfg.ConvertKeepOriginal
+
+	buildTrackPaths := func(quality string) (songName, filename, trackPath, lrcFilename, convertedPath string) {
+		songName = strings.NewReplacer(
+			"{SongId}", track.ID,
+			"{SongNumer}", fmt.Sprintf("%02d", track.TaskNum),
+			"{SongName}", LimitString(track.Resp.Attributes.Name),
+			"{ArtistName}", LimitString(track.Resp.Attributes.ArtistName),
+			"{DiscNumber}", fmt.Sprintf("%0d", track.Resp.Attributes.DiscNumber),
+			"{TrackNumber}", fmt.Sprintf("%0d", track.Resp.Attributes.TrackNumber),
+			"{Quality}", quality,
+			"{Tag}", Tag_string,
+			"{Codec}", track.Codec,
+		).Replace(cfg.SongFileFormat)
+		sanitized := forbiddenNames.ReplaceAllString(songName, "_")
+		filename = fmt.Sprintf("%s.m4a", sanitized)
+		trackPath = filepath.Join(track.SaveDir, filename)
+		lrcFilename = fmt.Sprintf("%s.%s", sanitized, lrcExt)
+		if conversionEnabled {
+			convertedPath = strings.TrimSuffix(trackPath, filepath.Ext(trackPath)) + "." + strings.ToLower(cfg.ConvertFormat)
+		}
+		return songName, filename, trackPath, lrcFilename, convertedPath
+	}
+
+	track.LyricsSync = "none"
+	fetchLyrics := func(lrcFilename string) string {
+		if !(cfg.EmbedLrc || cfg.SaveLrcFile) {
+			return ""
+		}
+		lrcReq := lyrics.Request{
+			Title:       track.Resp.Attributes.Name,
+			Artist:      track.Resp.Attributes.ArtistName,
+			Album:       track.Resp.Attributes.AlbumName,
+			DurationSec: track.Resp.Attributes.DurationInMillis / 1000,
+			ISRC:        track.Resp.Attributes.Isrc,
+			Provider:    cfg.LyricsProvider,
+		}
+		lyrRes, err := lyrics.Fetch(ctx, lrcReq)
+		if err != nil {
+			fmt.Printf("[lyrics] Failed to fetch lyrics for %s - %s: %v\n", track.Resp.Attributes.ArtistName, track.Resp.Attributes.Name, err)
+			return ""
+		}
+		if lyrRes == nil {
+			return ""
+		}
+		if lyrRes.LRC != "" {
+			fmt.Printf("[lyrics] Retrieved %s-synced lyrics from %s for: %s - %s\n", lyrRes.SyncType, lyrRes.Provider, track.Resp.Attributes.ArtistName, track.Resp.Attributes.Name)
+			track.LyricsSync = lyrRes.SyncType
+			lrcStr := lyrRes.LRC
+			// "static" profile mode: fetch the timed lyrics, then strip the
+			// per-line "[mm:ss.xx]" timestamps so the saved .lrc is plain text.
+			if rs.lyricStripTimestamps() {
+				lrcStr = stripLrcTimestamps(lrcStr)
+			}
+			if cfg.SaveLrcFile {
+				if werr := writeLyrics(track.SaveDir, lrcFilename, lrcStr); werr != nil {
+					fmt.Printf("Failed to write lyrics: %v\n", werr)
+				}
+			}
+			if cfg.EmbedLrc {
+				return lrcStr
+			}
+		} else if lyrRes.Instrumental {
+			fmt.Printf("[lyrics] Track is instrumental: %s - %s\n", track.Resp.Attributes.ArtistName, track.Resp.Attributes.Name)
+		}
+		return ""
+	}
+
+	tryUseCached := func(songName, filename, trackPath, lrcFilename, convertedPath string) (bool, bool, trackOutcome) {
+		existsOriginal, err := fileExists(trackPath)
+		if err != nil {
+			fmt.Println("Failed to check if track exists.")
+		}
+		if existsOriginal && !rs.noCache() && !existingFileMatchesTarget(ctx, trackPath, rs, cfg, track.Codec) {
+			if !isInUse(trackPath) {
+				fmt.Println("Existing local track does not match requested quality/codec; re-ripping fresh.")
+				_ = os.Remove(trackPath)
+				rs.invalidateProbedSpec(trackPath)
+				existsOriginal = false
+			}
+		}
+		if rs.noCache() && !isInUse(trackPath) {
+			if existsOriginal {
+				fmt.Println("--no-cache: removing existing track to re-rip fresh.")
+			}
+			_ = os.Remove(trackPath)
+			rs.invalidateProbedSpec(trackPath)
+			if considerConverted && !isInUse(convertedPath) {
+				_ = os.Remove(convertedPath)
+				rs.invalidateProbedSpec(convertedPath)
+			}
+			existsOriginal = false
+		}
+		if existsOriginal {
+			fmt.Println(songName)
+			fmt.Println("Track already exists locally.")
+			track.SavePath = trackPath
+			track.SaveName = filename
+			if track.Quality == "" {
+				codec, sr, bd := probeAudioSpec(ctx, trackPath)
+				if q := formatProbedQuality(codec, sr, bd); q != "" {
+					track.Quality = q
+				}
+			}
+			if conversionEnabled {
+				if considerConverted {
+					existsConverted, err2 := fileExists(convertedPath)
+					if err2 == nil && existsConverted && !existingFileMatchesTarget(ctx, convertedPath, rs, cfg, track.Codec) && !isInUse(convertedPath) {
+						_ = os.Remove(convertedPath)
+						rs.invalidateProbedSpec(convertedPath)
+						existsConverted = false
+					}
+					if err2 == nil && existsConverted {
+						track.SavePath = convertedPath
+						track.SaveName = filepath.Base(convertedPath)
+						if cfg.EmbedLrc {
+							lrc := fetchLyrics(lrcFilename)
+							if apputils.CheckOrEmbedFlacLyrics(ctx, cfg.FFmpegPath, convertedPath, lrc, cfg.EmbedLrc) && track.LyricsSync == "none" {
+								track.LyricsSync = "line"
+							}
+						}
+					} else {
+						lrc := fetchLyrics(lrcFilename)
+						convertIfNeeded(&cfg, track, lrc, trackProgress)
+					}
+				} else {
+					lrc := fetchLyrics(lrcFilename)
+					convertIfNeeded(&cfg, track, lrc, trackProgress)
+				}
+			}
+			recordDownloadedTrack(ctx, track)
+			ctr.Inc(&ctr.Success)
+			rs.markDone(track.PreID, track.TaskNum)
+			return true, false, trackSucceeded
+		}
+		if considerConverted && !rs.noCache() {
+			existsConverted, err2 := fileExists(convertedPath)
+			if err2 == nil && existsConverted && !existingFileMatchesTarget(ctx, convertedPath, rs, cfg, track.Codec) && !isInUse(convertedPath) {
+				_ = os.Remove(convertedPath)
+				rs.invalidateProbedSpec(convertedPath)
+				existsConverted = false
+			}
+			if err2 == nil && existsConverted {
+				fmt.Println(songName)
+				fmt.Println("Converted track already exists locally.")
+				track.SavePath = convertedPath
+				track.SaveName = filepath.Base(convertedPath)
+				if track.Quality == "" {
+					codec, sr, bd := probeAudioSpec(ctx, convertedPath)
+					if q := formatProbedQuality(codec, sr, bd); q != "" {
+						track.Quality = q
+					}
+				}
+				if cfg.EmbedLrc {
+					lrc := fetchLyrics(lrcFilename)
+					if apputils.CheckOrEmbedFlacLyrics(ctx, cfg.FFmpegPath, convertedPath, lrc, cfg.EmbedLrc) && track.LyricsSync == "none" {
+						track.LyricsSync = "line"
+					}
+				}
+				recordDownloadedTrack(ctx, track)
+				ctr.Inc(&ctr.Success)
+				rs.markDone(track.PreID, track.TaskNum)
+				return true, false, trackSucceeded
+			}
+		}
+		return existsOriginal, true, trackSucceeded
+	}
+
+	// Fast cache-hit check before hitting Apple M3U8/WebPlayback, lyrics, or
+	// triggering the 3s songFetchCooldown (possible whenever the filename
+	// template doesn't depend on {Quality}, or for AAC-LC whose quality is fixed).
+	qualityInTemplate := strings.Contains(cfg.SongFileFormat, "{Quality}")
+	if !rs.noCache() && (!qualityInTemplate || needDlAacLc) {
+		initialQuality := ""
+		if needDlAacLc {
+			initialQuality = "256Kbps"
+			track.Quality = initialQuality
+		}
+		sn, fn, tp, lf, cp := buildTrackPaths(initialQuality)
+		if handled, _, outcome := tryUseCached(sn, fn, tp, lf, cp); handled {
+			return outcome
+		}
+	}
+
 	// If AAC-LC, get M3U8 via WebPlayback; otherwise use track.M3u8
 	var downloadM3u8 string
 	fetchedFromApple = true
@@ -1304,173 +1516,21 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	}
 	track.Quality = Quality
 
-	stringsToJoin := []string{}
-	if track.Resp.Attributes.IsAppleDigitalMaster {
-		if cfg.AppleMasterChoice != "" {
-			stringsToJoin = append(stringsToJoin, cfg.AppleMasterChoice)
-		}
+	songName, filename, trackPath, lrcFilename, convertedPath := buildTrackPaths(Quality)
+	if handled, _, outcome := tryUseCached(songName, filename, trackPath, lrcFilename, convertedPath); handled {
+		return outcome
 	}
-	if track.Resp.Attributes.ContentRating == "explicit" {
-		if cfg.ExplicitChoice != "" {
-			stringsToJoin = append(stringsToJoin, cfg.ExplicitChoice)
-		}
-	}
-	if track.Resp.Attributes.ContentRating == "clean" {
-		if cfg.CleanChoice != "" {
-			stringsToJoin = append(stringsToJoin, cfg.CleanChoice)
-		}
-	}
-	Tag_string := strings.Join(stringsToJoin, " ")
 
-	songName := strings.NewReplacer(
-		"{SongId}", track.ID,
-		"{SongNumer}", fmt.Sprintf("%02d", track.TaskNum),
-		"{SongName}", LimitString(track.Resp.Attributes.Name),
-		"{ArtistName}", LimitString(track.Resp.Attributes.ArtistName),
-		"{DiscNumber}", fmt.Sprintf("%0d", track.Resp.Attributes.DiscNumber),
-		"{TrackNumber}", fmt.Sprintf("%0d", track.Resp.Attributes.TrackNumber),
-		"{Quality}", Quality,
-		"{Tag}", Tag_string,
-		"{Codec}", track.Codec,
-	).Replace(cfg.SongFileFormat)
 	fmt.Println(songName)
-	filename := fmt.Sprintf("%s.m4a", forbiddenNames.ReplaceAllString(songName, "_"))
 	track.SaveName = filename
-	trackPath := filepath.Join(track.SaveDir, track.SaveName)
-	lrcExt := cfg.LrcFormat
-	if lrcExt == "" || lrcExt == "ttml" {
-		lrcExt = "lrc"
-	}
-	lrcFilename := fmt.Sprintf("%s.%s", forbiddenNames.ReplaceAllString(songName, "_"), lrcExt)
+	lrc := fetchLyrics(lrcFilename)
 
-	var convertedPath string
-	conversionEnabled := cfg.ConvertAfterDownload &&
-		cfg.ConvertFormat != "" &&
-		strings.ToLower(cfg.ConvertFormat) != "copy"
-	considerConverted := false
-	if conversionEnabled {
-		convertedPath = strings.TrimSuffix(trackPath, filepath.Ext(trackPath)) + "." + strings.ToLower(cfg.ConvertFormat)
-		if !cfg.ConvertKeepOriginal {
-			considerConverted = true
-		}
-	}
-	lrc := ""
-	track.LyricsSync = "none"
-	if cfg.EmbedLrc || cfg.SaveLrcFile {
-		lrcReq := lyrics.Request{
-			Title:       track.Resp.Attributes.Name,
-			Artist:      track.Resp.Attributes.ArtistName,
-			Album:       track.Resp.Attributes.AlbumName,
-			DurationSec: track.Resp.Attributes.DurationInMillis / 1000,
-			ISRC:        track.Resp.Attributes.Isrc,
-			Provider:    cfg.LyricsProvider,
-		}
-		lyrRes, err := lyrics.Fetch(ctx, lrcReq)
-		if err != nil {
-			fmt.Printf("[lyrics] Failed to fetch lyrics for %s - %s: %v\n", track.Resp.Attributes.ArtistName, track.Resp.Attributes.Name, err)
-		} else if lyrRes != nil && lyrRes.LRC != "" {
-			fmt.Printf("[lyrics] Retrieved %s-synced lyrics from %s for: %s - %s\n", lyrRes.SyncType, lyrRes.Provider, track.Resp.Attributes.ArtistName, track.Resp.Attributes.Name)
-			track.LyricsSync = lyrRes.SyncType
-			lrcStr := lyrRes.LRC
-			// "static" profile mode: fetch the timed lyrics, then strip the
-			// per-line "[mm:ss.xx]" timestamps so the saved .lrc is plain text.
-			if rs.lyricStripTimestamps() {
-				lrcStr = stripLrcTimestamps(lrcStr)
-			}
-			if cfg.SaveLrcFile {
-				err := writeLyrics(track.SaveDir, lrcFilename, lrcStr)
-				if err != nil {
-					fmt.Printf("Failed to write lyrics: %v\n", err)
-				}
-			}
-			if cfg.EmbedLrc {
-				lrc = lrcStr
-			}
-		} else if lyrRes != nil && lyrRes.Instrumental {
-			fmt.Printf("[lyrics] Track is instrumental: %s - %s\n", track.Resp.Attributes.ArtistName, track.Resp.Attributes.Name)
-		}
-	}
-
-	existsOriginal, err := fileExists(trackPath)
-	if err != nil {
-		fmt.Println("Failed to check if track exists.")
-	}
-	// --no-cache: drop any cached copy so the checks below fall through to a fresh rip.
-	// Also drop a local copy whose probed codec/spec doesn't match the requested tier
-	// (e.g. Hi-Res cached when Red Book requested, or vice versa). Never unlink a copy
-	// another concurrent rip is currently delivering (content-keyed dirs are shared).
-	if existsOriginal && !rs.noCache() && !existingFileMatchesTarget(ctx, trackPath, rs, cfg, track.Codec) {
-		if !isInUse(trackPath) {
-			fmt.Println("Existing local track does not match requested quality/codec; re-ripping fresh.")
-			_ = os.Remove(trackPath)
-			existsOriginal = false
-		}
-	}
-	if rs.noCache() && !isInUse(trackPath) {
-		if existsOriginal {
-			fmt.Println("--no-cache: removing existing track to re-rip fresh.")
-		}
-		_ = os.Remove(trackPath)
-		if considerConverted && !isInUse(convertedPath) {
-			_ = os.Remove(convertedPath)
-		}
-		existsOriginal = false
-	}
 	dlPath := trackPath
 	if rs.noCache() && isInUse(trackPath) {
 		// Another concurrent rip is still reading trackPath; stage to a unique
 		// temp file and atomically rename into place once ready.
 		dlPath = filepath.Join(track.SaveDir, fmt.Sprintf(".nocache-%d-%s", time.Now().UnixNano(), filepath.Base(trackPath)))
 		defer os.Remove(dlPath)
-		existsOriginal = false
-	}
-	if existsOriginal {
-		fmt.Println("Track already exists locally.")
-		track.SavePath = trackPath
-		track.SaveName = filepath.Base(trackPath)
-		if conversionEnabled {
-			if considerConverted {
-				existsConverted, err2 := fileExists(convertedPath)
-				if err2 == nil && existsConverted && !existingFileMatchesTarget(ctx, convertedPath, rs, cfg, track.Codec) && !isInUse(convertedPath) {
-					_ = os.Remove(convertedPath)
-					existsConverted = false
-				}
-				if err2 == nil && existsConverted {
-					track.SavePath = convertedPath
-					track.SaveName = filepath.Base(convertedPath)
-					if cfg.EmbedLrc && apputils.CheckOrEmbedFlacLyrics(ctx, cfg.FFmpegPath, convertedPath, lrc, cfg.EmbedLrc) && track.LyricsSync == "none" {
-						track.LyricsSync = "line"
-					}
-				} else {
-					convertIfNeeded(&cfg, track, lrc, trackProgress)
-				}
-			} else {
-				convertIfNeeded(&cfg, track, lrc, trackProgress)
-			}
-		}
-		recordDownloadedTrack(ctx, track)
-		ctr.Inc(&ctr.Success)
-		rs.markDone(track.PreID, track.TaskNum)
-		return trackSucceeded
-	}
-	if considerConverted {
-		existsConverted, err2 := fileExists(convertedPath)
-		if err2 == nil && existsConverted && !existingFileMatchesTarget(ctx, convertedPath, rs, cfg, track.Codec) && !isInUse(convertedPath) {
-			_ = os.Remove(convertedPath)
-			existsConverted = false
-		}
-		if err2 == nil && existsConverted {
-			fmt.Println("Converted track already exists locally.")
-			track.SavePath = convertedPath
-			track.SaveName = filepath.Base(convertedPath)
-			if cfg.EmbedLrc && apputils.CheckOrEmbedFlacLyrics(ctx, cfg.FFmpegPath, convertedPath, lrc, cfg.EmbedLrc) && track.LyricsSync == "none" {
-				track.LyricsSync = "line"
-			}
-			recordDownloadedTrack(ctx, track)
-			ctr.Inc(&ctr.Success)
-			rs.markDone(track.PreID, track.TaskNum)
-			return trackSucceeded
-		}
 	}
 
 	// The manager supplies playlist/key context over HTTP. Temari decrypts samples
@@ -1574,6 +1634,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 				ctr.Inc(&ctr.Error)
 				return trackRetryableFailure
 			}
+			rs.invalidateProbedSpec(dlPath)
 			track.Quality = "16B-44.1kHz"
 		}
 	}
@@ -1589,7 +1650,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	}
 
 	track.SavePath = dlPath
-	err = writeMP4Tags(track, lrc, &cfg)
+	err = writeMP4Tags(track, lrc, &cfg, rs)
 	if err != nil {
 		if track.CoverPath != "" && (strings.Contains(track.PreID, "pl.") || strings.Contains(track.PreID, "ra.")) && cfg.DlAlbumcoverForPlaylist {
 			_ = os.Remove(track.CoverPath)
@@ -1605,6 +1666,8 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 			ctr.Inc(&ctr.Error)
 			return trackRetryableFailure
 		}
+		rs.invalidateProbedSpec(dlPath)
+		rs.invalidateProbedSpec(trackPath)
 		track.SavePath = trackPath
 	}
 
@@ -2647,7 +2710,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 	return nil
 }
 
-func writeMP4Tags(track *task.Track, lrc string, cfg *structs.ConfigSet) error {
+func writeMP4Tags(track *task.Track, lrc string, cfg *structs.ConfigSet, rs *RipState) error {
 	if cfg == nil {
 		c := Config
 		cfg = &c
@@ -2731,7 +2794,7 @@ func writeMP4Tags(track *task.Track, lrc string, cfg *structs.ConfigSet) error {
 	}
 
 	if track.CoverPath != "" && cfg.EmbedCover {
-		if coverData, err := os.ReadFile(track.CoverPath); err == nil {
+		if coverData, err := rs.readCoverCached(track.CoverPath); err == nil {
 			t.Pictures = []*mp4tag.MP4Picture{
 				{Data: coverData},
 			}
@@ -3241,7 +3304,7 @@ func extractMvAudio(c, mvAudioType string) (string, error) {
 
 	audio := from.(*m3u8.MasterPlaylist)
 
-	re := regexp.MustCompile(`_gr(\d+)_`)
+	re := extractAudioGroupRe
 
 	type AudioStream struct {
 		URL     string
@@ -3590,8 +3653,7 @@ func extractMedia(ctx context.Context, b string, more_mode bool) (string, string
 				if debug_mode && !more_mode {
 					fmt.Printf("Debug: Found AAC variant - %s (Bitrate: %d)\n", variant.Audio, variant.Bandwidth)
 				}
-				aacregex := regexp.MustCompile(`audio-stereo-\d+`)
-				replaced := aacregex.ReplaceAllString(variant.Audio, "aac")
+				replaced := extractMediaAACRe.ReplaceAllString(variant.Audio, "aac")
 				if replaced == cfg.AacType {
 					if !debug_mode && !more_mode {
 						fmt.Printf("%s\n", variant.Audio)
@@ -3699,7 +3761,7 @@ func extractVideo(ctx context.Context, c string) (string, error) {
 
 	video := from.(*m3u8.MasterPlaylist)
 
-	re := regexp.MustCompile(`_(\d+)x(\d+)`)
+	re := extractVideoDimRe
 
 	var streamUrl *url.URL
 	sort.Slice(video.Variants, func(i, j int) bool {
@@ -3744,8 +3806,7 @@ func mvStreamTopRung(mvID, token string) (width, height int, videoRange string, 
 	if masterURL == "" {
 		return 0, 0, "", errors.New("no webplayback manifest (media-user-token missing or expired)")
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(masterURL)
+	resp, err := mvHTTPClient.Get(masterURL)
 	if err != nil {
 		return 0, 0, "", err
 	}

@@ -37,6 +37,7 @@ import (
 // rip's per-release drain + 20 GB flush. Mutating the global DefaultClient would
 // affect the whole process, so this is a dedicated client.
 var runv3HTTP = &http.Client{Timeout: 90 * time.Second}
+var runv3SegHTTP = &http.Client{Timeout: 180 * time.Second} // bound per-segment fetch (was unbounded)
 
 type ProgressFunc func(phase string, done, total int64)
 
@@ -511,7 +512,7 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 	segmentsChan := make(chan Segment, maxConcurrency*2)
 	// --- 新增代码: 创建带缓冲的 Channel 作为信号量 ---
 	limiter := make(chan struct{}, maxConcurrency)
-	client := &http.Client{Timeout: 180 * time.Second} // bound per-segment fetch (was unbounded)
+	client := runv3SegHTTP
 
 	// 初始化进度条。When the bot supplies a progress callback, feed byte counts to
 	// the status board (total is unknown for the concatenated HLS segments, so it

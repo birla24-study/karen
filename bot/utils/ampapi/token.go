@@ -7,6 +7,11 @@ import (
 	"regexp"
 )
 
+var (
+	appleMusicIndexJSRe = regexp.MustCompile(`/assets/index[-~.][^"' <>]+\.js`)
+	appleMusicJWTRe     = regexp.MustCompile(`eyJ([^"'` + "`" + `]+)`)
+)
+
 func GetToken() (string, error) {
 	req, err := http.NewRequest("GET", "https://music.apple.com", nil)
 	if err != nil {
@@ -28,8 +33,7 @@ func GetToken() (string, error) {
 		return "", err
 	}
 
-	regex := regexp.MustCompile(`/assets/index[-~.][^"' <>]+\.js`)
-	indexJsUri := regex.FindString(string(body))
+	indexJsUri := appleMusicIndexJSRe.FindString(string(body))
 	if indexJsUri == "" {
 		return "", errors.New("GetToken: could not find index JS bundle URL in music.apple.com response")
 	}
@@ -55,8 +59,7 @@ func GetToken() (string, error) {
 		return "", err
 	}
 
-	regex = regexp.MustCompile(`eyJ([^"'` + "`" + `]+)`)
-	token := regex.FindString(string(body))
+	token := appleMusicJWTRe.FindString(string(body))
 	if token == "" {
 		return "", errors.New("GetToken: could not extract JWT from bundle " + indexJsUri)
 	}

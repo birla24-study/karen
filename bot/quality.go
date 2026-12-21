@@ -105,6 +105,13 @@ func probeTrackQuality(ctx context.Context, manifestURL string) *trackQualityRep
 	if err != nil {
 		return nil
 	}
+	return probeTrackQualityFromBody(ctx, manifestURL, body)
+}
+
+func probeTrackQualityFromBody(ctx context.Context, manifestURL string, body []byte) *trackQualityReport {
+	if manifestURL == "" || len(body) == 0 {
+		return nil
+	}
 
 	var encoded string
 	for _, line := range strings.Split(string(body), "\n") {

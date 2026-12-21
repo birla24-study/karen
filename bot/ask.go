@@ -240,7 +240,7 @@ func (b *TelegramBot) discoverAskTargets(ctx context.Context, manifestURL string
 	master := playlist.(*m3u8.MasterPlaylist)
 
 	var note string
-	if rep := probeTrackQuality(ctx, manifestURL); rep != nil && rep.stereo != nil && rep.stereoReal != nil {
+	if rep := probeTrackQualityFromBody(ctx, manifestURL, body); rep != nil && rep.stereo != nil && rep.stereoReal != nil {
 		if inflated(rep.stereo, rep.stereoReal) {
 			note = fmt.Sprintf("Advertised %s is actually %s.", qualityLabel(rep.stereo), qualityLabel(rep.stereoReal))
 		}

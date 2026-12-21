@@ -5195,10 +5195,14 @@ func getAudioDurationSeconds(path string) (float64, error) {
 		}
 	}
 
+var (
+	ffmpegDurationPattern = regexp.MustCompile(`Duration:\s+(\d+):(\d+):(\d+(?:\.\d+)?)`)
+	codecSpecPattern      = regexp.MustCompile(`^(\d+)B-(\d+(?:\.\d+)?)kHz$`)
+)
+
 	cmd := exec.Command(Config.FFmpegPath, "-i", path)
 	out, _ := cmd.CombinedOutput()
-	re := regexp.MustCompile(`Duration:\s+(\d+):(\d+):(\d+(?:\.\d+)?)`)
-	match := re.FindStringSubmatch(string(out))
+	match := ffmpegDurationPattern.FindStringSubmatch(string(out))
 	if len(match) != 4 {
 		return 0, fmt.Errorf("failed to read duration from ffmpeg output")
 	}
@@ -5208,90 +5212,82 @@ func getAudioDurationSeconds(path string) (float64, error) {
 	return hours*3600 + minutes*60 + seconds, nil
 }
 
-// sendPhotoWithReply sends a photo file with an optional caption, replying to a specific message.
-func (b *TelegramBot) sendPhotoWithReply(chatID int64, photoPath string, caption string, replyToID int) error {
-	file, err := os.Open(photoPath)
+func (b *TelegramBot) sendMediaWithReply(chatID int64, endpoint, fieldName, filePath, caption string, replyToID int, extraFields map[string]string) error {
+	file, err := os.Open(filePath)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-	_ = writer.WriteField("chat_id", strconv.FormatInt(chatID, 10))
-	if replyToID > 0 {
-		_ = writer.WriteField("reply_to_message_id", strconv.Itoa(replyToID))
-	}
-	if caption != "" {
-		_ = writer.WriteField("caption", caption)
-	}
-	part, err := writer.CreateFormFile("photo", filepath.Base(photoPath))
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(part, file); err != nil {
-		return err
-	}
-	_ = writer.Close()
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	writer := multipart.NewWriter(pw)
+	contentType := writer.FormDataContentType()
 
-	req, err := http.NewRequest("POST", b.apiURL("sendPhoto"), body)
+	go func() {
+		var wErr error
+		defer func() {
+			if closeErr := writer.Close(); wErr == nil && closeErr != nil {
+				wErr = closeErr
+			}
+			_ = pw.CloseWithError(wErr)
+		}()
+		if wErr = writer.WriteField("chat_id", strconv.FormatInt(chatID, 10)); wErr != nil {
+			return
+		}
+		if replyToID > 0 {
+			if wErr = writer.WriteField("reply_to_message_id", strconv.Itoa(replyToID)); wErr != nil {
+				return
+			}
+		}
+		if caption != "" {
+			if wErr = writer.WriteField("caption", caption); wErr != nil {
+				return
+			}
+		}
+		for k, v := range extraFields {
+			if wErr = writer.WriteField(k, v); wErr != nil {
+				return
+			}
+		}
+		part, err := writer.CreateFormFile(fieldName, filepath.Base(filePath))
+		if err != nil {
+			wErr = err
+			return
+		}
+		if _, err := io.Copy(part, file); err != nil {
+			wErr = err
+			return
+		}
+	}()
+
+	req, err := http.NewRequest("POST", b.apiURL(endpoint), pr)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Content-Type", contentType)
 	resp, err := b.client.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("telegram sendPhoto failed: %s", resp.Status)
+		return fmt.Errorf("telegram %s failed: %s", endpoint, resp.Status)
 	}
 	return nil
+}
+
+// sendPhotoWithReply sends a photo file with an optional caption, replying to a specific message.
+func (b *TelegramBot) sendPhotoWithReply(chatID int64, photoPath string, caption string, replyToID int) error {
+	return b.sendMediaWithReply(chatID, "sendPhoto", "photo", photoPath, caption, replyToID, nil)
 }
 
 // sendVideoWithReply uploads a small video file via the Bot API (used for motion
 // artwork). Streams inline in Telegram's player; subject to the Bot API's 50MB cap.
 func (b *TelegramBot) sendVideoWithReply(chatID int64, videoPath string, caption string, replyToID int) error {
-	file, err := os.Open(videoPath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-	_ = writer.WriteField("chat_id", strconv.FormatInt(chatID, 10))
-	if replyToID > 0 {
-		_ = writer.WriteField("reply_to_message_id", strconv.Itoa(replyToID))
-	}
-	if caption != "" {
-		_ = writer.WriteField("caption", caption)
-	}
-	_ = writer.WriteField("supports_streaming", "true")
-	part, err := writer.CreateFormFile("video", filepath.Base(videoPath))
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(part, file); err != nil {
-		return err
-	}
-	_ = writer.Close()
-
-	req, err := http.NewRequest("POST", b.apiURL("sendVideo"), body)
-	if err != nil {
-		return b.sanitizeTelegramError(err)
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := b.client.Do(req)
-	if err != nil {
-		return b.sanitizeTelegramError(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("telegram sendVideo failed: %s", resp.Status)
-	}
-	return nil
+	return b.sendMediaWithReply(chatID, "sendVideo", "video", videoPath, caption, replyToID, map[string]string{
+		"supports_streaming": "true",
+	})
 }
 
 func (b *TelegramBot) sendMessage(chatID int64, text string, markup any) error {
@@ -6573,8 +6569,7 @@ func formatQualityDisplay(quality, codec, actualFormat string) string {
 
 	spec := quality
 	// ALAC quality format: "24B-48.0kHz" → "24Bit - 48kHz"
-	re := regexp.MustCompile(`^(\d+)B-(\d+(?:\.\d+)?)kHz$`)
-	if m := re.FindStringSubmatch(spec); len(m) == 3 {
+	if m := codecSpecPattern.FindStringSubmatch(spec); len(m) == 3 {
 		sampleRate := strings.TrimSuffix(m[2], ".0")
 		spec = fmt.Sprintf("%sBit - %skHz", m[1], sampleRate)
 	}
