@@ -308,7 +308,7 @@ func sortAndDedupeArtistReleases(items []ampapi.ArtistSectionItem) []ampapi.Arti
 // runArtistRipScoped enumerates one section of an artist's catalog and enqueues
 // it for 1-by-1 Telegram delivery. Music videos are queued per item.
 // Blocks on network — call in a goroutine from the update loop.
-func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac, forceAsk, noCache bool) {
+func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac, forceAsk, noCache, dryRun bool) {
 	if storefront == "" {
 		storefront = Config.Storefront
 	}
@@ -343,12 +343,94 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 		label = fmt.Sprintf("%s — %s", artistName, scope.label)
 	}
 
+	if dryRun {
+		b.runArtistDryRun(chatID, storefront, lang, label, items, replyToID)
+		return
+	}
+
 	if forceAsk {
 		b.promptAskArtist(chatID, storefront, artistID, sectionKey, items, replyToID, label, noCache)
 		return
 	}
 
 	b.runArtistRip(chatID, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, noCache, label)
+}
+
+func artistReleaseTypeLabel(alb ampapi.ArtistSectionItem) string {
+	switch {
+	case alb.IsCompilation:
+		return "Compilation"
+	case isLiveAlbum(alb.Name):
+		return "Live"
+	case alb.IsSingle && strings.HasSuffix(strings.ToLower(strings.TrimSpace(alb.Name)), " - ep"):
+		return "EP"
+	case alb.IsSingle:
+		return "Single"
+	default:
+		return "Album"
+	}
+}
+
+// runArtistDryRun walks the sorted artist release list and sends dummy text
+// messages listing each release and its track names without downloading or
+// uploading any audio files.
+func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label string, albums []ampapi.ArtistSectionItem, replyToID int) {
+	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧪 Dry run: %s (%d releases, chronological — no downloads).", label, len(albums)), nil, replyToID)
+
+	totalTracks := 0
+	okReleases := 0
+	failedReleases := 0
+
+	for i, alb := range albums {
+		if alb.ID == "" {
+			continue
+		}
+		name := strings.TrimSpace(alb.Name)
+		if name == "" {
+			name = alb.ID
+		}
+		date := strings.TrimSpace(alb.ReleaseDate)
+		if date == "" {
+			date = "undated"
+		}
+		kind := artistReleaseTypeLabel(alb)
+
+		resp, err := ampapi.GetAlbumResp(storefront, alb.ID, lang, b.appleToken)
+		if err != nil {
+			if isAppleRateLimitErr(err) {
+				b.sendAppleRateLimitNotice(chatID, replyToID)
+				_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧪 Dry run stopped at %d/%d due to Apple rate limit (429).", i+1, len(albums)), nil, replyToID)
+				return
+			}
+			failedReleases++
+			_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⚠️ [%d/%d] %s (%s · %s) — failed to load tracks: %v", i+1, len(albums), name, date, kind, err), nil, replyToID)
+			continue
+		}
+
+		tracks := resp.Data[0].Relationships.Tracks.Data
+		okReleases++
+		totalTracks += len(tracks)
+
+		header := fmt.Sprintf("🧪 [%d/%d] %s (%s · %s · %d tracks)", i+1, len(albums), name, date, kind, len(tracks))
+		var chunk strings.Builder
+		chunk.WriteString(header)
+		for tIdx, tr := range tracks {
+			trName := strings.TrimSpace(tr.Attributes.Name)
+			if trName == "" {
+				trName = tr.ID
+			}
+			line := fmt.Sprintf("\n%02d. %s", tIdx+1, trName)
+			if chunk.Len()+len(line) > 3500 {
+				_ = b.sendMessageWithReply(chatID, chunk.String(), nil, replyToID)
+				chunk.Reset()
+				fmt.Fprintf(&chunk, "🧪 [%d/%d] %s (cont.)", i+1, len(albums), name)
+			}
+			chunk.WriteString(line)
+		}
+		_ = b.sendMessageWithReply(chatID, chunk.String(), nil, replyToID)
+	}
+
+	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("✅ Dry run complete: %d/%d releases, %d tracks (%d failed).", okReleases, len(albums), totalTracks, failedReleases), nil, replyToID)
 }
 
 // runArtistMusicVideos queues each of an artist's music videos for Telegram delivery.

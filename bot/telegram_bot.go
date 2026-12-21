@@ -1255,6 +1255,7 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 		forceAsk := false
 		forceArt := false
 		forceNoCache := false
+		forceDryRun := false
 		var links []string
 		for _, arg := range args {
 			switch strings.ToLower(arg) {
@@ -1270,6 +1271,8 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 				forceArt = true
 			case "-nc", "nc":
 				forceNoCache = true
+			case "-dryrun", "-dry-run", "dryrun", "dry-run":
+				forceDryRun = true
 			case "-tgu", "tgu":
 				// Telegram is always used; accepted for compatibility.
 			default:
@@ -1383,6 +1386,7 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 				forceFlac:  forceFlac,
 				forceAsk:   forceAsk,
 				noCache:    forceNoCache,
+				dryRun:     forceDryRun,
 			}
 			if section := artistURLSection(link); section != "" {
 				if _, ok := artistScopeFor(section); ok {
@@ -1893,6 +1897,7 @@ type pendingArtistSel struct {
 	forceFlac  bool
 	forceAsk   bool
 	noCache    bool
+	dryRun     bool
 	createdAt  time.Time
 }
 
@@ -1905,6 +1910,7 @@ func buildArtistScopeKeyboard() InlineKeyboardMarkup {
 			{Text: "🎵 Singles & EPs", CallbackData: "artsel:singles"},
 		},
 		{{Text: "📺 Music videos", CallbackData: "artsel:music-videos"}},
+		{{Text: "🧪 Dry run (discography)", CallbackData: "artsel:dry-run"}},
 		{{Text: "❌ Cancel", CallbackData: "artsel:cancel", Style: "danger"}},
 	}}
 }
@@ -1950,19 +1956,27 @@ func (b *TelegramBot) handleArtistScope(cb *CallbackQuery, choice string) string
 		_ = b.editMessageText(chatID, messageID, "Cancelled.", nil)
 		return ""
 	}
+	if choice == "dry-run" {
+		sel.dryRun = true
+		choice = "all"
+	}
 	scope, valid := artistScopeFor(choice)
 	if !valid {
 		_ = b.editMessageText(chatID, messageID, "Unknown option.", nil)
 		return ""
 	}
-	_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Selected: %s.", scope.label), nil)
+	if sel.dryRun {
+		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Selected: %s (dry run).", scope.label), nil)
+	} else {
+		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Selected: %s.", scope.label), nil)
+	}
 	go b.startArtistScope(sel, choice)
 	return ""
 }
 
 // startArtistScope enumerates and queues the chosen artist catalog scope.
 func (b *TelegramBot) startArtistScope(sel *pendingArtistSel, section string) {
-	b.runArtistRipScoped(sel.chatID, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac, sel.forceAsk, sel.noCache)
+	b.runArtistRipScoped(sel.chatID, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac, sel.forceAsk, sel.noCache, sel.dryRun)
 }
 
 func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
