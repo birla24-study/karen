@@ -90,7 +90,7 @@ func qualityGet(ctx context.Context, rawURL string, rangeHdr string) ([]byte, er
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return nil, fmt.Errorf("quality fetch %s: %s", rawURL, resp.Status)
 	}
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 }
 
 // probeTrackQuality fetches one track's enhancedHls manifest and returns its

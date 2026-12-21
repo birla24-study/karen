@@ -23,7 +23,7 @@ func GetToken() (string, error) {
 		return "", StatusError(resp)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return "", err
 	}
@@ -50,7 +50,7 @@ func GetToken() (string, error) {
 		return "", StatusError(resp)
 	}
 
-	body, err = io.ReadAll(resp.Body)
+	body, err = io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return "", err
 	}

@@ -141,13 +141,14 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 	fmt.Printf("Converting -> %s ...\n", targetFmt)
-	cmd := exec.Command(cfg.FFmpegPath, args...)
-	cmd.Stdout = nil
-	cmd.Stderr = nil
+	cmd := exec.CommandContext(ctx, cfg.FFmpegPath, args...)
 	start := time.Now()
-	if err := cmd.Run(); err != nil {
-		fmt.Println("Conversion failed:", err)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(outPath)
+		fmt.Printf("Conversion failed: %v\n%s\n", err, strings.TrimSpace(string(out)))
 		// leave original
 		return
 	}
@@ -216,7 +217,9 @@ func EmbedFlacLyrics(ffmpegPath, flacPath, lrc string) error {
 		"-metadata", fmt.Sprintf("LYRICS=%s", normalizeLyrics(lrc)),
 		tmpPath,
 	}
-	cmd := exec.Command(ffmpegPath, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("ffmpeg stream-copy error: %v, out: %s", err, string(out))

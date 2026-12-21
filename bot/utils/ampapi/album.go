@@ -73,12 +73,14 @@ func GetAlbumResp(storefront string, id string, language string, token string) (
 			if err != nil {
 				return nil, err
 			}
-			defer do.Body.Close()
 			if do.StatusCode != http.StatusOK {
-				return nil, StatusError(do)
+				statusErr := StatusError(do)
+				_ = do.Body.Close()
+				return nil, statusErr
 			}
 			obj2 := new(TrackResp)
 			err = json.NewDecoder(do.Body).Decode(&obj2)
+			_ = do.Body.Close()
 			if err != nil {
 				return nil, err
 			}
@@ -153,12 +155,14 @@ func GetAlbumRespByHref(href string, language string, token string) (*AlbumResp,
 			if err != nil {
 				return nil, err
 			}
-			defer do.Body.Close()
 			if do.StatusCode != http.StatusOK {
-				return nil, StatusError(do)
+				statusErr := StatusError(do)
+				_ = do.Body.Close()
+				return nil, statusErr
 			}
 			obj2 := new(TrackResp)
 			err = json.NewDecoder(do.Body).Decode(&obj2)
+			_ = do.Body.Close()
 			if err != nil {
 				return nil, err
 			}

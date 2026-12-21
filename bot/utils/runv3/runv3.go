@@ -433,7 +433,7 @@ func downloadSegment(ctx context.Context, url string, index int, wg *sync.WaitGr
 		return
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		fmt.Printf("错误(分段 %d): 读取数据失败: %v\n", index, err)
 		atomic.AddInt32(failed, 1)
@@ -507,9 +507,8 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 
 	var downloadWg, writerWg sync.WaitGroup
 	var failed int32
-	segmentsChan := make(chan Segment, len(urls))
-	// --- 新增代码: 定义最大并发数 ---
 	const maxConcurrency = 10
+	segmentsChan := make(chan Segment, maxConcurrency*2)
 	// --- 新增代码: 创建带缓冲的 Channel 作为信号量 ---
 	limiter := make(chan struct{}, maxConcurrency)
 	client := &http.Client{Timeout: 180 * time.Second} // bound per-segment fetch (was unbounded)

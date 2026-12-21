@@ -443,6 +443,26 @@ func (b *TelegramBot) sendAskPrompt(p pendingAsk, note string) {
 	if b.pendingAsks == nil {
 		b.pendingAsks = make(map[string]*pendingAsk)
 	}
+	now := time.Now()
+	for k, v := range b.pendingAsks {
+		if now.Sub(v.createdAt) > pendingTTL {
+			delete(b.pendingAsks, k)
+		}
+	}
+	for len(b.pendingAsks) >= 500 {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range b.pendingAsks {
+			if oldestKey == "" || v.createdAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.createdAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(b.pendingAsks, oldestKey)
+	}
 	b.pendingAsks[profileKey(p.chatID, res.messageID)] = &p
 	b.askMu.Unlock()
 }

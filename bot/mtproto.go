@@ -496,6 +496,9 @@ func (m *MTProtoClient) resolveInputPeer(ctx context.Context, chatID int64) (tg.
 						AccessHash: ch.AccessHash,
 					}
 					m.peerMu.Lock()
+					if len(m.peers) >= 2000 {
+						clear(m.peers)
+					}
 					m.peers[chatID] = peer
 					m.peerMu.Unlock()
 					return peer, nil
@@ -515,6 +518,9 @@ func (m *MTProtoClient) resolveInputPeer(ctx context.Context, chatID int64) (tg.
 	}
 
 	m.peerMu.Lock()
+	if len(m.peers) >= 2000 {
+		clear(m.peers)
+	}
 	m.peers[chatID] = peer
 	m.peerMu.Unlock()
 	return peer, nil

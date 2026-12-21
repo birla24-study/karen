@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -97,10 +98,11 @@ func downloadBytesWithRetry(ctx context.Context, rawURL string, useRange bool, o
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+limit-1))
 		}
 		resp, err := segmentHTTPClient.Do(req)
+		var retryAfter time.Duration
 		if err != nil {
 			lastErr = err
 		} else {
-			body, readErr := io.ReadAll(resp.Body)
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 			_ = resp.Body.Close()
 			if (resp.StatusCode == http.StatusOK || (useRange && resp.StatusCode == http.StatusPartialContent)) && readErr == nil {
 				return body, nil
@@ -113,10 +115,21 @@ func downloadBytesWithRetry(ctx context.Context, rawURL string, useRange bool, o
 				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 					return nil, lastErr
 				}
+				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+					if secs, convErr := strconv.Atoi(ra); convErr == nil && secs > 0 {
+						retryAfter = time.Duration(secs) * time.Second
+						if retryAfter > 30*time.Second {
+							retryAfter = 30 * time.Second
+						}
+					}
+				}
 			}
 		}
 		if attempt < maxAttempts {
 			backoff := time.Duration(attempt) * 300 * time.Millisecond
+			if retryAfter > backoff {
+				backoff = retryAfter
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -339,13 +352,15 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 	decryptor := wm.NewDecryptSession(adamID)
 	defer decryptor.Close()
 
-	// Download all segments in parallel
+	// Download segments with bounded concurrency
 	type segResult struct {
 		index  int
 		data   []byte
 		keyURI string
 	}
-	segChan := make(chan segResult, len(segments))
+	const maxSegConcurrency = 8
+	segSem := make(chan struct{}, maxSegConcurrency)
+	segChan := make(chan segResult, maxSegConcurrency*2)
 	errChan := make(chan error, 1)
 	downloadCtx, cancelDownloads := context.WithCancel(ctx)
 	defer cancelDownloads()
@@ -356,6 +371,12 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 		}
 		i := i
 		go func() {
+			select {
+			case segSem <- struct{}{}:
+			case <-downloadCtx.Done():
+				return
+			}
+			defer func() { <-segSem }()
 			segParsed, err := url.Parse(segments[i].URI)
 			if err != nil {
 				select {

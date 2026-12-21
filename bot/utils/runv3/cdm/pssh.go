@@ -12,5 +12,5 @@ func GetCertData(client *http.Client, licenseURL string) ([]byte, error) {
 		return nil, err
 	}
 	defer response.Body.Close()
-	return io.ReadAll(response.Body)
+	return io.ReadAll(io.LimitReader(response.Body, 1<<20))
 }

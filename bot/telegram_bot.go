@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -82,7 +83,9 @@ type TelegramBot struct {
 	token        string
 	apiBase      string
 	appleToken   string
-	client       *http.Client
+	client       *http.Client // long-timeout client for multipart Bot API file uploads
+	pollClient   *http.Client // 45s client dedicated to getUpdates long-polling
+	apiClient    *http.Client // 30s client for fast JSON Bot API control calls
 	cacheChatID  int64
 	searchLimit  int
 	maxFileBytes int64
@@ -284,6 +287,56 @@ type getUpdatesResponse struct {
 type apiResponse struct {
 	OK          bool   `json:"ok"`
 	Description string `json:"description,omitempty"`
+	Parameters  *struct {
+		RetryAfter int `json:"retry_after,omitempty"`
+	} `json:"parameters,omitempty"`
+}
+
+func parseTelegramRetryAfter(resp *http.Response, body []byte) time.Duration {
+	if resp != nil {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d > 30*time.Second {
+					return 30 * time.Second
+				}
+				return d
+			}
+		}
+	}
+	if len(body) > 0 {
+		var ar apiResponse
+		if json.Unmarshal(body, &ar) == nil && ar.Parameters != nil && ar.Parameters.RetryAfter > 0 {
+			d := time.Duration(ar.Parameters.RetryAfter) * time.Second
+			if d > 30*time.Second {
+				return 30 * time.Second
+			}
+			return d
+		}
+	}
+	return 0
+}
+
+func ensureDiskSpace(dir string, minFreeBytes uint64) error {
+	target := strings.TrimSpace(dir)
+	if target == "" {
+		target = "."
+	}
+	for {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(target, &st); err == nil {
+			avail := st.Bavail * uint64(st.Bsize)
+			if avail < minFreeBytes {
+				return fmt.Errorf("low disk space (%s free, need at least %s)", formatBytes(int64(avail)), formatBytes(int64(minFreeBytes)))
+			}
+			return nil
+		}
+		parent := filepath.Dir(target)
+		if parent == target {
+			return nil
+		}
+		target = parent
+	}
 }
 
 type sendMessageResponse struct {
@@ -488,6 +541,8 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 		appleToken:      appleToken,
 		apiBase:         apiBase,
 		client:          &http.Client{Timeout: time.Duration(Config.TelegramRequestTimeoutSeconds) * time.Second},
+		pollClient:      &http.Client{Timeout: 45 * time.Second},
+		apiClient:       &http.Client{Timeout: 30 * time.Second},
 		cacheChatID:     Config.TelegramCacheChatID,
 		searchLimit:     searchLimit,
 		maxFileBytes:    maxFileBytes,
@@ -653,6 +708,7 @@ func (b *TelegramBot) purgeMatchingEntries(dir string, match func(name, fullPath
 
 func (b *TelegramBot) loop() {
 	offset := 0
+	sem := make(chan struct{}, 32)
 	for {
 		updates, err := b.getUpdates(offset)
 		if err != nil {
@@ -664,15 +720,25 @@ func (b *TelegramBot) loop() {
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
 			}
-			if upd.Message != nil {
-				b.handleMessage(upd.Message)
-			} else if upd.CallbackQuery != nil {
-				b.handleCallback(upd.CallbackQuery)
-			} else if upd.InlineQuery != nil {
-				b.handleInlineQuery(upd.InlineQuery)
-			} else if upd.ChosenInlineResult != nil {
-				b.handleChosenInlineResult(upd.ChosenInlineResult)
-			}
+			u := upd
+			sem <- struct{}{}
+			go func() {
+				defer func() {
+					if r := recover(); r != nil {
+						fmt.Printf("update handler panic: %v\n", r)
+					}
+					<-sem
+				}()
+				if u.Message != nil {
+					b.handleMessage(u.Message)
+				} else if u.CallbackQuery != nil {
+					b.handleCallback(u.CallbackQuery)
+				} else if u.InlineQuery != nil {
+					b.handleInlineQuery(u.InlineQuery)
+				} else if u.ChosenInlineResult != nil {
+					b.handleChosenInlineResult(u.ChosenInlineResult)
+				}
+			}()
 		}
 	}
 }
@@ -753,6 +819,12 @@ func (b *TelegramBot) loadCache() {
 	}
 	var payload telegramCacheFile
 	if err := json.Unmarshal(data, &payload); err != nil {
+		corruptBackup := b.cacheFile + ".corrupt-" + time.Now().Format("20060102-150405")
+		if werr := os.WriteFile(corruptBackup, data, 0644); werr == nil {
+			fmt.Printf("cache load: corrupt %s backed up to %s: %v\n", b.cacheFile, corruptBackup, err)
+		} else {
+			fmt.Printf("cache load: corrupt %s: %v\n", b.cacheFile, err)
+		}
 		return
 	}
 	if payload.Documents != nil {
@@ -838,10 +910,32 @@ func (b *TelegramBot) saveCacheLocked() {
 		return
 	}
 	tmp := b.cacheFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		fmt.Printf("cache save: open %s failed: %v\n", tmp, err)
 		return
 	}
-	_ = os.Rename(tmp, b.cacheFile)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		fmt.Printf("cache save: write %s failed: %v\n", tmp, err)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		fmt.Printf("cache save: sync %s failed: %v\n", tmp, err)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		fmt.Printf("cache save: close %s failed: %v\n", tmp, err)
+		return
+	}
+	if err := os.Rename(tmp, b.cacheFile); err != nil {
+		_ = os.Remove(tmp)
+		fmt.Printf("cache save: rename %s -> %s failed: %v\n", tmp, b.cacheFile, err)
+	}
 }
 
 func (b *TelegramBot) fetchTrackMeta(trackID string) (AudioMeta, error) {
@@ -915,6 +1009,20 @@ func (b *TelegramBot) storeCachedAudio(trackID string, entry CachedAudio) {
 	}
 	entry.UpdatedAt = time.Now()
 	b.cache[b.cacheKeyForTier(trackID, entry.Format, entry.QualityTier, entry.Compressed)] = entry
+	for len(b.cache) > 10000 {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range b.cache {
+			if oldestKey == "" || v.UpdatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.UpdatedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(b.cache, oldestKey)
+	}
 	b.saveCacheLocked()
 }
 
@@ -942,6 +1050,20 @@ func (b *TelegramBot) storeCachedDocument(key string, entry CachedDocument) {
 	}
 	entry.UpdatedAt = time.Now()
 	b.docCache[key] = entry
+	for len(b.docCache) > 2000 {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range b.docCache {
+			if oldestKey == "" || v.UpdatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.UpdatedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(b.docCache, oldestKey)
+	}
 	b.saveCacheLocked()
 }
 
@@ -1961,6 +2083,26 @@ func (b *TelegramBot) promptArtistScope(chatID int64, sel *pendingArtistSel) {
 	if b.pendingArtistSels == nil {
 		b.pendingArtistSels = make(map[string]*pendingArtistSel)
 	}
+	now := time.Now()
+	for k, v := range b.pendingArtistSels {
+		if now.Sub(v.createdAt) > pendingTTL {
+			delete(b.pendingArtistSels, k)
+		}
+	}
+	for len(b.pendingArtistSels) >= 500 {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range b.pendingArtistSels {
+			if oldestKey == "" || v.createdAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.createdAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(b.pendingArtistSels, oldestKey)
+	}
 	b.pendingArtistSels[profileKey(chatID, messageID)] = sel
 	b.artistSelMu.Unlock()
 }
@@ -2337,6 +2479,11 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 		return
 	}
 
+	if err := ensureDiskSpace(Config.AlacSaveFolder, 512<<20); err != nil {
+		_ = b.sendMessageWithReply(chatID, "Cannot start download: "+err.Error(), nil, replyToID)
+		return
+	}
+
 	format = normalizeTelegramFormat(format)
 	if format == "" {
 		format = defaultTelegramFormat
@@ -2438,15 +2585,16 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 			}
 			for _, p := range rs.snapshotPaths() {
 				if isAnimatedArtwork(p) && !sentAnimPaths[p] {
-					sentAnimPaths[p] = true
 					caption := "Animated Artwork"
 					if strings.Contains(filepath.Base(p), "tall") {
 						caption = "Animated Artwork (Tall)"
 					}
 					if err := b.sendVideoWithReply(chatID, p, caption, replyToID); err != nil {
 						fmt.Printf("animated artwork send failed for %s: %v\n", filepath.Base(p), err)
+					} else {
+						sentAnimPaths[p] = true
+						rs.removeFlushedFiles([]string{p})
 					}
-					rs.removeFlushedFiles([]string{p})
 				}
 			}
 			if isVideoFile(path) {
@@ -3427,7 +3575,7 @@ func (b *TelegramBot) sendDocumentFile(chatID int64, filePath string, displayNam
 		return writeErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(resp.Body)
+		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 		return fmt.Errorf("telegram sendDocument failed: %s", b.sanitizeTelegramText(strings.TrimSpace(string(responseBody))))
 	}
 	apiResp := sendDocumentResponse{}
@@ -3466,13 +3614,13 @@ func (b *TelegramBot) sendDocumentByFileID(chatID int64, entry CachedDocument, r
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(resp.Body)
+		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 		return fmt.Errorf("telegram sendDocument failed: %s", b.sanitizeTelegramText(strings.TrimSpace(string(responseBody))))
 	}
 	apiResp := apiResponse{}
@@ -4899,7 +5047,9 @@ func makeTelegramThumb(coverPath string) (string, error) {
 		"-q:v", "5",
 		tmpPath,
 	}
-	cmd := exec.Command(Config.FFmpegPath, args...)
+	thumbCtx, thumbCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer thumbCancel()
+	cmd := exec.CommandContext(thumbCtx, Config.FFmpegPath, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		_ = os.Remove(tmpPath)
@@ -4954,6 +5104,7 @@ func (b *TelegramBot) compressFlacToSize(srcPath string, maxBytes int64) (string
 		return "", err
 	}
 	if info.Size() > maxBytes {
+		_ = os.Remove(outPath)
 		return "", fmt.Errorf("cannot compress below %dMB", maxBytes/1024/1024)
 	}
 	return outPath, nil
@@ -4986,7 +5137,9 @@ func runFlacCompress(srcPath, outPath string, sampleRate int, channels int, forc
 		args = append(args, "-ac", strconv.Itoa(channels))
 	}
 	args = append(args, outPath)
-	cmd := exec.Command(Config.FFmpegPath, args...)
+	compCtx, compCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer compCancel()
+	cmd := exec.CommandContext(compCtx, Config.FFmpegPath, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("ffmpeg compress failed: %v: %s", err, strings.TrimSpace(string(output)))
@@ -5170,7 +5323,7 @@ func (b *TelegramBot) sendMessageWithReplyReturn(chatID int64, text string, mark
 		return 0, b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return 0, b.sanitizeTelegramError(err)
 	}
@@ -5351,14 +5504,30 @@ func (b *TelegramBot) doRichRequest(method string, payload map[string]any) (int,
 		return 0, "", false, b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return 0, "", false, b.sanitizeTelegramError(err)
 	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	_ = resp.Body.Close()
 	if err != nil {
 		return 0, "", false, err
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if wait := parseTelegramRetryAfter(resp, respBody); wait > 0 {
+			time.Sleep(wait)
+			if retryReq, rerr := http.NewRequest("POST", b.apiURL(method), bytes.NewReader(body)); rerr == nil {
+				retryReq.Header.Set("Content-Type", "application/json")
+				if rresp, rdoErr := b.apiClient.Do(retryReq); rdoErr == nil {
+					resp = rresp
+					respBody, err = io.ReadAll(io.LimitReader(rresp.Body, 512<<10))
+					_ = rresp.Body.Close()
+					if err != nil {
+						return 0, "", false, err
+					}
+				}
+			}
+		}
 	}
 	// TEMP DIAGNOSTIC: dump the raw server response for any non-OK rich call (sends and
 	// edits both route through here) so we can see exactly why e.g. the second board's
@@ -5416,13 +5585,13 @@ func (b *TelegramBot) sendAudioByFileID(chatID int64, entry CachedAudio, replyTo
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(resp.Body)
+		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 		return fmt.Errorf("telegram sendAudio failed: %s", b.sanitizeTelegramText(strings.TrimSpace(string(responseBody))))
 	}
 	apiResp := sendAudioResponse{}
@@ -5475,12 +5644,12 @@ func (b *TelegramBot) editInlineMessageAudio(inlineMessageID string, entry Cache
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	if err != nil {
 		return err
 	}
@@ -5524,12 +5693,12 @@ func (b *TelegramBot) editInlineMessageText(inlineMessageID string, text string)
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	if err != nil {
 		return err
 	}
@@ -5572,7 +5741,7 @@ func (b *TelegramBot) answerCallbackQuery(callbackID string) error {
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
@@ -5600,7 +5769,7 @@ func (b *TelegramBot) answerCallbackAlert(callbackID string, text string) error 
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
@@ -5627,7 +5796,7 @@ func (b *TelegramBot) answerInlineQuery(inlineQueryID string, results any, perso
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
@@ -5656,12 +5825,12 @@ func (b *TelegramBot) editMessageText(chatID int64, messageID int, text string, 
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	if err != nil {
 		return err
 	}
@@ -5707,7 +5876,7 @@ func (b *TelegramBot) deleteMessage(chatID int64, messageID int) error {
 		return b.sanitizeTelegramError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		return b.sanitizeTelegramError(err)
 	}
@@ -5724,7 +5893,7 @@ func (b *TelegramBot) fetchUsername() {
 		fmt.Printf("getMe request build failed: %v\n", b.sanitizeTelegramError(err))
 		return
 	}
-	resp, err := b.client.Do(req)
+	resp, err := b.apiClient.Do(req)
 	if err != nil {
 		fmt.Printf("getMe failed: %v\n", b.sanitizeTelegramError(err))
 		return
@@ -5760,7 +5929,7 @@ func (b *TelegramBot) getUpdates(offset int) ([]Update, error) {
 		query.Set("offset", strconv.Itoa(offset))
 	}
 	req.URL.RawQuery = query.Encode()
-	resp, err := b.client.Do(req)
+	resp, err := b.pollClient.Do(req)
 	if err != nil {
 		return nil, b.sanitizeTelegramError(err)
 	}

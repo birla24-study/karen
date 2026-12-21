@@ -82,7 +82,12 @@ func (b *TelegramBot) loadState() {
 	}
 	var payload telegramStateFile
 	if err := json.Unmarshal(data, &payload); err != nil {
-		fmt.Println("state load: corrupt telegram-state.json, starting fresh:", err)
+		corruptBackup := b.stateFile + ".corrupt-" + time.Now().Format("20060102-150405")
+		if rerr := os.WriteFile(corruptBackup, data, 0644); rerr == nil {
+			fmt.Printf("state load: corrupt telegram-state.json backed up to %s: %v\n", corruptBackup, err)
+		} else {
+			fmt.Println("state load: corrupt telegram-state.json, starting fresh:", err)
+		}
 		return
 	}
 	if payload.GlobalProfile != nil {
@@ -136,10 +141,32 @@ func (b *TelegramBot) saveStateLocked() {
 		return
 	}
 	tmp := b.stateFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		fmt.Printf("state save: open %s failed: %v\n", tmp, err)
 		return
 	}
-	_ = os.Rename(tmp, b.stateFile)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		fmt.Printf("state save: write %s failed: %v\n", tmp, err)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		fmt.Printf("state save: sync %s failed: %v\n", tmp, err)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		fmt.Printf("state save: close %s failed: %v\n", tmp, err)
+		return
+	}
+	if err := os.Rename(tmp, b.stateFile); err != nil {
+		_ = os.Remove(tmp)
+		fmt.Printf("state save: rename %s -> %s failed: %v\n", tmp, b.stateFile, err)
+	}
 }
 
 // getGlobalPrefs returns a copy of the global admin profile, or a zero-value
