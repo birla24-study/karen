@@ -7,7 +7,8 @@ accounts in order, and writes the first token that works to <out>/media-user-tok
 (token length L)" or a failure reason is printed.
 
 One attempt per account, no retries, so a wrong password can't turn into a lockout.
-An account that asks for a 2FA code is skipped (this helper is non-interactive).
+An account that asks for a 2FA code is prompted interactively when stdin is
+interactive (e.g. ./do-token.sh), or skipped in non-interactive runs.
 Exit status is 0 when a token was written, 1 otherwise; an existing token file is
 never touched on failure.
 """
@@ -109,7 +110,50 @@ class AppleMusicAuth:
         self.dev_token = token.group(0)
         return self.dev_token
 
-    def login(self, email, password):
+    def verify_2fa(self, auth_headers, signin_resp, label):
+        session_id = signin_resp.headers.get("X-Apple-ID-Session-Id", "")
+        scnt = signin_resp.headers.get("scnt", "")
+        if not session_id or not scnt:
+            raise Exception("2FA required but Apple returned no session headers")
+
+        h = dict(auth_headers)
+        h["X-Apple-ID-Session-Id"] = session_id
+        h["scnt"] = scnt
+
+        # Inspect auth state so Apple refreshes the 2FA session headers if needed.
+        info = self.s.get(AUTH_URL + "auth", headers=h, timeout=TIMEOUT)
+        if info.headers.get("scnt"):
+            h["scnt"] = info.headers["scnt"]
+        if info.headers.get("X-Apple-ID-Session-Id"):
+            h["X-Apple-ID-Session-Id"] = info.headers["X-Apple-ID-Session-Id"]
+
+        print("%s: 2FA code required (check your trusted Apple device)." % label, flush=True)
+        try:
+            code = input("%s: enter 6-digit 2FA code (blank to skip): " % label)
+        except EOFError:
+            raise TwoFactorRequired()
+        code = re.sub(r"[\s-]+", "", code)
+        if not code:
+            raise TwoFactorRequired()
+
+        r = self.s.post(
+            AUTH_URL + "auth/verify/trusteddevice/securitycode",
+            headers=h,
+            timeout=TIMEOUT,
+            json={"securityCode": {"code": code}},
+        )
+        if r.status_code not in (200, 204):
+            raise Exception("2FA verification failed (HTTP %d): %s" % (r.status_code, service_error(r)))
+        if r.headers.get("scnt"):
+            h["scnt"] = r.headers["scnt"]
+        if r.headers.get("X-Apple-ID-Session-Id"):
+            h["X-Apple-ID-Session-Id"] = r.headers["X-Apple-ID-Session-Id"]
+
+        r = self.s.get(AUTH_URL + "auth/2sv/trust", headers=h, timeout=TIMEOUT)
+        if r.status_code not in (200, 204):
+            raise Exception("2FA trust step failed (HTTP %d): %s" % (r.status_code, service_error(r)))
+
+    def login(self, email, password, label="account", interactive=False):
         frame_id = "auth-" + str(uuid4()).lower()
 
         # 1. Initialise sign-in and collect the base cookies.
@@ -175,8 +219,10 @@ class AppleMusicAuth:
                         json={"accountName": email, "c": c, "m1": b64enc(M1), "m2": b64enc(M2),
                               "rememberMe": "false"})
         if r.status_code == 409:
-            raise TwoFactorRequired()
-        if r.status_code != 200:
+            if not interactive:
+                raise TwoFactorRequired()
+            self.verify_2fa(auth_headers, r, label)
+        elif r.status_code != 200:
             raise Exception("authentication failed: " + service_error(r))
 
         # 7. Trade the session for the Apple Music media-user-token cookie.
@@ -218,6 +264,7 @@ def main():
             if os.path.isfile(candidate):
                 env_path = candidate
                 break
+    interactive = os.environ.get("INTERACTIVE", "") == "1" or sys.stdin.isatty()
     env = load_env(env_path)
     index, tried = 1, 0
     while env.get("APPLE_ID_%d" % index):
@@ -226,7 +273,7 @@ def main():
         tried += 1
         label = "account %d" % (index - 1)
         try:
-            token = AppleMusicAuth().login(email, password)
+            token = AppleMusicAuth().login(email, password, label=label, interactive=interactive)
         except TwoFactorRequired:
             print("%s: asks for a 2FA code, skipped" % label)
             continue
