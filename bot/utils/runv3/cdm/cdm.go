@@ -165,7 +165,7 @@ func (c *CDM) GetLicenseRequest() ([]byte, error) {
 		encryptedClientID := make([]byte, len(paddedClientID))
 		cipher.NewCBCEncrypter(block, cidIV[:]).CryptBlocks(encryptedClientID, paddedClientID)
 
-		if c.signedDeviceCertificate == nil || c.signedDeviceCertificate.XDeviceCertificate == nil {
+		if c.signedDeviceCertificate.XDeviceCertificate == nil {
 			return nil, errors.New("missing device certificate in privacy mode")
 		}
 		servicePublicKey, err := x509.ParsePKCS1PublicKey(c.signedDeviceCertificate.XDeviceCertificate.PublicKey)
