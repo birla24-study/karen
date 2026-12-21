@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"github.com/aead/cmac"
 	"google.golang.org/protobuf/proto"
 	"lukechampine.com/frand"
@@ -164,6 +165,9 @@ func (c *CDM) GetLicenseRequest() ([]byte, error) {
 		encryptedClientID := make([]byte, len(paddedClientID))
 		cipher.NewCBCEncrypter(block, cidIV[:]).CryptBlocks(encryptedClientID, paddedClientID)
 
+		if c.signedDeviceCertificate == nil || c.signedDeviceCertificate.XDeviceCertificate == nil {
+			return nil, errors.New("missing device certificate in privacy mode")
+		}
 		servicePublicKey, err := x509.ParsePKCS1PublicKey(c.signedDeviceCertificate.XDeviceCertificate.PublicKey)
 		if err != nil {
 			return nil, err
@@ -243,27 +247,45 @@ func (c *CDM) GetLicenseKeys(licenseRequest []byte, licenseResponse []byte) (key
 		return
 	}
 
-	unpad := func(b []byte) []byte {
+	unpad := func(b []byte) ([]byte, error) {
 		if len(b) == 0 {
-			return b
+			return nil, errors.New("empty decrypted key")
 		}
-		// pks padding is designed so that the value of all the padding bytes is
-		// the number of padding bytes repeated so to figure out how many
-		// padding bytes there are we can just look at the value of the last
-		// byte
-		// i.e if there are 6 padding bytes then it will look at like
-		// <data> 0x6 0x6 0x6 0x6 0x6 0x6
 		count := int(b[len(b)-1])
-		return b[0 : len(b)-count]
+		if count == 0 || count > len(b) || count > aes.BlockSize {
+			return nil, fmt.Errorf("invalid PKCS#7 padding count %d", count)
+		}
+		for i := len(b) - count; i < len(b); i++ {
+			if int(b[i]) != count {
+				return nil, errors.New("invalid PKCS#7 padding bytes")
+			}
+		}
+		return b[:len(b)-count], nil
+	}
+	if license.Msg == nil {
+		return nil, errors.New("license response missing Msg")
 	}
 	for _, key := range license.Msg.Key {
+		if key == nil || key.Type == nil {
+			return nil, errors.New("license key entry missing type")
+		}
+		if len(key.Iv) != aes.BlockSize {
+			return nil, fmt.Errorf("invalid key IV length: %d", len(key.Iv))
+		}
+		if len(key.Key) == 0 || len(key.Key)%aes.BlockSize != 0 {
+			return nil, fmt.Errorf("invalid encrypted key length: %d", len(key.Key))
+		}
 		decrypter := cipher.NewCBCDecrypter(encryptionKeyCipher, key.Iv)
 		decryptedKey := make([]byte, len(key.Key))
 		decrypter.CryptBlocks(decryptedKey, key.Key)
+		unpadded, uerr := unpad(decryptedKey)
+		if uerr != nil {
+			return nil, uerr
+		}
 		keys = append(keys, Key{
 			ID:    key.Id,
 			Type:  *key.Type,
-			Value: unpad(decryptedKey),
+			Value: unpadded,
 		})
 	}
 

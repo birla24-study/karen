@@ -104,9 +104,14 @@ func getSongLyrics(songId string, storefront string, token string, userToken str
 		return "", err
 	}
 	defer do.Body.Close()
+	if do.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("lyrics request failed: HTTP %d", do.StatusCode)
+	}
 	obj := new(SongLyrics)
-	_ = json.NewDecoder(do.Body).Decode(&obj)
-	if obj.Data != nil {
+	if err := json.NewDecoder(do.Body).Decode(&obj); err != nil {
+		return "", err
+	}
+	if len(obj.Data) > 0 {
 		if len(obj.Data[0].Attributes.Ttml) > 0 {
 			return obj.Data[0].Attributes.Ttml, nil
 		}
@@ -168,7 +173,11 @@ func TtmlToLrc(ttml string) (string, error) {
 	}
 
 	var lrcLines []string
-	timingAttr := parsedTTML.FindElement("tt").SelectAttr("itunes:timing")
+	ttEl := parsedTTML.FindElement("tt")
+	if ttEl == nil {
+		return "", errors.New("invalid TTML: missing tt element")
+	}
+	timingAttr := ttEl.SelectAttr("itunes:timing")
 	if timingAttr != nil {
 		if timingAttr.Value == "Word" {
 			lrc, err := conventSyllableTTMLToLRC(ttml)
@@ -186,7 +195,11 @@ func TtmlToLrc(ttml string) (string, error) {
 		}
 	}
 
-	for _, item := range parsedTTML.FindElement("tt").FindElement("body").ChildElements() {
+	bodyEl := ttEl.FindElement("body")
+	if bodyEl == nil {
+		return "", errors.New("invalid TTML: missing body element")
+	}
+	for _, item := range bodyEl.ChildElements() {
 		for _, lyric := range item.ChildElements() {
 			var h, m, s, ms int
 			beginAttr := lyric.SelectAttr("begin")
@@ -214,49 +227,47 @@ func TtmlToLrc(ttml string) (string, error) {
 			ms = ms / 10
 			var text, transText, translitText string
 			//GET trans and translit
-			if len(parsedTTML.FindElement("tt").FindElements("head")) > 0 {
-				if len(parsedTTML.FindElement("tt").FindElement("head").FindElements("metadata")) > 0 {
-					Metadata := parsedTTML.FindElement("tt").FindElement("head").FindElement("metadata")
-					if len(Metadata.FindElements("iTunesMetadata")) > 0 {
-						iTunesMetadata := Metadata.FindElement("iTunesMetadata")
-						if len(iTunesMetadata.FindElements("transliterations")) > 0 {
-							if len(iTunesMetadata.FindElement("transliterations").FindElements("transliteration")) > 0 {
-								xpath := fmt.Sprintf("text[@for='%s']", lyric.SelectAttr("itunes:key").Value)
-								translit := iTunesMetadata.FindElement("transliterations").FindElement("transliteration").FindElement(xpath)
-								if translit != nil {
-									if translit.SelectAttr("text") != nil {
-										translitText = translit.SelectAttr("text").Value
-									} else {
-										var translitTmp []string
-										for _, span := range translit.Child {
-											if c, ok := span.(*etree.CharData); ok {
-												translitTmp = append(translitTmp, c.Data)
-											} else if e, ok := span.(*etree.Element); ok {
-												translitTmp = append(translitTmp, e.Text())
+			if headEl := ttEl.FindElement("head"); headEl != nil {
+				if metadataEl := headEl.FindElement("metadata"); metadataEl != nil {
+					if iTunesMetadata := metadataEl.FindElement("iTunesMetadata"); iTunesMetadata != nil {
+						if keyAttr := lyric.SelectAttr("itunes:key"); keyAttr != nil {
+							if translitsEl := iTunesMetadata.FindElement("transliterations"); translitsEl != nil {
+								if translitEl := translitsEl.FindElement("transliteration"); translitEl != nil {
+									xpath := fmt.Sprintf("text[@for='%s']", keyAttr.Value)
+									if translit := translitEl.FindElement(xpath); translit != nil {
+										if textAttr := translit.SelectAttr("text"); textAttr != nil {
+											translitText = textAttr.Value
+										} else {
+											var translitTmp []string
+											for _, span := range translit.Child {
+												if c, ok := span.(*etree.CharData); ok {
+													translitTmp = append(translitTmp, c.Data)
+												} else if e, ok := span.(*etree.Element); ok {
+													translitTmp = append(translitTmp, e.Text())
+												}
 											}
+											translitText = strings.Join(translitTmp, "")
 										}
-										translitText = strings.Join(translitTmp, "")
 									}
 								}
 							}
-						}
-						if len(iTunesMetadata.FindElements("translations")) > 0 {
-							if len(iTunesMetadata.FindElement("translations").FindElements("translation")) > 0 {
-								xpath := fmt.Sprintf("//text[@for='%s']", lyric.SelectAttr("itunes:key").Value)
-								trans := iTunesMetadata.FindElement("translations").FindElement("translation").FindElement(xpath)
-								if trans != nil {
-									if trans.SelectAttr("text") != nil {
-										transText = trans.SelectAttr("text").Value
-									} else {
-										var transTmp []string
-										for _, span := range trans.Child {
-											if c, ok := span.(*etree.CharData); ok {
-												transTmp = append(transTmp, c.Data)
-											} else if e, ok := span.(*etree.Element); ok {
-												transTmp = append(transTmp, e.Text())
+							if transsEl := iTunesMetadata.FindElement("translations"); transsEl != nil {
+								if transEl := transsEl.FindElement("translation"); transEl != nil {
+									xpath := fmt.Sprintf("//text[@for='%s']", keyAttr.Value)
+									if trans := transEl.FindElement(xpath); trans != nil {
+										if textAttr := trans.SelectAttr("text"); textAttr != nil {
+											transText = textAttr.Value
+										} else {
+											var transTmp []string
+											for _, span := range trans.Child {
+												if c, ok := span.(*etree.CharData); ok {
+													transTmp = append(transTmp, c.Data)
+												} else if e, ok := span.(*etree.Element); ok {
+													transTmp = append(transTmp, e.Text())
+												}
 											}
+											transText = strings.Join(transTmp, "")
 										}
-										transText = strings.Join(transTmp, "")
 									}
 								}
 							}
@@ -264,18 +275,18 @@ func TtmlToLrc(ttml string) (string, error) {
 					}
 				}
 			}
-			if lyric.SelectAttr("text") == nil {
+			if textAttr := lyric.SelectAttr("text"); textAttr == nil {
 				var textTmp []string
 				for _, span := range lyric.Child {
-					if _, ok := span.(*etree.CharData); ok {
-						textTmp = append(textTmp, span.(*etree.CharData).Data)
-					} else {
-						textTmp = append(textTmp, span.(*etree.Element).Text())
+					if c, ok := span.(*etree.CharData); ok {
+						textTmp = append(textTmp, c.Data)
+					} else if e, ok := span.(*etree.Element); ok {
+						textTmp = append(textTmp, e.Text())
 					}
 				}
 				text = strings.Join(textTmp, "")
 			} else {
-				text = lyric.SelectAttr("text").Value
+				text = textAttr.Value
 			}
 			if len(transText) > 0 {
 				lrcLines = append(lrcLines, fmt.Sprintf("[%02d:%02d.%02d]%s", m, s, ms, transText))
@@ -323,7 +334,15 @@ func conventSyllableTTMLToLRC(ttml string) (string, error) {
 			return fmt.Sprintf("<%02d:%02d.%02d>", m, s, ms), nil
 		}
 	}
-	divs := parsedTTML.FindElement("tt").FindElement("body").FindElements("div")
+	ttEl := parsedTTML.FindElement("tt")
+	if ttEl == nil {
+		return "", errors.New("invalid TTML: missing tt element")
+	}
+	bodyEl := ttEl.FindElement("body")
+	if bodyEl == nil {
+		return "", errors.New("invalid TTML: missing body element")
+	}
+	divs := bodyEl.FindElements("div")
 	for _, div := range divs {
 		for _, item := range div.ChildElements() {     //LINES
 			var lrcSyllables []string
@@ -337,95 +356,98 @@ func conventSyllableTTMLToLRC(ttml string) (string, error) {
 					}
 					continue
 				}
-				lyric := lyrics.(*etree.Element)
-				if lyric.SelectAttr("begin") == nil {
+				lyric, ok := lyrics.(*etree.Element)
+				if !ok || lyric == nil {
 					continue
 				}
-				beginTime, err := parseTime(lyric.SelectAttr("begin").Value, i)
-				if err != nil {
-						return "", err
+				beginAttr := lyric.SelectAttr("begin")
+				if beginAttr == nil {
+					continue
 				}
-
-				endTime, err = parseTime(lyric.SelectAttr("end").Value, 1)
+				beginTime, err := parseTime(beginAttr.Value, i)
+				if err != nil {
+					return "", err
+				}
+				endAttr := lyric.SelectAttr("end")
+				if endAttr == nil {
+					continue
+				}
+				endTime, err = parseTime(endAttr.Value, 1)
 				if err != nil {
 					return "", err
 				}
 				var text string
-				if lyric.SelectAttr("text") == nil {
+				if textAttr := lyric.SelectAttr("text"); textAttr == nil {
 					var textTmp []string
 					for _, span := range lyric.Child {
-						if _, ok := span.(*etree.CharData); ok {
-							textTmp = append(textTmp, span.(*etree.CharData).Data)
-						} else {
-							textTmp = append(textTmp, span.(*etree.Element).Text())
+						if c, ok := span.(*etree.CharData); ok {
+							textTmp = append(textTmp, c.Data)
+						} else if e, ok := span.(*etree.Element); ok {
+							textTmp = append(textTmp, e.Text())
 						}
 					}
 					text = strings.Join(textTmp, "")
 				} else {
-					text = lyric.SelectAttr("text").Value
+					text = textAttr.Value
 				}
 				lrcSyllables = append(lrcSyllables, fmt.Sprintf("%s%s", beginTime, text))
 				if i == 0 {
-					transBeginTime, _ := parseTime(lyric.SelectAttr("begin").Value, -1)
+					transBeginTime, _ := parseTime(beginAttr.Value, -1)
 					sharedTimestamp := ""
-					if len(parsedTTML.FindElement("tt").FindElements("head")) > 0 {
-						if len(parsedTTML.FindElement("tt").FindElement("head").FindElements("metadata")) > 0 {
-							Metadata := parsedTTML.FindElement("tt").FindElement("head").FindElement("metadata")
-							if len(Metadata.FindElements("iTunesMetadata")) > 0 {
-								iTunesMetadata := Metadata.FindElement("iTunesMetadata")
-								if len(iTunesMetadata.FindElements("transliterations")) > 0 {
-									if len(iTunesMetadata.FindElement("transliterations").FindElements("transliteration")) > 0 {
-										xpath := fmt.Sprintf("text[@for='%s']", item.SelectAttr("itunes:key").Value)
-										trans := iTunesMetadata.FindElement("transliterations").FindElement("transliteration").FindElement(xpath)
-										// Get text content
-										var transTxtParts []string
-										var transStartTime string
-										for i, span := range trans.ChildElements() {
-											if span.Tag == "span" {
-												spanBegin := span.SelectAttrValue("begin", "")
-												spanText := span.Text()
-												if spanBegin == "" {
-													continue
+					if headEl := ttEl.FindElement("head"); headEl != nil {
+						if metadataEl := headEl.FindElement("metadata"); metadataEl != nil {
+							if iTunesMetadata := metadataEl.FindElement("iTunesMetadata"); iTunesMetadata != nil {
+								if itemKeyAttr := item.SelectAttr("itunes:key"); itemKeyAttr != nil {
+									if translitsEl := iTunesMetadata.FindElement("transliterations"); translitsEl != nil {
+										if translitEl := translitsEl.FindElement("transliteration"); translitEl != nil {
+											xpath := fmt.Sprintf("text[@for='%s']", itemKeyAttr.Value)
+											if trans := translitEl.FindElement(xpath); trans != nil {
+												var transTxtParts []string
+												var transStartTime string
+												for idx, span := range trans.ChildElements() {
+													if span.Tag == "span" {
+														spanBegin := span.SelectAttrValue("begin", "")
+														spanText := span.Text()
+														if spanBegin == "" {
+															continue
+														}
+														timestamp, err := parseTime(spanBegin, 2)
+														if err != nil {
+															return "", err
+														}
+														if idx == 0 {
+															transStartTime, _ = parseTime(spanBegin, -1)
+															sharedTimestamp = transStartTime
+														}
+														transTxtParts = append(transTxtParts, fmt.Sprintf("%s%s", timestamp, spanText))
+													}
 												}
-												// Get timestamp
-												timestamp, err := parseTime(spanBegin, 2)
-												if err != nil {
-													return "", err
-												}
-												if i == 0 {
-													// For [mm:ss.xx] prefix
-													transStartTime, _ = parseTime(spanBegin, -1)
-													sharedTimestamp = transStartTime
-												}
-												transTxtParts = append(transTxtParts, fmt.Sprintf("%s%s", timestamp, spanText))
+												translitLine = fmt.Sprintf("%s%s", transStartTime, strings.Join(transTxtParts, " "))
 											}
 										}
-										translitLine = fmt.Sprintf("%s%s", transStartTime, strings.Join(transTxtParts, " "))
 									}
-								}
-								if len(iTunesMetadata.FindElements("translations")) > 0 {
-									if len(iTunesMetadata.FindElement("translations").FindElements("translation")) > 0 {
-										xpath := fmt.Sprintf("//text[@for='%s']", item.SelectAttr("itunes:key").Value)
-										trans := iTunesMetadata.FindElement("translations").FindElement("translation").FindElement(xpath)
-										var transTxt string
-										if trans.SelectAttr("text") == nil {
-											var textTmp []string
-											for _, span := range trans.Child {
-												if _, ok := span.(*etree.CharData); ok {
-													textTmp = append(textTmp, span.(*etree.CharData).Data)
-												} /*else {
-													textTmp = append(textTmp, span.(*etree.Element).Text())
-												}*/
+									if transsEl := iTunesMetadata.FindElement("translations"); transsEl != nil {
+										if transEl := transsEl.FindElement("translation"); transEl != nil {
+											xpath := fmt.Sprintf("//text[@for='%s']", itemKeyAttr.Value)
+											if trans := transEl.FindElement(xpath); trans != nil {
+												var transTxt string
+												if transTextAttr := trans.SelectAttr("text"); transTextAttr == nil {
+													var textTmp []string
+													for _, span := range trans.Child {
+														if c, ok := span.(*etree.CharData); ok {
+															textTmp = append(textTmp, c.Data)
+														}
+													}
+													transTxt = strings.Join(textTmp, "")
+												} else {
+													transTxt = transTextAttr.Value
+												}
+												if sharedTimestamp != "" {
+													transLine = sharedTimestamp + transTxt
+												} else {
+													transLine = transBeginTime + transTxt
+												}
 											}
-											transTxt = strings.Join(textTmp, "")
-										} else {
-											transTxt = trans.SelectAttr("text").Value
-										}
-										//fmt.Println(transTxt)
-										if sharedTimestamp != "" {
-											transLine = sharedTimestamp + transTxt
-										} else {
-											transLine = transBeginTime + transTxt
 										}
 									}
 								}

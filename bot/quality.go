@@ -376,7 +376,8 @@ func bestQualitySummary(reports []*trackQualityReport) string {
 			continue
 		}
 		if best == nil || formatRank(q.Format) < formatRank(best.Format) ||
-			q.BitDepth > best.BitDepth || (q.BitDepth == best.BitDepth && q.SampleRate > best.SampleRate) {
+			(formatRank(q.Format) == formatRank(best.Format) &&
+				(q.BitDepth > best.BitDepth || (q.BitDepth == best.BitDepth && q.SampleRate > best.SampleRate))) {
 			best = q
 		}
 	}

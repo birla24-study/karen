@@ -285,10 +285,6 @@ func existingFileMatchesTarget(ctx context.Context, path string, rs *RipState, c
 	case rs.aac():
 		return strings.Contains(codec, "aac")
 	case rs.Prefs != nil && rs.Prefs.Quality == "hires":
-		// Re-rip if the cached file was previously downsampled to Red Book.
-		if (codec == "alac" || codec == "flac") && sampleRate == 44100 && bitDepth == 16 {
-			return false
-		}
 		return codec == "alac" || codec == "flac"
 	default:
 		if cfg.AlacMax > 0 && sampleRate > cfg.AlacMax {
@@ -600,6 +596,9 @@ func getUrlArtistName(artistUrl string, token string) (string, string, error) {
 	err = json.NewDecoder(do.Body).Decode(&obj)
 	if err != nil {
 		return "", "", err
+	}
+	if len(obj.Data) == 0 {
+		return "", "", errors.New("artist response contained no data")
 	}
 	return obj.Data[0].Attributes.Name, obj.Data[0].ID, nil
 }
@@ -1227,6 +1226,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		}
 		fmt.Println("Unavailable, trying to dl aac-lc")
 		needDlAacLc = true
+		track.Codec = "AAC"
 	}
 
 	// If AAC-LC, get M3U8 via WebPlayback; otherwise use track.M3u8
@@ -1407,6 +1407,14 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		}
 		existsOriginal = false
 	}
+	dlPath := trackPath
+	if rs.noCache() && isInUse(trackPath) {
+		// Another concurrent rip is still reading trackPath; stage to a unique
+		// temp file and atomically rename into place once ready.
+		dlPath = filepath.Join(track.SaveDir, fmt.Sprintf(".nocache-%d-%s", time.Now().UnixNano(), filepath.Base(trackPath)))
+		defer os.Remove(dlPath)
+		existsOriginal = false
+	}
 	if existsOriginal {
 		fmt.Println("Track already exists locally.")
 		track.SavePath = trackPath
@@ -1460,7 +1468,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	// locally in Karen, in parallel batches, while later segments keep downloading.
 	err = withWrapperRetry(ctx, "DownloadAndDecrypt", func(wm *wmclient.Client) error {
 		track.WorkerID = "temari"
-		return wmclient.DownloadAndDecrypt(ctx, wm, track.ID, downloadM3u8, trackPath, rs.atmos(), wmclient.ProgressFunc(trackProgress))
+		return wmclient.DownloadAndDecrypt(ctx, wm, track.ID, downloadM3u8, dlPath, rs.atmos(), wmclient.ProgressFunc(trackProgress))
 	})
 	if err != nil && errors.Is(err, wmclient.ErrNoFairPlayKey) {
 		// No FairPlay key for this track — Widevine/PlayReady-only content the
@@ -1480,7 +1488,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		wvCtx, wvCancel := context.WithTimeout(ctx, 6*time.Minute)
 		done := make(chan error, 1)
 		go func() {
-			_, e := runv3.Run(wvCtx, track.ID, trackPath, token, mediaUserToken(), false, "", runv3.ProgressFunc(trackProgress))
+			_, e := runv3.Run(wvCtx, track.ID, dlPath, token, mediaUserToken(), false, "", runv3.ProgressFunc(trackProgress))
 			done <- e
 		}()
 		var werr error
@@ -1512,20 +1520,22 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	{
 		// Remux fMP4 → flat MP4 so go-mp4tag can tag it safely.
 		// ffmpeg stream-copy is significantly faster than MP4Box -add.
-		remuxPath := trackPath + ".remux.m4a"
+		remuxPath := dlPath + ".remux.m4a"
 		remuxCmd := exec.CommandContext(ctx, "ffmpeg",
 			"-y",
-			"-i", trackPath,
+			"-i", dlPath,
 			"-c", "copy",
 			remuxPath,
 		)
 		if out, err := remuxCmd.CombinedOutput(); err != nil {
+			_ = os.Remove(remuxPath)
 			fmt.Printf("Failed to remux fMP4: %v. Output: %s\n", err, string(out))
 			recordDownloadFailure(ctx, "%s: ffmpeg remux failed: %v, output: %s", track.Name, err, string(out))
 			ctr.Inc(&ctr.Error)
 			return trackRetryableFailure
 		}
-		if err := os.Rename(remuxPath, trackPath); err != nil {
+		if err := os.Rename(remuxPath, dlPath); err != nil {
+			_ = os.Remove(remuxPath)
 			fmt.Println("Failed to replace with remuxed file:", err)
 			recordDownloadFailure(ctx, "%s: rename failed: %v", track.Name, err)
 			ctr.Inc(&ctr.Error)
@@ -1537,9 +1547,9 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	// a 16/44.1 variant (or inflates/mislabeled manifests). Probe the real file and
 	// downsample with ffmpeg before tagging / optional FLAC conversion.
 	if rs.isRedBook() && track.Codec == "ALAC" {
-		if codec, sr, bd := probeAudioSpec(ctx, trackPath); codec == "alac" && (sr != 44100 || bd != 16) {
+		if codec, sr, bd := probeAudioSpec(ctx, dlPath); codec == "alac" && (sr != 44100 || bd != 16) {
 			fmt.Printf("Red Book requested; resampling %d-bit/%d Hz ALAC -> 16-bit/44.1 kHz via ffmpeg\n", bd, sr)
-			if err := resampleToRedBook(ctx, trackPath, trackProgress); err != nil {
+			if err := resampleToRedBook(ctx, dlPath, trackProgress); err != nil {
 				fmt.Println("Red Book resample failed:", err)
 				recordDownloadFailure(ctx, "%s: %v", track.Name, err)
 				ctr.Inc(&ctr.Error)
@@ -1559,13 +1569,24 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		}
 	}
 
-	track.SavePath = trackPath
+	track.SavePath = dlPath
 	err = writeMP4Tags(track, lrc, &cfg)
 	if err != nil {
+		if track.CoverPath != "" && (strings.Contains(track.PreID, "pl.") || strings.Contains(track.PreID, "ra.")) && cfg.DlAlbumcoverForPlaylist {
+			_ = os.Remove(track.CoverPath)
+		}
 		fmt.Println("\u26A0 Failed to write tags in media:", err)
 		recordDownloadFailure(ctx, "%s: failed to write MP4 tags: %v", track.Name, err)
 		ctr.Inc(&ctr.Error)
 		return trackRetryableFailure
+	}
+	if dlPath != trackPath {
+		if err := os.Rename(dlPath, trackPath); err != nil {
+			recordDownloadFailure(ctx, "%s: rename staged track failed: %v", track.Name, err)
+			ctr.Inc(&ctr.Error)
+			return trackRetryableFailure
+		}
+		track.SavePath = trackPath
 	}
 
 	convertIfNeeded(&cfg, track, lrc, trackProgress)
@@ -1595,11 +1616,14 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 	}
 	fmt.Println(" -", station.Type)
 	meta := station.Resp
+	if len(meta.Data) == 0 {
+		return errors.New("station response contained no data")
+	}
 
 	// Live radio (e.g. Apple Music 1) is a continuous broadcast with no finite asset —
 	// the stream path would chase a VOD index that doesn't exist and die with a cryptic
 	// subprocess error. Bail out early with a message the user can actually act on.
-	if len(meta.Data) > 0 && meta.Data[0].Attributes.IsLive {
+	if meta.Data[0].Attributes.IsLive {
 		return errors.New("this is a live radio station (continuous broadcast) — it can't be downloaded as a file")
 	}
 
@@ -1655,6 +1679,8 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 	covPath, err := writeCoverWithConfig(&cfg, playlistFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
 	if err != nil {
 		fmt.Println("Failed to write cover.")
+	} else if covPath != "" {
+		rs.retain(covPath)
 	}
 	station.CoverPath = covPath
 
@@ -1726,9 +1752,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			})
 			if rs.hasTrackHandler() {
 				rs.streamTrack(ctx, trackPath)
-				if covPath != "" && !isInUse(covPath) {
-					_ = os.Remove(covPath)
-				}
+				rs.removeFlushedFiles([]string{covPath})
 				_ = os.Remove(playlistFolderPath)
 			}
 
@@ -1762,7 +1786,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 		if cfg.EmbedCover {
 			tags = append(tags, fmt.Sprintf("cover=%s", station.CoverPath))
 		}
-		tagsString := strings.Join(tags, ":")
+		tagsString := joinMP4BoxTags(tags)
 		cmd := exec.CommandContext(ctx, "MP4Box", "-itags", tagsString, trackPath)
 		if err := cmd.Run(); err != nil {
 			fmt.Printf("Embed failed: %v\n", err)
@@ -1780,9 +1804,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 		})
 		if rs.hasTrackHandler() {
 			rs.streamTrack(ctx, trackPath)
-			if covPath != "" && !isInUse(covPath) {
-				_ = os.Remove(covPath)
-			}
+			rs.removeFlushedFiles([]string{covPath})
 			_ = os.Remove(playlistFolderPath)
 		}
 		return nil
@@ -1824,6 +1846,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			trackIdx := i - 1
 			outcome := runTrackAttempt(&station.Tracks[trackIdx], token, ctx)
 			if outcome == trackRetryableFailure && ctx.Err() == nil {
+				rs.ctr().ReconcileErrorRetry()
 				prepareTrackRetry(&station.Tracks[trackIdx], cfg)
 				outcome = runTrackAttempt(&station.Tracks[trackIdx], token, ctx)
 			}
@@ -1832,9 +1855,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			}
 			rs.trackDone()
 		}
-		if covPath != "" && !isInUse(covPath) {
-			_ = os.Remove(covPath)
-		}
+		rs.removeFlushedFiles([]string{covPath})
 		_ = os.Remove(playlistFolderPath)
 		return nil
 	}
@@ -1998,6 +2019,9 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 		return err
 	}
 	meta := album.Resp
+	if len(meta.Data) == 0 {
+		return errors.New("album response contained no data")
+	}
 	if debug_mode {
 		fmt.Println(meta.Data[0].Attributes.ArtistName)
 		fmt.Println(meta.Data[0].Attributes.Name)
@@ -2014,7 +2038,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 			}
 
 			var m3u8Url string
-			if manifest.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls != "" {
+			if len(manifest.Data) > 0 && manifest.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls != "" {
 				m3u8Url = manifest.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls
 			}
 
@@ -2070,11 +2094,11 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 			Quality = fmt.Sprintf("%dKbps", cfg.AtmosMax-2000)
 		} else if (rs.aac() || forceAAC) && (cfg.AacType == "" || cfg.AacType == "aac-lc") {
 			Quality = "256Kbps"
-		} else {
+		} else if len(meta.Data[0].Relationships.Tracks.Data) > 0 {
 			manifest1, err := ampapi.GetSongResp(storefront, meta.Data[0].Relationships.Tracks.Data[0].ID, album.Language, token)
 			if err != nil {
 				fmt.Println("Failed to get manifest.\n", err)
-			} else {
+			} else if len(manifest1.Data) > 0 {
 				if manifest1.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls == "" {
 					Quality = "256Kbps"
 				} else {
@@ -2144,6 +2168,8 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 	covPath, err := writeCoverWithConfig(&cfg, albumFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
 	if err != nil {
 		fmt.Println("Failed to write cover.")
+	} else if covPath != "" {
+		rs.retain(covPath)
 	}
 	if ripStateFrom(ctx).ripConfig().SaveAnimatedArtwork && meta.Data[0].Attributes.EditorialVideo.MotionDetailSquare.Video != "" {
 		fmt.Println("Found Animation Artwork.")
@@ -2255,6 +2281,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 				ctr.Inc(&ctr.Total)
 				ctr.Inc(&ctr.Success)
 				outcomes[i-1] = trackSucceeded
+				rs.trackDone()
 				continue
 			}
 			if !isInArray(selected, i) {
@@ -2266,6 +2293,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 			trackIdx := i - 1
 			outcomes[trackIdx] = runTrackAttempt(&album.Tracks[trackIdx], token, ctx)
 			if outcomes[trackIdx] == trackRetryableFailure && ctx.Err() == nil {
+				ctr.ReconcileErrorRetry()
 				prepareTrackRetry(&album.Tracks[trackIdx], cfg)
 				outcomes[trackIdx] = runTrackAttempt(&album.Tracks[trackIdx], token, ctx)
 			}
@@ -2275,9 +2303,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 			rs.trackDone()
 		}
 		reconcileRelease(albumId, album.SaveName, album.Tracks, selected, outcomes, token, ctx, nil)
-		if covPath != "" && !isInUse(covPath) {
-			_ = os.Remove(covPath)
-		}
+		rs.removeFlushedFiles([]string{covPath})
 		_ = os.Remove(albumFolderPath)
 		return nil
 	}
@@ -2289,6 +2315,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 			ctr.Inc(&ctr.Total)
 			ctr.Inc(&ctr.Success)
 			outcomes[i-1] = trackSucceeded
+			rs.trackDone()
 			continue
 		}
 		if !isInArray(selected, i) {
@@ -2326,6 +2353,9 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		return err
 	}
 	meta := playlist.Resp
+	if len(meta.Data) == 0 {
+		return errors.New("playlist response contained no data")
+	}
 	if debug_mode {
 		fmt.Println(meta.Data[0].Attributes.ArtistName)
 		fmt.Println(meta.Data[0].Attributes.Name)
@@ -2342,7 +2372,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 			}
 
 			var m3u8Url string
-			if manifest.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls != "" {
+			if len(manifest.Data) > 0 && manifest.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls != "" {
 				m3u8Url = manifest.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls
 			}
 
@@ -2391,11 +2421,11 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 			Quality = fmt.Sprintf("%dKbps", cfg.AtmosMax-2000)
 		} else if (rs.aac() || forceAAC) && (cfg.AacType == "" || cfg.AacType == "aac-lc") {
 			Quality = "256Kbps"
-		} else {
+		} else if len(meta.Data[0].Relationships.Tracks.Data) > 0 {
 			manifest1, err := ampapi.GetSongResp(storefront, meta.Data[0].Relationships.Tracks.Data[0].ID, playlist.Language, token)
 			if err != nil {
 				fmt.Println("Failed to get manifest.\n", err)
-			} else {
+			} else if len(manifest1.Data) > 0 {
 				if manifest1.Data[0].Attributes.ExtendedAssetUrls.EnhancedHls == "" {
 					Quality = "256Kbps"
 				} else {
@@ -2443,6 +2473,8 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 	covPath, err := writeCoverWithConfig(&cfg, playlistFolderPath, "cover", meta.Data[0].Attributes.Artwork.URL)
 	if err != nil {
 		fmt.Println("Failed to write cover.")
+	} else if covPath != "" {
+		rs.retain(covPath)
 	}
 
 	for i := range playlist.Tracks {
@@ -2529,6 +2561,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 			if rs.isDone(playlistId, i) {
 				ctr.Inc(&ctr.Total)
 				ctr.Inc(&ctr.Success)
+				rs.trackDone()
 				continue
 			}
 			if !isInArray(selected, i) {
@@ -2540,6 +2573,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 			trackIdx := i - 1
 			outcome := runTrackAttempt(&playlist.Tracks[trackIdx], token, ctx)
 			if outcome == trackRetryableFailure && ctx.Err() == nil {
+				ctr.ReconcileErrorRetry()
 				prepareTrackRetry(&playlist.Tracks[trackIdx], cfg)
 				outcome = runTrackAttempt(&playlist.Tracks[trackIdx], token, ctx)
 			}
@@ -2548,9 +2582,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 			}
 			rs.trackDone()
 		}
-		if covPath != "" && !isInUse(covPath) {
-			_ = os.Remove(covPath)
-		}
+		rs.removeFlushedFiles([]string{covPath})
 		_ = os.Remove(playlistFolderPath)
 		return nil
 	}
@@ -2567,6 +2599,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		if rs.isDone(playlistId, i) {
 			ctr.Inc(&ctr.Total)
 			ctr.Inc(&ctr.Success)
+			rs.trackDone()
 			continue
 		}
 		if !isInArray(selected, i) {
@@ -3132,7 +3165,7 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	}
 	defer os.Remove(covPath)
 
-	tagsString := strings.Join(tags, ":")
+	tagsString := joinMP4BoxTags(tags)
 	if progress != nil {
 		progress("Remuxing", 0, 0)
 	}
@@ -3148,6 +3181,16 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	// cached path above).
 	registerMV()
 	return nil
+}
+
+func joinMP4BoxTags(tags []string) string {
+	escaped := make([]string, len(tags))
+	for i, tag := range tags {
+		// MP4Box -itags splits tags on ':' — escape backslashes and colons inside values.
+		s := strings.ReplaceAll(tag, `\`, `\\`)
+		escaped[i] = strings.ReplaceAll(s, `:`, `\:`)
+	}
+	return strings.Join(escaped, ":")
 }
 
 func extractMvAudio(c, mvAudioType string) (string, error) {

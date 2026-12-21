@@ -261,17 +261,25 @@ func (f FloodWaitMiddleware) Handle(next tg.Invoker) telegram.InvokeFunc {
 	return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
 		var slept time.Duration
 		for {
-			before := time.Now()
 			err := next.Invoke(ctx, input, output)
 			if err == nil {
 				return nil
 			}
-			// tgerr.FloodWait sleeps internally (respecting ctx) and reports whether
-			// the error was a FLOOD_WAIT. We approximate the slept duration from the
-			// time spent in this Invoke call and stop once it exceeds the cap.
-			if waited, _ := tgerr.FloodWait(ctx, err); waited {
+			remaining := maxFloodWaitTotal - slept
+			if remaining <= 0 {
+				fmt.Printf("FLOOD_WAIT exceeded cap (%s slept) on %T; aborting RPC so caller can fall back.\n", slept.Truncate(time.Second), input)
+				return err
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, remaining)
+			before := time.Now()
+			waited, waitErr := tgerr.FloodWait(waitCtx, err)
+			cancel()
+			if waited {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				slept += time.Since(before)
-				if slept >= maxFloodWaitTotal {
+				if waitErr != nil || slept >= maxFloodWaitTotal {
 					fmt.Printf("FLOOD_WAIT exceeded cap (%s slept) on %T; aborting RPC so caller can fall back.\n", slept.Truncate(time.Second), input)
 					return err
 				}
@@ -568,8 +576,9 @@ func (m *MTProtoClient) UploadAndSendAudioWithPhase(
 	if phase == "" {
 		phase = "Uploading"
 	}
+	rnd := cryptoRandID()
 	return m.withUploadRetry(ctx, "audio upload", func(api *tg.Client) error {
-		return m.uploadAndSendAudioOnce(api, chatID, filePath, title, performer, durationSecs, caption, thumbPath, replyToID, phase, status, ctx)
+		return m.uploadAndSendAudioOnce(api, chatID, filePath, title, performer, durationSecs, caption, thumbPath, replyToID, phase, rnd, status, ctx)
 	})
 }
 
@@ -585,6 +594,7 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 	thumbPath string,
 	replyToID int,
 	phase string,
+	rnd int64,
 	status *DownloadStatus,
 	ctx context.Context,
 ) error {
@@ -651,7 +661,7 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 		Peer:     peer,
 		Media:    media,
 		Message:  caption,
-		RandomID: cryptoRandID(),
+		RandomID: rnd,
 	}
 	if replyToID > 0 {
 		req.ReplyTo = &tg.InputReplyToMessage{
@@ -660,15 +670,7 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 		req.SetFlags()
 	}
 
-	// Send with FLOOD_WAIT retry
-	_, err = api.MessagesSendMedia(ctx, req)
-	if waited, _ := tgerr.FloodWait(ctx, err); waited {
-		fmt.Println("FLOOD_WAIT for audio, retrying...")
-		// Reuse the original RandomID so Telegram deduplicates the resend — a fresh
-		// RandomID would post a duplicate if the first send committed server-side.
-		_, err = api.MessagesSendMedia(ctx, req)
-	}
-	if err != nil {
+	if _, err = api.MessagesSendMedia(ctx, req); err != nil {
 		return fmt.Errorf("failed to send audio via MTProto: %w", err)
 	}
 
@@ -858,8 +860,9 @@ func (m *MTProtoClient) UploadAndSendDocument(
 	status *DownloadStatus,
 	ctx context.Context,
 ) error {
+	rnd := cryptoRandID()
 	return m.withUploadRetry(ctx, "document upload", func(api *tg.Client) error {
-		return m.uploadAndSendDocumentOnce(api, chatID, filePath, displayName, caption, replyToID, status, ctx)
+		return m.uploadAndSendDocumentOnce(api, chatID, filePath, displayName, caption, replyToID, rnd, status, ctx)
 	})
 }
 
@@ -871,6 +874,7 @@ func (m *MTProtoClient) uploadAndSendDocumentOnce(
 	displayName string,
 	caption string,
 	replyToID int,
+	rnd int64,
 	status *DownloadStatus,
 	ctx context.Context,
 ) error {
@@ -906,7 +910,7 @@ func (m *MTProtoClient) uploadAndSendDocumentOnce(
 		Peer:     peer,
 		Media:    media,
 		Message:  caption,
-		RandomID: cryptoRandID(),
+		RandomID: rnd,
 	}
 	if replyToID > 0 {
 		req.ReplyTo = &tg.InputReplyToMessage{
@@ -915,13 +919,7 @@ func (m *MTProtoClient) uploadAndSendDocumentOnce(
 		req.SetFlags()
 	}
 
-	_, err = api.MessagesSendMedia(ctx, req)
-	if waited, _ := tgerr.FloodWait(ctx, err); waited {
-		fmt.Println("FLOOD_WAIT for document, retrying...")
-		// Reuse the original RandomID so Telegram deduplicates the resend.
-		_, err = api.MessagesSendMedia(ctx, req)
-	}
-	if err != nil {
+	if _, err = api.MessagesSendMedia(ctx, req); err != nil {
 		return fmt.Errorf("failed to send document via MTProto: %w", err)
 	}
 
@@ -943,8 +941,9 @@ func (m *MTProtoClient) UploadAndSendVideo(
 	status *DownloadStatus,
 	ctx context.Context,
 ) error {
+	rnd := cryptoRandID()
 	return m.withUploadRetry(ctx, "video upload", func(api *tg.Client) error {
-		return m.uploadAndSendVideoOnce(api, chatID, filePath, caption, durationSecs, width, height, thumbPath, replyToID, status, ctx)
+		return m.uploadAndSendVideoOnce(api, chatID, filePath, caption, durationSecs, width, height, thumbPath, replyToID, rnd, status, ctx)
 	})
 }
 
@@ -959,6 +958,7 @@ func (m *MTProtoClient) uploadAndSendVideoOnce(
 	height int,
 	thumbPath string,
 	replyToID int,
+	rnd int64,
 	status *DownloadStatus,
 	ctx context.Context,
 ) error {
@@ -1018,7 +1018,7 @@ func (m *MTProtoClient) uploadAndSendVideoOnce(
 		Peer:     peer,
 		Media:    media,
 		Message:  caption,
-		RandomID: cryptoRandID(),
+		RandomID: rnd,
 	}
 	if replyToID > 0 {
 		req.ReplyTo = &tg.InputReplyToMessage{
@@ -1027,13 +1027,7 @@ func (m *MTProtoClient) uploadAndSendVideoOnce(
 		req.SetFlags()
 	}
 
-	_, err = api.MessagesSendMedia(ctx, req)
-	if waited, _ := tgerr.FloodWait(ctx, err); waited {
-		fmt.Println("FLOOD_WAIT for video, retrying...")
-		// Reuse the original RandomID so Telegram deduplicates the resend.
-		_, err = api.MessagesSendMedia(ctx, req)
-	}
-	if err != nil {
+	if _, err = api.MessagesSendMedia(ctx, req); err != nil {
 		return fmt.Errorf("failed to send video via MTProto: %w", err)
 	}
 
@@ -1196,10 +1190,6 @@ func (m *MTProtoClient) uploadDocToDumpOnce(api *tg.Client, dumpChatID int64, fi
 	req.SetFlags()
 
 	updates, err := api.MessagesSendMedia(ctx, req)
-	if waited, _ := tgerr.FloodWait(ctx, err); waited {
-		fmt.Println("FLOOD_WAIT sending to dump, retrying...")
-		updates, err = api.MessagesSendMedia(ctx, req)
-	}
 	if err != nil {
 		return 0, fmt.Errorf("failed to send to dump via MTProto: %w", err)
 	}
@@ -1325,7 +1315,7 @@ func (s *FileSessionStorage) LoadSession(_ context.Context) ([]byte, error) {
 	defer s.mu.Unlock()
 
 	if s.data != nil {
-		return s.data, nil
+		return append([]byte(nil), s.data...), nil
 	}
 	data, err := os.ReadFile(s.Path)
 	if os.IsNotExist(err) {
@@ -1334,21 +1324,30 @@ func (s *FileSessionStorage) LoadSession(_ context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.data = data
+	s.data = append([]byte(nil), data...)
 	return data, nil
 }
 
-// StoreSession writes the session to disk.
+// StoreSession writes the session to disk atomically.
 func (s *FileSessionStorage) StoreSession(_ context.Context, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.data = data
+	cp := append([]byte(nil), data...)
+	s.data = cp
 	dir := filepath.Dir(s.Path)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
 	}
-	return os.WriteFile(s.Path, data, 0o600)
+	tmp := s.Path + ".tmp"
+	if err := os.WriteFile(tmp, cp, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, s.Path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

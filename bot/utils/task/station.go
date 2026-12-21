@@ -94,13 +94,17 @@ func (a *Station) GetResp(mutoken, token, l string) error {
 			PreID:     a.ID,
 			AlbumData: albumResp.Data[0],
 		})
-		a.Tracks[i].PlaylistData.Attributes.Name = a.Name
-		a.Tracks[i].PlaylistData.Attributes.ArtistName = "Apple Music Station"
+		last := len(a.Tracks) - 1
+		a.Tracks[last].PlaylistData.Attributes.Name = a.Name
+		a.Tracks[last].PlaylistData.Attributes.ArtistName = "Apple Music Station"
 	}
 	return nil
 }
 
 func (a *Station) GetArtwork() string {
+	if len(a.Resp.Data) == 0 {
+		return ""
+	}
 	return a.Resp.Data[0].Attributes.Artwork.URL
 }
 

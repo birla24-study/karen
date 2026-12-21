@@ -111,11 +111,12 @@ type TelegramBot struct {
 	askMu       sync.Mutex
 	pendingAsks map[string]*pendingAsk
 
-	queueMu       sync.Mutex
-	downloadQueue chan *downloadRequest
-	queuedReqs    []*downloadRequest // display-only mirror of downloadQueue for status board (guarded by queueMu)
-	inProgress    bool
-	activeReq     *downloadRequest
+	queueMu     sync.Mutex
+	queuedReqs  []*downloadRequest // download queue (guarded by queueMu)
+	queueCap    int
+	queueNotify chan struct{}
+	inProgress  bool
+	activeReq   *downloadRequest
 
 	// activeBoards is the per-task render/data source keyed by taskID (guarded by queueMu).
 	activeBoards map[string]*DownloadStatus
@@ -491,7 +492,8 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 		searchLimit:     searchLimit,
 		maxFileBytes:    maxFileBytes,
 		pending:         make(map[string]*PendingSelection),
-		downloadQueue:   make(chan *downloadRequest, defaultQueueSize),
+		queueCap:        defaultQueueSize,
+		queueNotify:     make(chan struct{}, 1),
 		activeBoards:    make(map[string]*DownloadStatus),
 		chatBoards:      make(map[int64]*chatBoard),
 		cacheFile:       cacheFile,
@@ -677,17 +679,26 @@ func (b *TelegramBot) loop() {
 
 func (b *TelegramBot) startDownloadWorker() {
 	go func() {
-		for req := range b.downloadQueue {
+		for {
 			b.queueMu.Lock()
+			if len(b.queuedReqs) == 0 {
+				b.queueMu.Unlock()
+				<-b.queueNotify
+				continue
+			}
+			req := b.queuedReqs[0]
+			b.queuedReqs = b.queuedReqs[1:]
 			b.inProgress = true
 			b.activeReq = req
 			req.startedAt = time.Now()
-			b.removeQueuedReqLocked(req.taskID)
 			b.queueMu.Unlock()
 
 			b.runDownload(req)
 			if req.after != nil {
 				req.after()
+			}
+			if req.cancel != nil {
+				req.cancel()
 			}
 
 			b.queueMu.Lock()
@@ -2100,24 +2111,27 @@ func (b *TelegramBot) enqueueDownloadConfigured(chatID int64, replyToID int, sta
 	}
 	b.queueMu.Lock()
 	inProgress := b.inProgress
-	queueLen := len(b.downloadQueue)
-	queueCap := cap(b.downloadQueue)
+	queueLen := len(b.queuedReqs)
+	queueCap := b.queueCap
+	if queueCap <= 0 {
+		queueCap = defaultQueueSize
+	}
 	position := queueLen + 1
 	if inProgress {
 		position++
 	}
 	if queueLen >= queueCap {
 		b.queueMu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
 		_ = b.sendMessageWithReply(chatID, "Download queue is full. Please try again later.", nil, replyToID)
 		return false
 	}
+	b.queuedReqs = append(b.queuedReqs, req)
 	select {
-	case b.downloadQueue <- req:
-		b.queuedReqs = append(b.queuedReqs, req)
+	case b.queueNotify <- struct{}{}:
 	default:
-		b.queueMu.Unlock()
-		_ = b.sendMessageWithReply(chatID, "Download queue is full. Please try again later.", nil, replyToID)
-		return false
 	}
 	grp := b.chatBoards[chatID]
 	b.queueMu.Unlock()
@@ -2542,7 +2556,8 @@ func (b *TelegramBot) deliverStreamedAudioTrack(chatID int64, path, format strin
 		phase = fmt.Sprintf("Uploading %d/%d", rs.streamedTracks()+1, total)
 	}
 	if b.mtproto != nil && b.mtproto.IsReady() {
-		return b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx)
+		ok, _ := b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx)
+		return ok
 	}
 	if info, err := os.Stat(path); err == nil && info.Size() <= b.maxFileBytes {
 		if err := b.sendAudioFile(ctx, chatID, path, 0, status, format); err == nil {
@@ -2566,6 +2581,7 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 	}
 
 	sentAny := false
+	var lastErr error
 	// Send cover art as standalone photo with album info
 	b.sendDownloadedCollectionCover(ctx, chatID, paths, replyToID)
 
@@ -2579,6 +2595,7 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 				caption = "Animated Artwork (Tall)"
 			}
 			if err := b.sendVideoWithReply(chatID, p, caption, replyToID); err != nil {
+				lastErr = err
 				fmt.Printf("animated artwork send failed for %s: %v\n", filepath.Base(p), err)
 			} else {
 				sentAny = true
@@ -2608,6 +2625,7 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 				status.UpdateSync("Cancelled", 0, 0)
 				return
 			}
+			lastErr = err
 			fmt.Printf("MV delivery failed for %s: %v\n", filepath.Base(p), err)
 		} else {
 			sentAny = true
@@ -2625,25 +2643,29 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 		if len(audioPaths) > 1 {
 			phase = fmt.Sprintf("Uploading %d/%d", i+1, len(audioPaths))
 		}
-		if b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx) {
+		if ok, err := b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx); ok {
 			sentAny = true
 		} else if ctx != nil && ctx.Err() != nil {
 			status.UpdateSync("Cancelled", 0, 0)
 			return
+		} else if err != nil {
+			lastErr = err
 		}
 	}
 
 	if sentAny {
 		status.Stop()
 		b.sendDeliverySummary(ctx, chatID, paths, format, replyToID)
+		return
 	}
+	b.reportDeliveryFailure(chatID, replyToID, status, lastErr)
 }
 
 // deliverSingleTrackWithPhase sends one track directly to the user via the main
 // MTProto client (using phase for the status board).
-func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, replyToID int, format string, meta AudioMeta, hasMeta bool, phase string, status *DownloadStatus, ctx context.Context) bool {
+func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, replyToID int, format string, meta AudioMeta, hasMeta bool, phase string, status *DownloadStatus, ctx context.Context) (bool, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return false
+		return false, ctx.Err()
 	}
 	title := filepath.Base(path)
 	performer := ""
@@ -2672,14 +2694,15 @@ func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, rep
 
 	if b.mtproto != nil && b.mtproto.IsReady() {
 		if err := b.mtproto.UploadAndSendAudioWithPhase(chatID, path, title, performer, durationSecs, caption, thumbPath, replyToID, phase, status, ctx); err == nil {
-			return true
+			return true, nil
 		} else if ctx != nil && ctx.Err() != nil {
-			return false
+			return false, ctx.Err()
 		} else {
 			fmt.Printf("direct MTProto upload failed for %s: %v\n", filepath.Base(path), err)
+			return false, err
 		}
 	}
-	return false
+	return false, errors.New("MTProto client not ready")
 }
 
 // deliverTelegramIndividualFallback sends tracks via Bot API (limited to maxFileBytes).
@@ -3669,8 +3692,10 @@ func newDownloadStatus(bot *TelegramBot, chatID int64, req *downloadRequest) *Do
 type chatBoard struct {
 	bot        *TelegramBot
 	chatID     int64
+	editMu     sync.Mutex // serializes Telegram send/edit/delete HTTP calls
 	mu         sync.Mutex
 	messageID  int
+	started    bool
 	members    []*DownloadStatus
 	lastText   string
 	lastUpdate time.Time
@@ -3740,11 +3765,28 @@ func (g *chatBoard) renderCombined() (plain, rich string) {
 	return pb.String(), rb.String()
 }
 
+func (g *chatBoard) isStopped() bool {
+	if g == nil {
+		return true
+	}
+	select {
+	case <-g.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
 // flush re-renders the combined board and edits the chat's single message, with the
 // same 3s dedup/throttle the old per-board loop used. On throttle it simply returns;
 // the 3s ticker guarantees a follow-up edit, so there's no busy-loop.
 func (g *chatBoard) flush(force bool) {
 	if g == nil || g.bot == nil {
+		return
+	}
+	g.editMu.Lock()
+	defer g.editMu.Unlock()
+	if g.isStopped() {
 		return
 	}
 	g.mu.Lock()
@@ -3783,6 +3825,17 @@ func (g *chatBoard) relocate(replyToID int) {
 	if g == nil || g.bot == nil {
 		return
 	}
+	g.editMu.Lock()
+	defer g.editMu.Unlock()
+	if g.isStopped() {
+		return
+	}
+	g.mu.Lock()
+	started := g.started
+	g.mu.Unlock()
+	if !started {
+		return
+	}
 	plain, rich := g.renderCombined()
 	res, _ := g.bot.sendRichMessage(g.chatID, rich, plain, nil, replyToID)
 	newID := res.messageID
@@ -3804,6 +3857,39 @@ func (g *chatBoard) relocate(replyToID int) {
 	}
 }
 
+// ensureStarted creates the board's initial Telegram message and launches its
+// edit loop if not already started. Serialized by g.editMu so concurrent joiners
+// cannot double-send or leave a zombie board with messageID == 0.
+func (g *chatBoard) ensureStarted(replyToID int) (alreadyStarted bool, err error) {
+	g.editMu.Lock()
+	defer g.editMu.Unlock()
+	if g.isStopped() {
+		return false, fmt.Errorf("board stopped")
+	}
+	g.mu.Lock()
+	if g.started && g.messageID != 0 {
+		g.mu.Unlock()
+		return true, nil
+	}
+	g.mu.Unlock()
+
+	res, _ := g.bot.sendRichMessage(g.chatID, "Starting download...", "Starting download...", nil, replyToID)
+	msgID := res.messageID
+	if msgID == 0 {
+		id, perr := g.bot.sendMessageWithReplyReturn(g.chatID, "Starting download...", nil, replyToID)
+		if perr != nil {
+			return false, perr
+		}
+		msgID = id
+	}
+	g.mu.Lock()
+	g.messageID = msgID
+	g.started = true
+	g.mu.Unlock()
+	go g.loop()
+	return false, nil
+}
+
 // attachBoard registers a task's render source into its chat's combined board,
 // creating the board (message + loop) on the first task in the chat and joining the
 // existing one otherwise. Returns the per-task DownloadStatus the runner updates.
@@ -3812,8 +3898,7 @@ func (b *TelegramBot) attachBoard(chatID int64, replyToID int, req *downloadRequ
 
 	b.queueMu.Lock()
 	grp := b.chatBoards[chatID]
-	newGroup := grp == nil
-	if newGroup {
+	if grp == nil {
 		grp = &chatBoard{
 			bot:      b,
 			chatID:   chatID,
@@ -3835,56 +3920,30 @@ func (b *TelegramBot) attachBoard(chatID int64, replyToID int, req *downloadRequ
 	if idleID != 0 {
 		_ = b.deleteMessage(idleChat, idleID)
 	}
+	if req.statusMessageID > 0 {
+		_ = b.deleteMessage(chatID, req.statusMessageID)
+	}
 
-	if newGroup {
-		// First task in this chat: SEND the board as a Rich Message so it's *born* rich.
-		// Bot API 10.1 has no editRichMessage and can't convert a plain message into a
-		// rich one by editing — so a plain initial send (or an adopted plain placeholder)
-		// makes every live edit in flush() fail with "Bad Request: not Found" and the
-		// board renders as raw text. We therefore drop any pre-sent placeholder and send
-		// fresh. Set the message ID before starting the loop so flush never runs against
-		// a zero ID.
-		if req.statusMessageID > 0 {
-			_ = b.deleteMessage(chatID, req.statusMessageID)
-		}
-		res, _ := b.sendRichMessage(chatID, "Starting download...", "Starting download...", nil, replyToID)
-		msgID := res.messageID
-		if msgID == 0 {
-			// A content-level rich rejection doesn't auto-fall-back to plain, so send a
-			// plain message ourselves so the board still exists; edits degrade to plain.
-			id, err := b.sendMessageWithReplyReturn(chatID, "Starting download...", nil, replyToID)
-			if err != nil {
-				// Roll back this registration. Only drop the group if no other task
-				// raced in and joined it meanwhile, so we never orphan a sibling.
-				b.queueMu.Lock()
-				delete(b.activeBoards, req.taskID)
-				grp.mu.Lock()
-				for i, m := range grp.members {
-					if m == status {
-						grp.members = append(grp.members[:i], grp.members[i+1:]...)
-						break
-					}
-				}
-				empty := len(grp.members) == 0
-				grp.mu.Unlock()
-				if empty {
-					delete(b.chatBoards, chatID)
-				}
-				b.queueMu.Unlock()
-				return nil, err
-			}
-			msgID = id
-		}
+	alreadyStarted, err := grp.ensureStarted(replyToID)
+	if err != nil {
+		b.queueMu.Lock()
+		delete(b.activeBoards, req.taskID)
 		grp.mu.Lock()
-		grp.messageID = msgID
-		grp.mu.Unlock()
-		go grp.loop()
-	} else {
-		// Joining an existing board: drop any placeholder this request pre-sent so it
-		// doesn't dangle, then refresh the combined message to include the new task.
-		if req.statusMessageID > 0 {
-			_ = b.deleteMessage(chatID, req.statusMessageID)
+		for i, m := range grp.members {
+			if m == status {
+				grp.members = append(grp.members[:i], grp.members[i+1:]...)
+				break
+			}
 		}
+		empty := len(grp.members) == 0
+		grp.mu.Unlock()
+		if empty && b.chatBoards[chatID] == grp {
+			delete(b.chatBoards, chatID)
+		}
+		b.queueMu.Unlock()
+		return nil, err
+	}
+	if alreadyStarted {
 		grp.signal()
 	}
 	return status, nil
@@ -3918,7 +3977,7 @@ func (b *TelegramBot) retireBoard(s *DownloadStatus) {
 		}
 		empty = len(grp.members) == 0
 		grp.mu.Unlock()
-		if empty {
+		if empty && b.chatBoards[s.chatID] == grp {
 			delete(b.chatBoards, s.chatID)
 		}
 	}
@@ -3931,10 +3990,13 @@ func (b *TelegramBot) retireBoard(s *DownloadStatus) {
 		grp.signal() // re-render without this section
 		return
 	}
-	// Last task in this chat: stop the loop, then finalize the single message.
+	// Last task in this chat: stop the loop, then finalize the single message under editMu.
 	grp.stop()
+	grp.editMu.Lock()
+	defer grp.editMu.Unlock()
 	grp.mu.Lock()
 	msgID := grp.messageID
+	grp.messageID = 0
 	grp.mu.Unlock()
 	if msgID == 0 {
 		return
@@ -5788,7 +5850,7 @@ func isRecognizedDlFlag(token string, requireHyphen bool) bool {
 	lower := strings.ToLower(token)
 	if requireHyphen {
 		switch lower {
-		case "-aac", "-atmos", "-flac", "-ask", "-art", "-nc", "-tgu", "-tgz", "-go":
+		case "-aac", "-atmos", "-flac", "-ask", "-art", "-nc", "-tgu", "-dryrun", "-dry-run":
 			return true
 		default:
 			return false
@@ -5796,7 +5858,7 @@ func isRecognizedDlFlag(token string, requireHyphen bool) bool {
 	}
 	switch lower {
 	case "-aac", "aac", "-atmos", "atmos", "-flac", "flac", "-ask", "ask", "-art", "art",
-		"-nc", "nc", "-tgu", "tgu", "-tgz", "tgz", "-go", "go":
+		"-nc", "nc", "-tgu", "tgu", "-dryrun", "dryrun", "-dry-run", "dry-run":
 		return true
 	default:
 		return false
@@ -6392,26 +6454,16 @@ func (b *TelegramBot) cancelTask(chatID int64, taskID string, replyToID int) {
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⛔ Task %s stopped.", taskID), nil, replyToID)
 		return
 	}
-	// Check queued tasks — drain and re-enqueue without the target
+	// Check queued tasks
 	found := false
-	queueLen := len(b.downloadQueue)
-drain:
-	for i := 0; i < queueLen; i++ {
-		select {
-		case req := <-b.downloadQueue:
-			if req.taskID != taskID {
-				b.downloadQueue <- req
-				continue
-			}
+	for i, req := range b.queuedReqs {
+		if req.taskID == taskID {
 			if req.cancel != nil {
 				req.cancel()
 			}
-			b.removeQueuedReqLocked(req.taskID)
+			b.queuedReqs = append(b.queuedReqs[:i], b.queuedReqs[i+1:]...)
 			found = true
-		default:
-			// A bare `break` here would only break the select, leaving the for loop
-			// spinning the remaining count. Break the loop once the queue is drained.
-			break drain
+			break
 		}
 	}
 	b.queueMu.Unlock()
@@ -6433,20 +6485,13 @@ func (b *TelegramBot) cancelAllTasksLocked() int {
 		}
 		n++
 	}
-	queueLen := len(b.downloadQueue)
-drainAll:
-	for i := 0; i < queueLen; i++ {
-		select {
-		case req := <-b.downloadQueue:
-			if req.cancel != nil {
-				req.cancel()
-			}
-			b.removeQueuedReqLocked(req.taskID)
-			n++
-		default:
-			break drainAll
+	for _, req := range b.queuedReqs {
+		if req.cancel != nil {
+			req.cancel()
 		}
+		n++
 	}
+	b.queuedReqs = nil
 	return n
 }
 

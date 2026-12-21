@@ -94,6 +94,7 @@ type RipState struct {
 	plannedTracksFixed atomic.Bool
 
 	// progressFactory builds the per-track progress callback for the status board.
+	progressMu      sync.RWMutex
 	progressFactory func(track *task.Track) apputils.ProgressFunc
 
 	// --- 1-by-1 streaming state ---
@@ -165,6 +166,26 @@ func releaseInUse(p string) int {
 	return 0
 }
 
+// releaseAndRemoveInUse drops one global ref on p and, if the remaining count
+// reaches 0, unlinks p while holding inUseFiles.mu so another concurrent rip
+// cannot retain and reuse p between the refcount check and os.Remove.
+func releaseAndRemoveInUse(p string) bool {
+	if p == "" {
+		return false
+	}
+	k := inUseKey(p)
+	inUseFiles.mu.Lock()
+	defer inUseFiles.mu.Unlock()
+	if inUseFiles.ref[k] > 0 {
+		inUseFiles.ref[k]--
+		if inUseFiles.ref[k] > 0 {
+			return false
+		}
+		delete(inUseFiles.ref, k)
+	}
+	return os.Remove(p) == nil
+}
+
 // isInUse reports whether any active rip still needs p on disk.
 func isInUse(p string) bool {
 	if p == "" {
@@ -189,13 +210,14 @@ func (rs *RipState) retain(p string) {
 	if rs == nil || p == "" {
 		return
 	}
+	k := inUseKey(p)
 	rs.heldMu.Lock()
 	if rs.held == nil {
 		rs.held = make(map[string]int)
 	}
-	rs.held[p]++
+	rs.held[k]++
 	rs.heldMu.Unlock()
-	retainInUse(p)
+	retainInUse(k)
 }
 
 // releaseHeld drops one ref this rip holds on p (if it holds any) and reports the
@@ -205,19 +227,51 @@ func (rs *RipState) releaseHeld(p string) (remaining int, held bool) {
 	if rs == nil || p == "" {
 		return 0, false
 	}
+	k := inUseKey(p)
 	rs.heldMu.Lock()
-	if rs.held[p] > 0 {
-		rs.held[p]--
-		if rs.held[p] == 0 {
-			delete(rs.held, p)
+	if rs.held[k] > 0 {
+		rs.held[k]--
+		if rs.held[k] == 0 {
+			delete(rs.held, k)
 		}
 		held = true
 	}
 	rs.heldMu.Unlock()
 	if held {
-		remaining = releaseInUse(p)
+		remaining = releaseInUse(k)
 	}
 	return
+}
+
+// releaseHeldAndRemove atomically drops this rip's ref on p and unlinks p if no
+// other active rip still holds a ref on it.
+func (rs *RipState) releaseHeldAndRemove(p string) bool {
+	if p == "" {
+		return false
+	}
+	if rs == nil {
+		return releaseAndRemoveInUse(p)
+	}
+	k := inUseKey(p)
+	rs.heldMu.Lock()
+	held := false
+	if rs.held[k] > 0 {
+		rs.held[k]--
+		if rs.held[k] == 0 {
+			delete(rs.held, k)
+		}
+		held = true
+	}
+	rs.heldMu.Unlock()
+	if held {
+		return releaseAndRemoveInUse(p)
+	}
+	inUseFiles.mu.Lock()
+	defer inUseFiles.mu.Unlock()
+	if inUseFiles.ref[k] > 0 {
+		return false
+	}
+	return os.Remove(p) == nil
 }
 
 // releaseAllHeld drops every ref this rip still holds. Deferred by runDownload so a
@@ -545,14 +599,22 @@ func (rs *RipState) setProgressFactory(f func(track *task.Track) apputils.Progre
 	if rs == nil {
 		return
 	}
+	rs.progressMu.Lock()
 	rs.progressFactory = f
+	rs.progressMu.Unlock()
 }
 
 func (rs *RipState) progress(track *task.Track) apputils.ProgressFunc {
-	if rs == nil || rs.progressFactory == nil {
+	if rs == nil {
 		return nil
 	}
-	return rs.progressFactory(track)
+	rs.progressMu.RLock()
+	f := rs.progressFactory
+	rs.progressMu.RUnlock()
+	if f == nil {
+		return nil
+	}
+	return f(track)
 }
 
 // --- okDict ---------------------------------------------------------------
@@ -622,7 +684,7 @@ func (rs *RipState) remainderPaths() []string {
 	}
 	var out []string
 	for _, p := range rs.paths {
-		if !rs.streamedPaths[p] {
+		if !rs.streamedPaths[inUseKey(p)] {
 			out = append(out, p)
 		}
 	}
@@ -662,7 +724,7 @@ func (rs *RipState) markStreamedPath(path string) {
 	if rs.streamedPaths == nil {
 		rs.streamedPaths = make(map[string]bool)
 	}
-	rs.streamedPaths[path] = true
+	rs.streamedPaths[inUseKey(path)] = true
 	rs.streamMu.Unlock()
 }
 
@@ -712,7 +774,7 @@ func (rs *RipState) streamTrack(ctx context.Context, path string) bool {
 		if rs.streamedPaths == nil {
 			rs.streamedPaths = make(map[string]bool)
 		}
-		rs.streamedPaths[path] = true
+		rs.streamedPaths[inUseKey(path)] = true
 		rs.streamedMetas = append(rs.streamedMetas, meta)
 		rs.streamMu.Unlock()
 		rs.removeFlushedFiles([]string{path})
@@ -733,17 +795,7 @@ func (rs *RipState) removeFlushedFiles(paths []string) {
 		if p == "" {
 			continue
 		}
-		remaining, held := rs.releaseHeld(p)
-		if held && remaining > 0 {
-			// Another active rip still needs this shared file; leave it for them.
-			continue
-		}
-		if isInUse(p) {
-			// Defensive: a path not tracked in this rip's held set but still held
-			// elsewhere (e.g. nil-receiver paths) must not be deleted.
-			continue
-		}
-		if err := os.Remove(p); err == nil {
+		if rs.releaseHeldAndRemove(p) {
 			dirs[filepath.Dir(p)] = struct{}{}
 		}
 	}

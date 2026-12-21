@@ -110,6 +110,9 @@ func (b *TelegramBot) handleSysStatus(chatID int64, replyToID int) {
 	case down > 0:
 		speedVal := fmt.Sprintf("↓ %.1f Mbps · ↑ n/a", down)
 		add("**🌐 Speed** · "+speedVal, "🌐 Speed: "+speedVal)
+	case up > 0:
+		speedVal := fmt.Sprintf("↓ n/a · ↑ %.1f Mbps", up)
+		add("**🌐 Speed** · "+speedVal, "🌐 Speed: "+speedVal)
 	default:
 		add("**🌐 Speed** · n/a", "🌐 Speed: n/a")
 	}
@@ -279,33 +282,39 @@ func diskUsage(path string) (total, free uint64, ok bool) {
 // runSpeedTest measures download and upload throughput (Mbps) against
 // Cloudflare's public speed-test endpoint. Either value is 0 on failure.
 func runSpeedTest() (downMbps, upMbps float64) {
-	ctx, cancel := context.WithTimeout(context.Background(), speedTestTimeout)
-	defer cancel()
 	client := &http.Client{}
 
 	// Download.
+	downCtx, downCancel := context.WithTimeout(context.Background(), speedTestTimeout)
+	defer downCancel()
 	downURL := fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", speedTestDownBytes)
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, downURL, nil); err == nil {
+	if req, err := http.NewRequestWithContext(downCtx, http.MethodGet, downURL, nil); err == nil {
 		start := time.Now()
 		if resp, err := client.Do(req); err == nil {
-			n, _ := io.Copy(io.Discard, resp.Body)
+			n, copyErr := io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			if elapsed := time.Since(start).Seconds(); elapsed > 0 && n > 0 {
-				downMbps = float64(n) * 8 / elapsed / 1e6
+			if copyErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if elapsed := time.Since(start).Seconds(); elapsed > 0 && n > 0 {
+					downMbps = float64(n) * 8 / elapsed / 1e6
+				}
 			}
 		}
 	}
 
 	// Upload — Cloudflare's __up sink discards the body.
-	if req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://speed.cloudflare.com/__up", &zeroReader{remaining: speedTestUpBytes}); err == nil {
+	upCtx, upCancel := context.WithTimeout(context.Background(), speedTestTimeout)
+	defer upCancel()
+	if req, err := http.NewRequestWithContext(upCtx, http.MethodPost, "https://speed.cloudflare.com/__up", &zeroReader{remaining: speedTestUpBytes}); err == nil {
 		req.ContentLength = speedTestUpBytes
 		req.Header.Set("Content-Type", "application/octet-stream")
 		start := time.Now()
 		if resp, err := client.Do(req); err == nil {
-			io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			if elapsed := time.Since(start).Seconds(); elapsed > 0 {
-				upMbps = float64(speedTestUpBytes) * 8 / elapsed / 1e6
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if elapsed := time.Since(start).Seconds(); elapsed > 0 {
+					upMbps = float64(speedTestUpBytes) * 8 / elapsed / 1e6
+				}
 			}
 		}
 	}

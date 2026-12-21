@@ -96,11 +96,14 @@ const (
 )
 
 func BeforeRequest(cl *resty.Client, ctx context.Context, url string, body []byte) (*resty.Response, error) {
+	uriPrefix, _ := ctx.Value(ctxKeyURIPrefix).(string)
+	pssh, _ := ctx.Value(ctxKeyPSSH).(string)
+	adamID, _ := ctx.Value(ctxKeyAdamID).(string)
 	jsondata := map[string]interface{}{
 		"challenge":      base64.StdEncoding.EncodeToString(body), // 'body' is passed in directly
 		"key-system":     "com.widevine.alpha",
-		"uri":            ctx.Value(ctxKeyURIPrefix).(string) + "," + ctx.Value(ctxKeyPSSH).(string),
-		"adamId":         ctx.Value(ctxKeyAdamID).(string),
+		"uri":            uriPrefix + "," + pssh,
+		"adamId":         adamID,
 		"isLibrary":      false,
 		"user-initiated": true,
 	}
@@ -236,7 +239,12 @@ func extractKidBase64(b string, mvmode bool) (string, string, string, error) {
 				kidbase64 = split[1]
 			}
 			lastSlashIndex := strings.LastIndex(b, "/")
-			// 截取最后一个斜杠之前的部分
+			if lastSlashIndex < 0 {
+				return "", "", "", fmt.Errorf("invalid media playlist URL %q", b)
+			}
+			if mediaPlaylist.Map == nil {
+				return "", "", "", fmt.Errorf("missing init map in media playlist")
+			}
 			urlBuilder.WriteString(b[:lastSlashIndex])
 			urlBuilder.WriteString("/")
 			urlBuilder.WriteString(mediaPlaylist.Map.URI)
@@ -271,8 +279,13 @@ func extsong(ctx context.Context, b string, progress ProgressFunc) bytes.Buffer 
 	resp, err := runv3HTTP.Do(req)
 	if err != nil {
 		fmt.Printf("下载文件失败: %v\n", err)
+		return bytes.Buffer{}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Printf("下载文件失败: HTTP %d\n", resp.StatusCode)
+		return bytes.Buffer{}
+	}
 	var buffer bytes.Buffer
 	if progress != nil {
 		pw := &progressWriter{

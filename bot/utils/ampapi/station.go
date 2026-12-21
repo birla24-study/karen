@@ -2,6 +2,7 @@ package ampapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -80,6 +81,9 @@ func GetStationAssetsUrlAndServerUrl(id string, mutoken string, token string) (s
 	err = json.NewDecoder(do.Body).Decode(&obj)
 	if err != nil {
 		return "", "", err
+	}
+	if len(obj.Results.Assets) == 0 {
+		return "", "", errors.New("station response contained no assets")
 	}
 	return obj.Results.Assets[0].Url, obj.Results.Assets[0].KeyServerUrl, nil
 }

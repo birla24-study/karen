@@ -45,6 +45,9 @@ func (a *Playlist) GetResp(token, l string) error {
 	if err != nil {
 		return fmt.Errorf("error getting playlist response: %w", err)
 	}
+	if len(resp.Data) == 0 {
+		return fmt.Errorf("playlist response contained no data")
+	}
 	a.Resp = *resp
 
 	a.Resp.Data[0].Attributes.ArtistName = "Apple Music"
@@ -80,6 +83,9 @@ func (a *Playlist) GetResp(token, l string) error {
 }
 
 func (a *Playlist) GetArtwork() string {
+	if len(a.Resp.Data) == 0 {
+		return ""
+	}
 	return a.Resp.Data[0].Attributes.Artwork.URL
 }
 

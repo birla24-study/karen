@@ -45,6 +45,9 @@ func (a *Album) GetResp(token, l string) error {
 	if err != nil {
 		return fmt.Errorf("error getting album response: %w", err)
 	}
+	if len(resp.Data) == 0 {
+		return fmt.Errorf("album response contained no data")
+	}
 	a.Resp = *resp
 	//简化高频调用名称
 	a.Name = a.Resp.Data[0].Attributes.Name
@@ -78,6 +81,9 @@ func (a *Album) GetResp(token, l string) error {
 }
 
 func (a *Album) GetArtwork() string {
+	if len(a.Resp.Data) == 0 {
+		return ""
+	}
 	return a.Resp.Data[0].Attributes.Artwork.URL
 }
 
