@@ -1539,6 +1539,29 @@ func (b *TelegramBot) handleSearchCallback(cb *CallbackQuery, rest string) strin
 		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Search %q in:", pending.Query), searchTypeKeyboard())
 		b.setPending(chatID, messageID, "", pending.Query, 0, nil, false, pending.ReplyToMessageID, "")
 		return ""
+	case rest == "artist_scope":
+		if pending.Kind != "artist_album" || pending.Query == "" {
+			return ""
+		}
+		b.clearPending(chatID, messageID)
+		title := strings.TrimSpace(pending.Title)
+		if title == "" {
+			title = pending.Query
+		}
+		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Selected artist: %s", title), nil)
+		forceAAC, forceAtmos, forceFlac, forceAsk := b.applyGlobalProfileDefaults(false, false, false, false)
+		sel := &pendingArtistSel{
+			chatID:     chatID,
+			storefront: Config.Storefront,
+			artistID:   pending.Query,
+			replyToID:  pending.ReplyToMessageID,
+			forceAAC:   forceAAC,
+			forceAtmos: forceAtmos,
+			forceFlac:  forceFlac,
+			forceAsk:   forceAsk,
+		}
+		b.promptArtistScope(chatID, sel)
+		return ""
 	case strings.HasPrefix(rest, "type:"):
 		kind := strings.TrimPrefix(rest, "type:")
 		if !isValidSearchKind(kind) || pending.Query == "" {
@@ -1652,7 +1675,7 @@ func (b *TelegramBot) showArtistAlbums(chatID int64, artistID string, artistName
 		return
 	}
 	message := apputils.FormatArtistAlbums(artistName, albums)
-	messageID, err := b.sendMessageWithReplyReturn(chatID, message, buildSearchKeyboard(len(albums), 1, false, hasNext, false), replyToID)
+	messageID, err := b.sendMessageWithReplyReturn(chatID, message, buildArtistAlbumsKeyboard(len(albums), 1, false, hasNext), replyToID)
 	if err != nil {
 		return
 	}
@@ -1689,7 +1712,7 @@ func (b *TelegramBot) handlePage(chatID int64, messageID int, delta int) string 
 		}
 		page := newOffset/b.searchLimit + 1
 		message := apputils.FormatArtistAlbums(pending.Title, items)
-		_ = b.editMessageText(chatID, messageID, message, buildSearchKeyboard(len(items), page, newOffset > 0, hasNext, false))
+		_ = b.editMessageText(chatID, messageID, message, buildArtistAlbumsKeyboard(len(items), page, newOffset > 0, hasNext))
 		b.setPending(chatID, messageID, pending.Kind, pending.Query, newOffset, items, hasNext, pending.ReplyToMessageID, pending.Title)
 	}
 	return ""
@@ -6042,6 +6065,27 @@ func buildSearchKeyboard(count int, page int, hasPrev bool, hasNext bool, allowB
 	return InlineKeyboardMarkup{
 		InlineKeyboard: rows,
 	}
+}
+
+// buildArtistAlbumsKeyboard extends the paginated album selector with a button
+// to open the full artist discography / scope selector.
+func buildArtistAlbumsKeyboard(count int, page int, hasPrev bool, hasNext bool) InlineKeyboardMarkup {
+	kb := buildSearchKeyboard(count, page, hasPrev, hasNext, false)
+	discRow := []InlineKeyboardButton{
+		{Text: "🎼 Download discography", CallbackData: "srch:artist_scope", Style: "primary"},
+	}
+	if len(kb.InlineKeyboard) == 0 {
+		kb.InlineKeyboard = [][]InlineKeyboardButton{discRow}
+		return kb
+	}
+	// Insert right before the trailing Close row.
+	insertAt := len(kb.InlineKeyboard) - 1
+	rows := make([][]InlineKeyboardButton, 0, len(kb.InlineKeyboard)+1)
+	rows = append(rows, kb.InlineKeyboard[:insertAt]...)
+	rows = append(rows, discRow)
+	rows = append(rows, kb.InlineKeyboard[insertAt:]...)
+	kb.InlineKeyboard = rows
+	return kb
 }
 
 // buildCoverCaption creates a caption for the album cover photo using track metadata.
