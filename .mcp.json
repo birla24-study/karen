@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "repowise": {
+      "command": "repowise",
+      "args": [
+        "mcp",
+        "/home/lbx/Projects/karen",
+        "--transport",
+        "stdio"
+      ],
+      "description": "repowise: this repo's dependency graph, git history and recorded decisions, so your agent reads less and answers from evidence"
+    }
+  }
+}
