@@ -4900,7 +4900,11 @@ func (s *DownloadStatus) formatProgressRich(phase string, done, total int64, per
 // phaseTrailingCounter matches a phase that ends in its own "i/N" progress
 // counter (e.g. "Uploading 7/7"), so we can detect it and normalize the spacing
 // to "Uploading · 7/7" rather than double up with the track counter.
-var phaseTrailingCounter = regexp.MustCompile(`^(.*\S)\s+(\d+/\d+)$`)
+var (
+	phaseTrailingCounter  = regexp.MustCompile(`^(.*\S)\s+(\d+/\d+)$`)
+	ffmpegDurationPattern = regexp.MustCompile(`Duration:\s+(\d+):(\d+):(\d+(?:\.\d+)?)`)
+	codecSpecPattern      = regexp.MustCompile(`^(\d+)B-(\d+(?:\.\d+)?)kHz$`)
+)
 
 // formatHeader produces the four-line task heading for the status board:
 //
@@ -5194,11 +5198,6 @@ func getAudioDurationSeconds(path string) (float64, error) {
 			}
 		}
 	}
-
-var (
-	ffmpegDurationPattern = regexp.MustCompile(`Duration:\s+(\d+):(\d+):(\d+(?:\.\d+)?)`)
-	codecSpecPattern      = regexp.MustCompile(`^(\d+)B-(\d+(?:\.\d+)?)kHz$`)
-)
 
 	cmd := exec.Command(Config.FFmpegPath, "-i", path)
 	out, _ := cmd.CombinedOutput()
