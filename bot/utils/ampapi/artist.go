@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // GetArtistName fetches just an artist's display name from the catalog. Best-effort:
@@ -93,6 +94,33 @@ func artistRequest(rawURL, token string) (*http.Request, error) {
 	return req, nil
 }
 
+// artistNextURL resolves Apple's pagination cursor (`next`) to a full URL,
+// preserving the requested language parameter when present.
+func artistNextURL(next, language string) string {
+	next = strings.TrimSpace(next)
+	if next == "" {
+		return ""
+	}
+	fullURL := next
+	if !strings.HasPrefix(fullURL, "http://") && !strings.HasPrefix(fullURL, "https://") {
+		if !strings.HasPrefix(fullURL, "/") {
+			fullURL = "/" + fullURL
+		}
+		fullURL = "https://amp-api.music.apple.com" + fullURL
+	}
+	if language != "" {
+		if u, err := url.Parse(fullURL); err == nil {
+			q := u.Query()
+			if q.Get("l") == "" {
+				q.Set("l", language)
+				u.RawQuery = q.Encode()
+				fullURL = u.String()
+			}
+		}
+	}
+	return fullURL
+}
+
 // GetArtistAlbums paginates the full `albums` relationship for an artist,
 // following Apple's `next` cursor until exhausted. Returns every release with
 // the attributes /check needs to categorize and tally it.
@@ -105,19 +133,17 @@ func GetArtistAlbums(storefront, artistID, language, token string) ([]ArtistAlbu
 	}
 
 	var albums []ArtistAlbum
-	offset := 0
-	for {
-		req, err := artistRequest(fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/artists/%s/albums", storefront, artistID), token)
+	q := url.Values{}
+	q.Set("limit", "100")
+	if language != "" {
+		q.Set("l", language)
+	}
+	nextURL := fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/artists/%s/albums?%s", storefront, artistID, q.Encode())
+	for nextURL != "" {
+		req, err := artistRequest(nextURL, token)
 		if err != nil {
 			return nil, err
 		}
-		q := url.Values{}
-		q.Set("limit", "100")
-		q.Set("offset", fmt.Sprintf("%d", offset))
-		if language != "" {
-			q.Set("l", language)
-		}
-		req.URL.RawQuery = q.Encode()
 
 		do, err := httpClient.Do(req)
 		if err != nil {
@@ -148,27 +174,27 @@ func GetArtistAlbums(storefront, artistID, language, token string) ([]ArtistAlbu
 				ContentRating: d.Attributes.ContentRating,
 			})
 		}
-		if page.Next == "" {
-			break
-		}
-		offset += 100
+		nextURL = artistNextURL(page.Next, language)
 	}
 	return albums, nil
 }
 
 // ArtistSectionItem is one entry (album or music video) in an artist section
-// listing — just the id and display name needed to enqueue and report it.
+// listing. Album-only fields remain zero-valued for music videos.
 type ArtistSectionItem struct {
-	ID   string
-	Name string
+	ID            string
+	Name          string
+	ReleaseDate   string
+	TrackCount    int
+	IsSingle      bool
+	IsCompilation bool
+	ContentRating string
 }
 
 // ListArtistSection paginates any artist relationship or view (e.g. "albums",
 // "view/full-albums", "view/singles", "music-videos") and returns its items in
 // the order Apple serves them. apiPath is appended to /artists/{id}/ verbatim,
-// so callers pass either a relationship name or a "view/<name>" path. The
-// {next, data:[{id, attributes:{name}}]} shape is common to album-views and the
-// music-videos relationship, so one decoder serves all sections.
+// so callers pass either a relationship name or a "view/<name>" path.
 func ListArtistSection(storefront, artistID, apiPath, language, token string) ([]ArtistSectionItem, error) {
 	var err error
 	if token == "" {
@@ -178,19 +204,17 @@ func ListArtistSection(storefront, artistID, apiPath, language, token string) ([
 	}
 
 	var items []ArtistSectionItem
-	offset := 0
-	for {
-		req, err := artistRequest(fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/artists/%s/%s", storefront, artistID, apiPath), token)
+	q := url.Values{}
+	q.Set("limit", "100")
+	if language != "" {
+		q.Set("l", language)
+	}
+	nextURL := fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/artists/%s/%s?%s", storefront, artistID, apiPath, q.Encode())
+	for nextURL != "" {
+		req, err := artistRequest(nextURL, token)
 		if err != nil {
 			return nil, err
 		}
-		q := url.Values{}
-		q.Set("limit", "100")
-		q.Set("offset", fmt.Sprintf("%d", offset))
-		if language != "" {
-			q.Set("l", language)
-		}
-		req.URL.RawQuery = q.Encode()
 
 		do, err := httpClient.Do(req)
 		if err != nil {
@@ -205,7 +229,12 @@ func ListArtistSection(storefront, artistID, apiPath, language, token string) ([
 			Data []struct {
 				ID         string `json:"id"`
 				Attributes struct {
-					Name string `json:"name"`
+					Name          string `json:"name"`
+					ReleaseDate   string `json:"releaseDate"`
+					TrackCount    int    `json:"trackCount"`
+					IsSingle      bool   `json:"isSingle"`
+					IsCompilation bool   `json:"isCompilation"`
+					ContentRating string `json:"contentRating"`
 				} `json:"attributes"`
 			} `json:"data"`
 		})
@@ -216,12 +245,17 @@ func ListArtistSection(storefront, artistID, apiPath, language, token string) ([
 		do.Body.Close()
 
 		for _, d := range page.Data {
-			items = append(items, ArtistSectionItem{ID: d.ID, Name: d.Attributes.Name})
+			items = append(items, ArtistSectionItem{
+				ID:            d.ID,
+				Name:          d.Attributes.Name,
+				ReleaseDate:   d.Attributes.ReleaseDate,
+				TrackCount:    d.Attributes.TrackCount,
+				IsSingle:      d.Attributes.IsSingle,
+				IsCompilation: d.Attributes.IsCompilation,
+				ContentRating: d.Attributes.ContentRating,
+			})
 		}
-		if page.Next == "" {
-			break
-		}
-		offset += 100
+		nextURL = artistNextURL(page.Next, language)
 	}
 	return items, nil
 }
@@ -240,19 +274,17 @@ func CountArtistRelationship(storefront, artistID, relationship, language, token
 	}
 
 	total := 0
-	offset := 0
-	for {
-		req, err := artistRequest(fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/artists/%s/%s", storefront, artistID, relationship), token)
+	q := url.Values{}
+	q.Set("limit", "100")
+	if language != "" {
+		q.Set("l", language)
+	}
+	nextURL := fmt.Sprintf("https://amp-api.music.apple.com/v1/catalog/%s/artists/%s/%s?%s", storefront, artistID, relationship, q.Encode())
+	for nextURL != "" {
+		req, err := artistRequest(nextURL, token)
 		if err != nil {
 			return total, err
 		}
-		q := url.Values{}
-		q.Set("limit", "100")
-		q.Set("offset", fmt.Sprintf("%d", offset))
-		if language != "" {
-			q.Set("l", language)
-		}
-		req.URL.RawQuery = q.Encode()
 
 		do, err := httpClient.Do(req)
 		if err != nil {
@@ -274,10 +306,7 @@ func CountArtistRelationship(storefront, artistID, relationship, language, token
 		do.Body.Close()
 
 		total += len(page.Data)
-		if page.Next == "" {
-			break
-		}
-		offset += 100
+		nextURL = artistNextURL(page.Next, language)
 	}
 	return total, nil
 }

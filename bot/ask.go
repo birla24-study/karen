@@ -515,24 +515,7 @@ func (b *TelegramBot) handleAskCallback(cb *CallbackQuery, choice string) string
 		}, nil)
 	case "artist":
 		b.enqueueDownloadConfigured(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+p.id, p.noCache, setup, func(ctx context.Context) error {
-			rs := ripStateFrom(ctx)
-			for i, alb := range p.artistAlbums {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if alb.ID == "" {
-					continue
-				}
-				if err := ripAlbum(alb.ID, b.appleToken, p.storefront, "", target.AAC, ctx); err != nil {
-					fmt.Printf("Artist rip: release %d/%d (%s) failed: %v\n", i+1, len(p.artistAlbums), alb.ID, err)
-					if isAppleRateLimitErr(err) {
-						return err
-					}
-				} else {
-					rs.markReleaseDelivered()
-				}
-			}
-			return nil
+			return b.executeArtistRip(ctx, p.artistAlbums, p.storefront, target.AAC, p.artistLabel)
 		}, nil)
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → Telegram).", p.artistLabel, len(p.artistAlbums)), nil, p.replyToID)
 	}

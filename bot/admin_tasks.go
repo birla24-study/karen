@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -254,6 +255,56 @@ func artistScopeFor(key string) (artistScope, bool) {
 	return artistScope{}, false
 }
 
+// parseReleaseDate parses Apple Music release dates ("YYYY-MM-DD", "YYYY-MM",
+// or "YYYY"). Returns ok=false for empty or unparseable values so callers can
+// sort undated releases deterministically after dated ones.
+func parseReleaseDate(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{"2006-01-02", "2006-01", "2006"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// sortAndDedupeArtistReleases removes duplicate release IDs and sorts releases
+// chronologically (oldest first). Undated entries sort last, with deterministic
+// tie-breaking on name and ID.
+func sortAndDedupeArtistReleases(items []ampapi.ArtistSectionItem) []ampapi.ArtistSectionItem {
+	seen := make(map[string]bool, len(items))
+	out := make([]ampapi.ArtistSectionItem, 0, len(items))
+	for _, it := range items {
+		if it.ID != "" {
+			if seen[it.ID] {
+				continue
+			}
+			seen[it.ID] = true
+		}
+		out = append(out, it)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ti, oki := parseReleaseDate(out[i].ReleaseDate)
+		tj, okj := parseReleaseDate(out[j].ReleaseDate)
+		if oki != okj {
+			return oki // dated releases come before undated ones
+		}
+		if oki && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		ni := strings.ToLower(strings.TrimSpace(out[i].Name))
+		nj := strings.ToLower(strings.TrimSpace(out[j].Name))
+		if ni != nj {
+			return ni < nj
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 // runArtistRipScoped enumerates one section of an artist's catalog and enqueues
 // it for 1-by-1 Telegram delivery. Music videos are queued per item.
 // Blocks on network — call in a goroutine from the update loop.
@@ -266,7 +317,8 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 		scope, _ = artistScopeFor("all")
 	}
 
-	items, err := ampapi.ListArtistSection(storefront, artistID, scope.apiPath, b.searchLanguage(), b.appleToken)
+	lang := b.effectiveLanguage()
+	items, err := ampapi.ListArtistSection(storefront, artistID, scope.apiPath, lang, b.appleToken)
 	if err != nil {
 		if isAppleRateLimitErr(err) {
 			b.sendAppleRateLimitNotice(chatID, replyToID)
@@ -285,12 +337,18 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 		return
 	}
 
+	items = sortAndDedupeArtistReleases(items)
+	label := scope.label
+	if artistName := strings.TrimSpace(ampapi.GetArtistName(storefront, artistID, lang, b.appleToken)); artistName != "" {
+		label = fmt.Sprintf("%s — %s", artistName, scope.label)
+	}
+
 	if forceAsk {
-		b.promptAskArtist(chatID, storefront, artistID, sectionKey, items, replyToID, scope.label, noCache)
+		b.promptAskArtist(chatID, storefront, artistID, sectionKey, items, replyToID, label, noCache)
 		return
 	}
 
-	b.runArtistRip(chatID, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, noCache, scope.label)
+	b.runArtistRip(chatID, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, noCache, label)
 }
 
 // runArtistMusicVideos queues each of an artist's music videos for Telegram delivery.
@@ -306,6 +364,46 @@ func (b *TelegramBot) runArtistMusicVideos(chatID int64, storefront string, item
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📺 Queued %d music video(s).", queued), nil, replyToID)
 }
 
+// executeArtistRip rips an artist's releases sequentially, reporting any
+// non-fatal release failures to the user via RipState release warnings.
+func (b *TelegramBot) executeArtistRip(ctx context.Context, albums []ampapi.ArtistSectionItem, storefront string, forceAAC bool, artistLabel string) error {
+	rs := ripStateFrom(ctx)
+	if rs != nil {
+		rs.setCollectionTitle(artistLabel)
+		totalTracks := 0
+		for _, alb := range albums {
+			if alb.TrackCount > 0 {
+				totalTracks += alb.TrackCount
+			}
+		}
+		if totalTracks > 0 {
+			rs.setPlannedTracks(totalTracks)
+		}
+	}
+	for i, alb := range albums {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if alb.ID == "" {
+			continue
+		}
+		if err := ripAlbum(alb.ID, b.appleToken, storefront, "", forceAAC, ctx); err != nil {
+			name := strings.TrimSpace(alb.Name)
+			if name == "" {
+				name = alb.ID
+			}
+			fmt.Printf("Artist rip: release %d/%d (%s) failed: %v\n", i+1, len(albums), name, err)
+			if isAppleRateLimitErr(err) {
+				return err
+			}
+			rs.recordReleaseWarning(fmt.Sprintf("%s: %v", name, err))
+		} else {
+			rs.markReleaseDelivered()
+		}
+	}
+	return nil
+}
+
 // runArtistRip enqueues ONE download job that rips an artist's releases sequentially,
 // delivering each track 1-by-1 directly to Telegram and freeing disk as it goes.
 func (b *TelegramBot) runArtistRip(chatID int64, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac, noCache bool, label string) {
@@ -315,23 +413,7 @@ func (b *TelegramBot) runArtistRip(chatID int64, storefront, artistID, section s
 		if forceAtmos && rs != nil {
 			rs.Atmos = true
 		}
-		for i, alb := range albums {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if alb.ID == "" {
-				continue
-			}
-			if err := ripAlbum(alb.ID, b.appleToken, storefront, "", forceAAC, ctx); err != nil {
-				fmt.Printf("Artist rip: release %d/%d (%s) failed: %v\n", i+1, len(albums), alb.ID, err)
-				if isAppleRateLimitErr(err) {
-					return err
-				}
-			} else {
-				rs.markReleaseDelivered()
-			}
-		}
-		return nil
+		return b.executeArtistRip(ctx, albums, storefront, forceAAC, label)
 	})
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → Telegram).", label, len(albums)), nil, replyToID)
 }

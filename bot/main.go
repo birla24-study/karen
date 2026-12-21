@@ -640,11 +640,21 @@ func checkArtist(artistUrl string, token string, relationship string) ([]string,
 			break
 		}
 	}
-	sort.Slice(options, func(i, j int) bool {
-		// 将日期字符串解析为 time.Time 类型进行比较
-		dateI, _ := time.Parse("2006-01-02", options[i][1])
-		dateJ, _ := time.Parse("2006-01-02", options[j][1])
-		return dateI.Before(dateJ) // 返回 true 表示 i 在 j 前面
+	sort.SliceStable(options, func(i, j int) bool {
+		dateI, okI := parseReleaseDate(options[i][1])
+		dateJ, okJ := parseReleaseDate(options[j][1])
+		if okI != okJ {
+			return okI // dated releases come before undated ones
+		}
+		if okI && !dateI.Equal(dateJ) {
+			return dateI.Before(dateJ)
+		}
+		nameI := strings.ToLower(strings.TrimSpace(options[i][0]))
+		nameJ := strings.ToLower(strings.TrimSpace(options[j][0]))
+		if nameI != nameJ {
+			return nameI < nameJ
+		}
+		return options[i][2] < options[j][2]
 	})
 
 	table := tablewriter.NewWriter(os.Stdout)

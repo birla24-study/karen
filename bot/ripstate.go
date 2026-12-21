@@ -89,19 +89,21 @@ type RipState struct {
 	// loop is gated by the wrapper semaphore, so incrementing per-launch would cap
 	// the total at ~pool size and the head's remaining would never exceed it.)
 	// Read from the scheduler goroutine while the rip writes, so both are atomic.
-	totalTracks atomic.Int64
-	doneTracks  atomic.Int64
+	totalTracks        atomic.Int64
+	doneTracks         atomic.Int64
+	plannedTracksFixed atomic.Bool
 
 	// progressFactory builds the per-track progress callback for the status board.
 	progressFactory func(track *task.Track) apputils.ProgressFunc
 
 	// --- 1-by-1 streaming state ---
-	streamMu      sync.Mutex
-	trackReadyFn  func(ctx context.Context, path string) bool
-	streamedCount int
-	streamedPaths map[string]bool
-	streamedMetas []AudioMeta
-	releasesDone  atomic.Int64
+	streamMu        sync.Mutex
+	trackReadyFn    func(ctx context.Context, path string) bool
+	streamedCount   int
+	streamedPaths   map[string]bool
+	streamedMetas   []AudioMeta
+	collectionTitle string
+	releasesDone    atomic.Int64
 }
 
 func newRipState() *RipState {
@@ -474,10 +476,39 @@ func (rs *RipState) wrapperBudget() int {
 // Both are no-ops on a nil receiver (CLI / flag-off), where the scheduler never
 // reads the counts.
 func (rs *RipState) planTracks(n int) {
-	if rs == nil || n <= 0 {
+	if rs == nil || n <= 0 || rs.plannedTracksFixed.Load() {
 		return
 	}
 	rs.totalTracks.Add(int64(n))
+}
+
+// setPlannedTracks fixes the rip's total planned track count up front (e.g. a
+// discography sum from catalog TrackCount) so subsequent per-album planTracks
+// calls do not double-count.
+func (rs *RipState) setPlannedTracks(n int) {
+	if rs == nil || n <= 0 {
+		return
+	}
+	rs.totalTracks.Store(int64(n))
+	rs.plannedTracksFixed.Store(true)
+}
+
+func (rs *RipState) setCollectionTitle(title string) {
+	if rs == nil {
+		return
+	}
+	rs.streamMu.Lock()
+	rs.collectionTitle = strings.TrimSpace(title)
+	rs.streamMu.Unlock()
+}
+
+func (rs *RipState) getCollectionTitle() string {
+	if rs == nil {
+		return ""
+	}
+	rs.streamMu.Lock()
+	defer rs.streamMu.Unlock()
+	return rs.collectionTitle
 }
 
 func (rs *RipState) plannedTrackTotal() int {

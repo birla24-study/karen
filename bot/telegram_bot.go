@@ -6121,6 +6121,11 @@ func (b *TelegramBot) sendDeliverySummaryFromMetas(ctx context.Context, chatID i
 	if albumArtist != "" {
 		heading = albumArtist + " — " + albumName
 	}
+	if rs := ripStateFrom(ctx); rs != nil {
+		if title := rs.getCollectionTitle(); title != "" {
+			heading = title
+		}
+	}
 
 	// Rich Markdown. The track list lives in a collapsible <details> block (Bot API
 	// 10.1 renders supported HTML directly) — collapsed by default since this is a
