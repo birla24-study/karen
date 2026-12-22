@@ -96,7 +96,8 @@ func loadConfig() error {
 		Config.Storefront = "us"
 	}
 	// MV defaults tuned for Telegram inline playback when unset in config.
-	if Config.MVMax <= 0 {
+	// Negative values (e.g. -1) mean uncapped ("Best").
+	if Config.MVMax == 0 {
 		Config.MVMax = 1080
 	}
 	if Config.MVAudioType == "" {
@@ -2847,7 +2848,7 @@ func main() {
 	atmos_max := pflag.Int("atmos-max", Config.AtmosMax, "Specify the max quality for download atmos")
 	aac_type := pflag.String("aac-type", Config.AacType, "Select AAC type, aac aac-binaural aac-downmix")
 	mv_audio_type := pflag.String("mv-audio-type", Config.MVAudioType, "Select MV audio type, atmos ac3 aac")
-	mv_max := pflag.Int("mv-max", Config.MVMax, "Specify the max quality for download MV")
+	mv_max := pflag.Int("mv-max", Config.MVMax, "Specify the max quality for download MV (-1 for best/uncapped)")
 
 	pflag.Usage = func() {
 		bin := filepath.Base(os.Args[0])
@@ -3732,6 +3733,22 @@ func extractMedia(ctx context.Context, b string, more_mode bool) (string, string
 	}
 	return streamUrl.String(), Quality, nil
 }
+// mvVariantHeight extracts the vertical resolution of an HLS video variant from
+// its URI (matching extractVideoDimRe) or, as a fallback, its RESOLUTION tag.
+func mvVariantHeight(variant *m3u8.Variant, re *regexp.Regexp) (int, bool) {
+	if matches := re.FindStringSubmatch(variant.URI); len(matches) == 3 {
+		var h int
+		if _, err := fmt.Sscanf(matches[2], "%d", &h); err == nil && h > 0 {
+			return h, true
+		}
+	}
+	var w, h int
+	if _, err := fmt.Sscanf(variant.Resolution, "%dx%d", &w, &h); err == nil && h > 0 {
+		return h, true
+	}
+	return 0, false
+}
+
 func extractVideo(ctx context.Context, c string) (string, error) {
 	MediaUrl, err := url.Parse(c)
 	if err != nil {
@@ -3771,23 +3788,19 @@ func extractVideo(ctx context.Context, c string) (string, error) {
 	maxHeight := ripStateFrom(ctx).ripConfig().MVMax
 
 	for _, variant := range video.Variants {
-		matches := re.FindStringSubmatch(variant.URI)
-		if len(matches) == 3 {
-			height := matches[2]
-			var h int
-			_, err := fmt.Sscanf(height, "%d", &h)
-			if err != nil {
-				continue
-			}
-			if h <= maxHeight {
-				streamUrl, err = MediaUrl.Parse(variant.URI)
-				if err != nil {
-					return "", err
-				}
-				fmt.Println("Video: " + variant.Resolution + "-" + variant.VideoRange)
-				break
-			}
+		h, ok := mvVariantHeight(variant, re)
+		if !ok {
+			continue
 		}
+		if maxHeight > 0 && h > maxHeight {
+			continue
+		}
+		streamUrl, err = MediaUrl.Parse(variant.URI)
+		if err != nil {
+			return "", err
+		}
+		fmt.Println("Video: " + variant.Resolution + "-" + variant.VideoRange)
+		break
 	}
 
 	if streamUrl == nil {

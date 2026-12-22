@@ -49,7 +49,7 @@ var (
 		{"", "Default"}, {"en", "English"}, {"ja", "日本語"}, {"ko", "한국어"}, {"zh-Hans", "简体"}, {"zh-Hant", "繁體"},
 	}
 	pfMVChoices = []pfChoice{
-		{"0", "Default"}, {"360", "360p"}, {"480", "480p"}, {"720", "720p"}, {"1080", "1080p"}, {"2160", "2160p"},
+		{"0", "Default"}, {"360", "360p"}, {"480", "480p"}, {"720", "720p"}, {"1080", "1080p"}, {"2160", "2160p"}, {"-1", "Best"},
 	}
 )
 
@@ -437,10 +437,14 @@ func boolLabel(b *bool) string {
 }
 
 func mvLabel(n int) string {
-	if n == 0 {
+	switch {
+	case n == 0:
 		return "Default"
+	case n < 0:
+		return "Best"
+	default:
+		return strconv.Itoa(n) + "p"
 	}
-	return strconv.Itoa(n) + "p"
 }
 
 // =============================================================================

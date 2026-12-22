@@ -44,7 +44,7 @@ type UserPrefs struct {
 	CoverFormat    string `json:"cover_format"`    // "" | jpg | png | original
 	CoverSize      string `json:"cover_size"`      // "" | e.g. 1000x1000 | 3000x3000
 	Language       string `json:"language"`        // "" | metadata/lyric locale (e.g. ja, en)
-	MVMax            int    `json:"mv_max"`                       // 0=inherit | 360|480|720|1080|2160 (max cap)
+	MVMax            int    `json:"mv_max"`                       // 0=inherit | -1=best (uncapped) | 360|480|720|1080|2160
 	SilentDelivery   *bool  `json:"silent_delivery"`              // disable_notification on sends
 	ArtistDryRun      *bool  `json:"artist_dry_run,omitempty"`      // send dummy track lists instead of ripping
 	ArtistSkipDeluxe  *bool  `json:"artist_skip_deluxe,omitempty"`  // skip deluxe/alternate editions when original exists
