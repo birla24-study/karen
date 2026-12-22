@@ -546,6 +546,59 @@ type MTProtoAudioResult struct {
 	Duration int
 }
 
+// MTProtoSentMedia holds the Telegram identifiers of a sent MTProto media message.
+type MTProtoSentMedia struct {
+	MessageID int
+	DocID     int64
+}
+
+func extractSentMedia(u tg.UpdatesClass) MTProtoSentMedia {
+	var out MTProtoSentMedia
+	if id, ok := newChannelMsgID(u); ok {
+		out.MessageID = id
+	}
+	var ups []tg.UpdateClass
+	switch v := u.(type) {
+	case *tg.Updates:
+		ups = v.Updates
+	case *tg.UpdatesCombined:
+		ups = v.Updates
+	case *tg.UpdateShortSentMessage:
+		if out.MessageID == 0 {
+			out.MessageID = v.ID
+		}
+		return out
+	default:
+		return out
+	}
+	extractDoc := func(msg *tg.Message) {
+		if msg == nil {
+			return
+		}
+		if out.MessageID == 0 {
+			out.MessageID = msg.ID
+		}
+		if mm, ok := msg.Media.(*tg.MessageMediaDocument); ok {
+			if doc, ok := mm.Document.(*tg.Document); ok {
+				out.DocID = doc.ID
+			}
+		}
+	}
+	for _, up := range ups {
+		switch upd := up.(type) {
+		case *tg.UpdateNewChannelMessage:
+			if msg, ok := upd.Message.(*tg.Message); ok {
+				extractDoc(msg)
+			}
+		case *tg.UpdateNewMessage:
+			if msg, ok := upd.Message.(*tg.Message); ok {
+				extractDoc(msg)
+			}
+		}
+	}
+	return out
+}
+
 // UploadAndSendAudio uploads an audio file with metadata and thumbnail via MTProto.
 // It rides out reconnects: a connection teardown mid-upload is retried on a fresh
 // client before returning an error.
@@ -579,13 +632,39 @@ func (m *MTProtoClient) UploadAndSendAudioWithPhase(
 	status *DownloadStatus,
 	ctx context.Context,
 ) error {
+	_, err := m.UploadAndSendAudioWithPhaseResult(chatID, filePath, title, performer, durationSecs, caption, thumbPath, replyToID, phase, status, ctx)
+	return err
+}
+
+// UploadAndSendAudioWithPhaseResult uploads and sends an audio file via MTProto,
+// returning the resulting Telegram message ID and document ID on success.
+func (m *MTProtoClient) UploadAndSendAudioWithPhaseResult(
+	chatID int64,
+	filePath string,
+	title string,
+	performer string,
+	durationSecs int,
+	caption string,
+	thumbPath string,
+	replyToID int,
+	phase string,
+	status *DownloadStatus,
+	ctx context.Context,
+) (MTProtoSentMedia, error) {
 	if phase == "" {
 		phase = "Uploading"
 	}
 	rnd := cryptoRandID()
-	return m.withUploadRetry(ctx, "audio upload", func(api *tg.Client) error {
-		return m.uploadAndSendAudioOnce(api, chatID, filePath, title, performer, durationSecs, caption, thumbPath, replyToID, phase, rnd, status, ctx)
+	var sent MTProtoSentMedia
+	err := m.withUploadRetry(ctx, "audio upload", func(api *tg.Client) error {
+		res, err := m.uploadAndSendAudioOnce(api, chatID, filePath, title, performer, durationSecs, caption, thumbPath, replyToID, phase, rnd, status, ctx)
+		if err != nil {
+			return err
+		}
+		sent = res
+		return nil
 	})
+	return sent, err
 }
 
 // uploadAndSendAudioOnce performs a single audio upload+send attempt against api.
@@ -603,7 +682,7 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 	rnd int64,
 	status *DownloadStatus,
 	ctx context.Context,
-) error {
+) (MTProtoSentMedia, error) {
 	u := uploader.NewUploader(api).WithPartSize(uploadPartSize).WithThreads(uploadThreads)
 	if status != nil {
 		u = u.WithProgress(&UploadProgress{status: status, phase: phase})
@@ -615,7 +694,7 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 	}
 	audioFile, err := u.FromPath(ctx, filePath)
 	if err != nil {
-		return fmt.Errorf("failed to upload audio via MTProto: %w", err)
+		return MTProtoSentMedia{}, fmt.Errorf("failed to upload audio via MTProto: %w", err)
 	}
 
 	// Upload thumbnail if available
@@ -659,7 +738,7 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 	// Resolve peer
 	peer, err := m.resolveInputPeer(ctx, chatID)
 	if err != nil {
-		return fmt.Errorf("failed to resolve peer for chat %d: %w", chatID, err)
+		return MTProtoSentMedia{}, fmt.Errorf("failed to resolve peer for chat %d: %w", chatID, err)
 	}
 
 	// Build request
@@ -676,11 +755,12 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 		req.SetFlags()
 	}
 
-	if _, err = api.MessagesSendMedia(ctx, req); err != nil {
-		return fmt.Errorf("failed to send audio via MTProto: %w", err)
+	updates, err := api.MessagesSendMedia(ctx, req)
+	if err != nil {
+		return MTProtoSentMedia{}, fmt.Errorf("failed to send audio via MTProto: %w", err)
 	}
 
-	return nil
+	return extractSentMedia(updates), nil
 }
 
 // AudioGroupItem holds the information for a single audio file in a media group.

@@ -134,6 +134,7 @@ type TelegramBot struct {
 	cacheFile string
 	cache     map[string]CachedAudio
 	docCache  map[string]CachedDocument
+	db        *SongDB
 
 	// admins is built once from Config.TelegramAdminIDs and is immutable after
 	// construction (no lock needed to read).
@@ -397,6 +398,12 @@ type CachedAudio struct {
 	DurationMillis int64     `json:"duration_millis,omitempty"`
 	Title          string    `json:"title,omitempty"`
 	Performer      string    `json:"performer,omitempty"`
+	AlbumName      string    `json:"album_name,omitempty"`
+	AlbumID        string    `json:"album_id,omitempty"`
+	ISRC           string    `json:"isrc,omitempty"`
+	ChatID         int64     `json:"chat_id,omitempty"`
+	MessageID      int       `json:"message_id,omitempty"`
+	DocID          int64     `json:"doc_id,omitempty"`
 	UpdatedAt      time.Time `json:"updated_at,omitempty"`
 }
 
@@ -541,8 +548,14 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 	}
 	stateDir := filepath.Dir(cacheFile)
 	stateFile := "telegram-state.json"
+	dbPath := "karen.db"
 	if stateDir != "." && stateDir != "" {
 		stateFile = filepath.Join(stateDir, "telegram-state.json")
+		dbPath = filepath.Join(stateDir, "karen.db")
+	}
+	songDB, dbErr := openSongDB(dbPath)
+	if dbErr != nil {
+		fmt.Printf("sqlite open %s failed (falling back to JSON cache): %v\n", dbPath, dbErr)
 	}
 	apiBase := normalizeTelegramAPIBase(Config.TelegramAPIURL)
 	bot := &TelegramBot{
@@ -563,6 +576,7 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 		cacheFile:       cacheFile,
 		cache:           make(map[string]CachedAudio),
 		docCache:        make(map[string]CachedDocument),
+		db:              songDB,
 		admins:          admins,
 		stateFile:       stateFile,
 		bootTime:        time.Now(),
@@ -904,6 +918,13 @@ func (b *TelegramBot) loadCache() {
 	if payload.Version < 3 {
 		b.saveCacheLocked()
 	}
+	if b.db != nil && (len(b.cache) > 0 || len(b.docCache) > 0) {
+		if nSongs, nDocs, err := b.db.ImportLegacyCache(b.cache, b.docCache); err != nil {
+			fmt.Printf("sqlite legacy cache import failed: %v\n", err)
+		} else if nSongs > 0 || nDocs > 0 {
+			fmt.Printf("sqlite imported %d song(s) and %d document(s) from %s\n", nSongs, nDocs, b.cacheFile)
+		}
+	}
 }
 
 func (b *TelegramBot) saveCacheLocked() {
@@ -1009,7 +1030,21 @@ func (b *TelegramBot) enrichCachedAudio(trackID string, entry CachedAudio) Cache
 }
 
 func (b *TelegramBot) storeCachedAudio(trackID string, entry CachedAudio) {
-	if trackID == "" || entry.FileID == "" {
+	if trackID == "" || (entry.FileID == "" && (entry.ChatID == 0 || entry.MessageID <= 0)) {
+		return
+	}
+	entry.Format = normalizeTelegramFormat(entry.Format)
+	if entry.Format == "" {
+		entry.Format = telegramFormatFlac
+	}
+	entry.UpdatedAt = time.Now()
+	if b.db != nil {
+		if err := b.db.UpsertSong(trackID, entry); err != nil {
+			fmt.Printf("sqlite upsert song %s failed: %v\n", trackID, err)
+		}
+		return
+	}
+	if entry.FileID == "" {
 		return
 	}
 	b.cacheMu.Lock()
@@ -1017,11 +1052,6 @@ func (b *TelegramBot) storeCachedAudio(trackID string, entry CachedAudio) {
 	if b.cache == nil {
 		b.cache = make(map[string]CachedAudio)
 	}
-	entry.Format = normalizeTelegramFormat(entry.Format)
-	if entry.Format == "" {
-		entry.Format = telegramFormatFlac
-	}
-	entry.UpdatedAt = time.Now()
 	b.cache[b.cacheKeyForTier(trackID, entry.Format, entry.QualityTier, entry.Compressed)] = entry
 	for len(b.cache) > 10000 {
 		var oldestKey string
@@ -1044,6 +1074,12 @@ func (b *TelegramBot) deleteCachedAudio(trackID, format, tier string, compressed
 	if trackID == "" {
 		return
 	}
+	if b.db != nil {
+		if err := b.db.DeleteSong(trackID, format, tier, compressed); err != nil {
+			fmt.Printf("sqlite delete song %s failed: %v\n", trackID, err)
+		}
+		return
+	}
 	b.cacheMu.Lock()
 	defer b.cacheMu.Unlock()
 	if b.cache == nil {
@@ -1057,12 +1093,18 @@ func (b *TelegramBot) storeCachedDocument(key string, entry CachedDocument) {
 	if key == "" || entry.FileID == "" {
 		return
 	}
+	entry.UpdatedAt = time.Now()
+	if b.db != nil {
+		if err := b.db.UpsertDocument(key, entry); err != nil {
+			fmt.Printf("sqlite upsert document %s failed: %v\n", key, err)
+		}
+		return
+	}
 	b.cacheMu.Lock()
 	defer b.cacheMu.Unlock()
 	if b.docCache == nil {
 		b.docCache = make(map[string]CachedDocument)
 	}
-	entry.UpdatedAt = time.Now()
 	b.docCache[key] = entry
 	for len(b.docCache) > 2000 {
 		var oldestKey string
@@ -1085,6 +1127,11 @@ func (b *TelegramBot) getCachedDocument(key string) (CachedDocument, bool) {
 	if key == "" {
 		return CachedDocument{}, false
 	}
+	if b.db != nil {
+		if entry, ok := b.db.GetDocument(key); ok {
+			return entry, true
+		}
+	}
 	b.cacheMu.Lock()
 	defer b.cacheMu.Unlock()
 	if b.docCache == nil {
@@ -1096,6 +1143,12 @@ func (b *TelegramBot) getCachedDocument(key string) (CachedDocument, bool) {
 
 func (b *TelegramBot) deleteCachedDocument(key string) {
 	if key == "" {
+		return
+	}
+	if b.db != nil {
+		if err := b.db.DeleteDocument(key); err != nil {
+			fmt.Printf("sqlite delete document %s failed: %v\n", key, err)
+		}
 		return
 	}
 	b.cacheMu.Lock()
@@ -1110,6 +1163,11 @@ func (b *TelegramBot) deleteCachedDocument(key string) {
 func (b *TelegramBot) getCachedAudio(trackID string, maxBytes int64, format string, tier string) (CachedAudio, bool) {
 	if trackID == "" {
 		return CachedAudio{}, false
+	}
+	if b.db != nil {
+		if entry, ok := b.db.GetBestSong(trackID, maxBytes, format, tier); ok {
+			return entry, true
+		}
 	}
 	b.cacheMu.Lock()
 	defer b.cacheMu.Unlock()
@@ -2309,11 +2367,18 @@ func (b *TelegramBot) trySendCachedTrack(chatID int64, replyToID int, trackID st
 	if !ok {
 		return false
 	}
-	if err := b.sendAudioByFileID(chatID, entry, 0, trackID); err != nil {
-		b.deleteCachedAudio(trackID, entry.Format, entry.QualityTier, entry.Compressed)
-		return false
+	if entry.FileID != "" {
+		if err := b.sendAudioByFileID(chatID, entry, 0, trackID); err == nil {
+			return true
+		}
 	}
-	return true
+	if entry.ChatID != 0 && entry.MessageID > 0 && b.mtproto != nil && b.mtproto.IsReady() {
+		if err := b.mtproto.DeliverFromDump(context.Background(), entry.ChatID, entry.MessageID, chatID, replyToID); err == nil {
+			return true
+		}
+	}
+	b.deleteCachedAudio(trackID, entry.Format, entry.QualityTier, entry.Compressed)
+	return false
 }
 
 func (b *TelegramBot) tryEditInlineCachedTrack(inlineMessageID string, trackID string, format string, tier string) bool {
@@ -2856,7 +2921,33 @@ func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, rep
 	caption := formatTelegramCaption(sizeBytes, calcBitrateKbps(sizeBytes, meta.DurationMillis), format)
 
 	if b.mtproto != nil && b.mtproto.IsReady() {
-		if err := b.mtproto.UploadAndSendAudioWithPhase(chatID, path, title, performer, durationSecs, caption, thumbPath, replyToID, phase, status, ctx); err == nil {
+		sent, err := b.mtproto.UploadAndSendAudioWithPhaseResult(chatID, path, title, performer, durationSecs, caption, thumbPath, replyToID, phase, status, ctx)
+		if err == nil {
+			if hasMeta && meta.TrackID != "" && sent.MessageID > 0 {
+				actualFmt := format
+				if meta.ActualFormat != "" {
+					actualFmt = meta.ActualFormat
+				}
+				tier := ""
+				if rs := ripStateFrom(ctx); rs != nil {
+					tier = rs.cacheQualityTier()
+				}
+				b.storeCachedAudio(meta.TrackID, CachedAudio{
+					ChatID:         chatID,
+					MessageID:      sent.MessageID,
+					DocID:          sent.DocID,
+					Format:         actualFmt,
+					QualityTier:    tier,
+					SizeBytes:      sizeBytes,
+					BitrateKbps:    calcBitrateKbps(sizeBytes, meta.DurationMillis),
+					DurationMillis: meta.DurationMillis,
+					Title:          meta.Title,
+					Performer:      meta.Performer,
+					AlbumName:      meta.AlbumName,
+					AlbumID:        meta.AlbumID,
+					ISRC:           meta.ISRC,
+				})
+			}
 			return true, nil
 		} else if ctx != nil && ctx.Err() != nil {
 			return false, ctx.Err()
@@ -3496,24 +3587,27 @@ func (b *TelegramBot) sendAudioFile(ctx context.Context, chatID int64, filePath 
 		if rs := ripStateFrom(ctx); rs != nil {
 			tier = rs.cacheQualityTier()
 		}
+		actualFmt := format
+		if meta.ActualFormat != "" {
+			actualFmt = meta.ActualFormat
+		}
 		b.storeCachedAudio(meta.TrackID, CachedAudio{
 			FileID:         apiResp.Result.Audio.FileID,
 			FileSize:       apiResp.Result.Audio.FileSize,
 			Compressed:     compressed,
-			Format:         format,
+			Format:         actualFmt,
 			QualityTier:    tier,
 			SizeBytes:      sizeBytes,
 			BitrateKbps:    bitrateKbps,
 			DurationMillis: durationMillis,
 			Title:          meta.Title,
 			Performer:      meta.Performer,
+			AlbumName:      meta.AlbumName,
+			AlbumID:        meta.AlbumID,
+			ISRC:           meta.ISRC,
+			ChatID:         chatID,
+			MessageID:      apiResp.Result.MessageID,
 		})
-		// PHASE-MERGE (inline indexing, D8): this is the "we just uploaded our own
-		// file and hold full metadata" point. Once Phase 1 reroutes uploads to a dump
-		// channel and UploadToDump returns the durable handle (dumpID, msgID), call
-		//   b.catalog.IndexInline(ctx, dumpID, msgID, catalog.TrackMeta{…from meta…})
-		// here (alongside the JSON cache store) so the catalog grows on every own
-		// upload without a crawl. The Bot API file_id cached above stays as a fallback.
 	}
 	return nil
 }

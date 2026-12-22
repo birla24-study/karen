@@ -13,6 +13,7 @@ require (
 	github.com/spf13/pflag v1.0.5
 	google.golang.org/protobuf v1.36.11
 	lukechampine.com/frand v1.5.1
+	modernc.org/sqlite v1.34.5
 )
 
 require (
