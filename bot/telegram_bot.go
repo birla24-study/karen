@@ -2486,7 +2486,7 @@ func buildCachedCoverCaption(m *collectionMeta, format string, totalTracks int) 
 		lines = append(lines, fmt.Sprintf("Album : %s", m.name))
 	}
 	if !m.isPlaylist && m.releaseDate != "" {
-		lines = append(lines, fmt.Sprintf("Release Date : %s", m.releaseDate))
+		lines = append(lines, fmt.Sprintf("Release Date : %s", formatReleaseDate(m.releaseDate)))
 	}
 	lines = append(lines, fmt.Sprintf("Total Tracks : %d", totalTracks))
 	lines = append(lines, fmt.Sprintf("Quality : %s", cachedQualityLabel(format)))
@@ -2498,6 +2498,27 @@ func buildCachedCoverCaption(m *collectionMeta, format string, totalTracks int) 
 		lines = append(lines, fmt.Sprintf("Explicit : %s", explicit))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// formatReleaseDate formats an Apple Music release date (e.g. "YYYY-MM-DD"
+// or RFC3339) as "dd-mm-yyyy", falling back to the trimmed raw string for
+// partial ("YYYY-MM", "YYYY") or unrecognized values.
+func formatReleaseDate(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, layout := range []string{"2006-01-02", time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Format("02-01-2006")
+		}
+	}
+	if len(s) >= 10 {
+		if t, err := time.Parse("2006-01-02", s[:10]); err == nil {
+			return t.Format("02-01-2006")
+		}
+	}
+	return s
 }
 
 // cachedQualityLabel maps a rip format to the quality tier shown on a cached cover.
@@ -6636,7 +6657,7 @@ func buildCoverCaption(ctx context.Context, paths []string) string {
 	lines = append(lines, fmt.Sprintf("Album : %s", albumName))
 	// Omit an unknown release date rather than printing a blank field.
 	if releaseDate != "" {
-		lines = append(lines, fmt.Sprintf("Release Date : %s", releaseDate))
+		lines = append(lines, fmt.Sprintf("Release Date : %s", formatReleaseDate(releaseDate)))
 	}
 	totalTracks := len(paths)
 	if albumTrackCount > totalTracks {
