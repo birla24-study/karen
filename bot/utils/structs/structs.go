@@ -61,6 +61,8 @@ type ConfigSet struct {
 	MediaUserToken                string  `yaml:"media-user-token"`
 	WrapperManagerURL             string `yaml:"wrapper-manager-url"`
 	TemariLibraryPath             string `yaml:"temari-library-path"`
+	GHStopToken                   string `yaml:"gh-stop-token"`
+	CodespaceName                 string `yaml:"codespace-name"`
 }
 
 type Counter struct {

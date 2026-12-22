@@ -97,10 +97,14 @@ func (b *TelegramBot) handleProfileCallback(cb *CallbackQuery, data string) stri
 		if len(parts) >= 2 {
 			field := parts[1]
 			b.setPrefs(func(p *UserPrefs) { applyProfileToggle(p, field) })
+			if field == "auto_stop_codespace" && !b.isAutoStopEnabled() {
+				b.cancelAutoStopTimer()
+			}
 			panel = panelForToggle(field)
 		}
 	case "reset":
 		b.resetPrefs()
+		b.cancelAutoStopTimer()
 		panel = "root"
 	case "done":
 		prefs := b.getGlobalPrefs()
@@ -145,6 +149,8 @@ func panelForToggle(field string) string {
 		return "audio"
 	case "artist_dry_run", "artist_skip_deluxe":
 		return "discography"
+	case "auto_stop_codespace":
+		return "codespace"
 	}
 	return "root"
 }
@@ -192,6 +198,8 @@ func applyProfileToggle(p *UserPrefs, field string) {
 		p.ArtistDryRun = togglePtr(p.ArtistDryRun)
 	case "artist_skip_deluxe":
 		p.ArtistSkipDeluxe = togglePtr(p.ArtistSkipDeluxe)
+	case "auto_stop_codespace":
+		p.AutoStopCodespace = togglePtr(p.AutoStopCodespace)
 	}
 }
 
@@ -239,6 +247,14 @@ func (b *TelegramBot) renderProfile(panel string, p UserPrefs) (rich, plain stri
 		return rb.String(), pb.String()
 	case "discography":
 		writeProfilePanelHeader(&rb, &pb, "🎼 Discography", discographySummaryRows(p))
+		return rb.String(), pb.String()
+	case "codespace":
+		rb.WriteString("# ⚡ Codespace\n")
+		rb.WriteString(fmt.Sprintf("When On, the Codespace stops %s after the last queued task finishes, then resets to Off for the next boot.\n", codespaceGraceLabel()))
+		rb.WriteString(panelTableRich(codespaceSummaryRows(p)))
+		pb.WriteString("⚡ Codespace\n")
+		pb.WriteString(fmt.Sprintf("When On, the Codespace stops %s after the last queued task finishes, then resets to Off for the next boot.\n", codespaceGraceLabel()))
+		pb.WriteString(panelTablePlain(codespaceSummaryRows(p)))
 		return rb.String(), pb.String()
 	default: // root
 		rb.WriteString("# ⚙︎ Global rip profile\n")
@@ -319,6 +335,7 @@ func profileGroups(p UserPrefs) []profileGroup {
 		{"🖼", join(artworkSummaryRows(p))},
 		{"📤", join(deliverySummaryRows(p))},
 		{"🎼", join(discographySummaryRows(p))},
+		{"⚡", join(codespaceSummaryRows(p))},
 	}
 }
 
@@ -362,6 +379,33 @@ func discographySummaryRows(p UserPrefs) [][2]string {
 		{"Dry run", boolLabel(p.ArtistDryRun)},
 		{"Skip deluxe", boolLabel(p.ArtistSkipDeluxe)},
 	}
+}
+
+func codespaceSummaryRows(p UserPrefs) [][2]string {
+	name := codespaceName()
+	if name == "" {
+		name = "Not set"
+	}
+	tokenState := "Missing"
+	if ghStopToken() != "" {
+		tokenState = "Configured"
+	}
+	return [][2]string{
+		{"Auto-stop", autoStopLabel(p.AutoStopCodespace)},
+		{"Codespace", name},
+		{"Stop token", tokenState},
+		{"Idle grace", codespaceGraceLabel()},
+	}
+}
+
+func autoStopLabel(b *bool) string {
+	if b == nil {
+		return "Off (default)"
+	}
+	if *b {
+		return "On"
+	}
+	return "Off"
 }
 
 func choiceLabel(choices []pfChoice, value string) string {
@@ -447,6 +491,11 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 			toggleRow("artist_skip_deluxe", "Skip deluxe", p.ArtistSkipDeluxe),
 			backRow(),
 		)}
+	case "codespace":
+		return InlineKeyboardMarkup{InlineKeyboard: concatRows(
+			autoStopToggleRow(p.AutoStopCodespace),
+			backRow(),
+		)}
 	default: // root
 		return InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 			{
@@ -459,6 +508,7 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 			},
 			{
 				{Text: "🎼 Discography", CallbackData: "pf:nav:discography", Style: "primary"},
+				{Text: "⚡ Codespace", CallbackData: "pf:nav:codespace", Style: "primary"},
 			},
 			{
 				{Text: "↺ Reset", CallbackData: "pf:reset", Style: "danger"},
@@ -511,6 +561,21 @@ func toggleRow(field, label string, v *bool) [][]InlineKeyboardButton {
 	}
 	return [][]InlineKeyboardButton{{
 		{Text: fmt.Sprintf("%s: %s", label, state), CallbackData: "pf:toggle:" + field, Style: style},
+	}}
+}
+
+func autoStopToggleRow(v *bool) [][]InlineKeyboardButton {
+	state := autoStopLabel(v)
+	style := ""
+	if v != nil {
+		if *v {
+			style = "success"
+		} else {
+			style = "danger"
+		}
+	}
+	return [][]InlineKeyboardButton{{
+		{Text: "Auto-stop when idle: " + state, CallbackData: "pf:toggle:auto_stop_codespace", Style: style},
 	}}
 }
 

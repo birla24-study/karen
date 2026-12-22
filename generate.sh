@@ -134,6 +134,8 @@ telegram-api-id: ${TELEGRAM_API_ID:-0}
 telegram-api-hash: "${TELEGRAM_API_HASH:-}"
 wrapper-manager-url: "karen-wrapper-manager:8080"
 temari-library-path: "/usr/local/lib/libtemari.so"
+gh-stop-token: "${GH_STOP_TOKEN:-}"
+codespace-name: "${CODESPACE_NAME:-}"
 YAML
 } > bot/config.yaml
 echo "Wrote bot/config.yaml"

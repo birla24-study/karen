@@ -46,9 +46,10 @@ type UserPrefs struct {
 	Language       string `json:"language"`        // "" | metadata/lyric locale (e.g. ja, en)
 	MVMax            int    `json:"mv_max"`                       // 0=inherit | 360|480|720|1080|2160 (max cap)
 	SilentDelivery   *bool  `json:"silent_delivery"`              // disable_notification on sends
-	ArtistDryRun     *bool  `json:"artist_dry_run,omitempty"`     // send dummy track lists instead of ripping
-	ArtistSkipDeluxe *bool  `json:"artist_skip_deluxe,omitempty"` // skip deluxe/alternate editions when original exists
-	UpdatedAtUnix    int64  `json:"updated_at_unix"`
+	ArtistDryRun      *bool  `json:"artist_dry_run,omitempty"`      // send dummy track lists instead of ripping
+	ArtistSkipDeluxe  *bool  `json:"artist_skip_deluxe,omitempty"`  // skip deluxe/alternate editions when original exists
+	AutoStopCodespace *bool  `json:"auto_stop_codespace,omitempty"` // stop Codespace after queue goes idle (one-shot)
+	UpdatedAtUnix     int64  `json:"updated_at_unix"`
 }
 
 // telegramStateFile persists the single global /profile. UserPrefs is kept only

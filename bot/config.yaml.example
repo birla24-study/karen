@@ -76,3 +76,6 @@ media-user-token: "your_media_user_token" # Apple Music API token (required for 
 wrapper-manager-url: "karen-wrapper-manager:8080"
 # Temari native library copied into the production bot image
 temari-library-path: "/usr/local/lib/libtemari.so"
+# Optional GitHub Codespaces auto-stop settings
+gh-stop-token: ""
+codespace-name: ""

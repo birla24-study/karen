@@ -152,6 +152,12 @@ type TelegramBot struct {
 	// returns 429 Too Many Requests so queued failures don't spam identical replies.
 	rateLimitMu     sync.Mutex
 	rateLimitNotice map[int64]time.Time
+
+	// autoStopMu guards the delayed Codespace shutdown timer. Lock order is
+	// always queueMu -> autoStopMu.
+	autoStopMu    sync.Mutex
+	autoStopTimer *time.Timer
+	autoStopGen   uint64
 }
 
 type PendingSelection struct {
@@ -505,6 +511,9 @@ func (b *TelegramBot) sanitizeTelegramText(text string) string {
 	if b != nil && b.token != "" {
 		text = strings.ReplaceAll(text, b.token, "<redacted>")
 	}
+	if tok := ghStopToken(); tok != "" {
+		text = strings.ReplaceAll(text, tok, "<redacted>")
+	}
 	return text
 }
 
@@ -770,7 +779,12 @@ func (b *TelegramBot) startDownloadWorker() {
 			b.queueMu.Lock()
 			b.inProgress = false
 			b.activeReq = nil
+			idle := len(b.queuedReqs) == 0
 			b.queueMu.Unlock()
+
+			if idle {
+				b.scheduleAutoStopCheck(req.chatID)
+			}
 		}
 	}()
 }
@@ -2271,6 +2285,7 @@ func (b *TelegramBot) enqueueDownloadConfigured(chatID int64, replyToID int, sta
 		return false
 	}
 	b.queuedReqs = append(b.queuedReqs, req)
+	b.cancelAutoStopTimer()
 	select {
 	case b.queueNotify <- struct{}{}:
 	default:

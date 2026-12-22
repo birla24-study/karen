@@ -54,6 +54,8 @@ if [[ ! -f .env ]]; then
     DB_URL_VAL="$(clean_str "${DATABASE_URL:-}")"
     FLUSH_THRESH_VAL="$(clean_num "${RIP_FLUSH_THRESHOLD_GB:-}" 20)"
     DL_MAX_VAL="$(clean_num "${TELEGRAM_DOWNLOAD_MAX_GB:-}" 5)"
+    GH_STOP_TOKEN_VAL="$(clean_str "${GH_STOP_TOKEN:-}")"
+    CODESPACE_NAME_VAL="$(clean_str "${CODESPACE_NAME:-}")"
 
     cat <<EOF > .env
 TELEGRAM_BOT_TOKEN="${BOT_TOKEN_VAL}"
@@ -68,6 +70,8 @@ GOFILE_TOKEN="${GOFILE_TOKEN_VAL}"
 DATABASE_URL="${DB_URL_VAL}"
 RIP_FLUSH_THRESHOLD_GB=${FLUSH_THRESH_VAL}
 TELEGRAM_DOWNLOAD_MAX_GB=${DL_MAX_VAL}
+GH_STOP_TOKEN="${GH_STOP_TOKEN_VAL}"
+CODESPACE_NAME="${CODESPACE_NAME_VAL}"
 EOF
 
     # Dynamically append all APPLE_ID_N / APPLE_PASS_N pairs present in the environment
@@ -92,6 +96,23 @@ EOF
     echo "==> Please copy .env.example to .env, fill in secrets, and run ./setup.sh once."
     exit 0
   fi
+else
+  # Sync Codespaces-specific runtime values into an existing .env so secrets
+  # added later (e.g. GH_STOP_TOKEN) and the current CODESPACE_NAME take effect
+  # on restart without wiping the rest of .env.
+  upsert_env_key() {
+    local key="$1"
+    local val
+    val="$(clean_str "${2:-}")"
+    [[ -z "$val" ]] && return 0
+    local tmp
+    tmp="$(mktemp)"
+    grep -vE "^${key}=" .env > "$tmp" || true
+    printf '%s="%s"\n' "$key" "$val" >> "$tmp"
+    mv "$tmp" .env
+  }
+  upsert_env_key GH_STOP_TOKEN "${GH_STOP_TOKEN:-}"
+  upsert_env_key CODESPACE_NAME "${CODESPACE_NAME:-}"
 fi
 
 # Check if initial account bootstrap has ever run
