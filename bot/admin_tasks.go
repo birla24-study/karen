@@ -48,6 +48,7 @@ type UserPrefs struct {
 	SilentDelivery   *bool  `json:"silent_delivery"`              // disable_notification on sends
 	ArtistDryRun      *bool  `json:"artist_dry_run,omitempty"`      // send dummy track lists instead of ripping
 	ArtistSkipDeluxe  *bool  `json:"artist_skip_deluxe,omitempty"`  // skip deluxe/alternate editions when original exists
+	ArtistIncludeMVs  *bool  `json:"artist_include_mvs,omitempty"`  // also download music videos when ripping entire discography
 	AutoStopCodespace *bool  `json:"auto_stop_codespace,omitempty"` // stop Codespace after queue goes idle (one-shot)
 	UpdatedAtUnix     int64  `json:"updated_at_unix"`
 }
@@ -423,7 +424,7 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 	}
 
 	if scope.isMV {
-		b.runArtistMusicVideos(chatID, storefront, items, replyToID)
+		b.runArtistMusicVideos(chatID, storefront, items, replyToID, noCache)
 		return
 	}
 
@@ -446,6 +447,9 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 
 	if dryRun {
 		b.runArtistDryRun(chatID, storefront, lang, label, items, replyToID)
+		if scope.key == "all" && prefs.ArtistIncludeMVs != nil && *prefs.ArtistIncludeMVs {
+			b.runArtistMusicVideosDryRun(chatID, storefront, artistID, lang, replyToID)
+		}
 		return
 	}
 
@@ -455,6 +459,11 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 	}
 
 	b.runArtistRip(chatID, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, noCache, label)
+	if scope.key == "all" && prefs.ArtistIncludeMVs != nil && *prefs.ArtistIncludeMVs {
+		if mvItems, ok := b.listArtistMusicVideos(chatID, storefront, artistID, lang, replyToID); ok && len(mvItems) > 0 {
+			b.runArtistMusicVideos(chatID, storefront, mvItems, replyToID, noCache)
+		}
+	}
 }
 
 func artistReleaseTypeLabel(alb ampapi.ArtistSectionItem) string {
@@ -534,14 +543,57 @@ func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label stri
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("✅ Dry run complete: %d/%d releases, %d tracks (%d failed).", okReleases, len(albums), totalTracks, failedReleases), nil, replyToID)
 }
 
+// listArtistMusicVideos fetches an artist's music-videos section, reporting
+// rate-limit or fetch errors to the user and returning ok=false on failure.
+func (b *TelegramBot) listArtistMusicVideos(chatID int64, storefront, artistID, lang string, replyToID int) ([]ampapi.ArtistSectionItem, bool) {
+	mvItems, err := ampapi.ListArtistSection(storefront, artistID, "music-videos", lang, b.appleToken)
+	if err != nil {
+		if isAppleRateLimitErr(err) {
+			b.sendAppleRateLimitNotice(chatID, replyToID)
+		} else {
+			_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⚠️ Failed to load this artist's music videos: %v", err), nil, replyToID)
+		}
+		return nil, false
+	}
+	return mvItems, true
+}
+
+// runArtistMusicVideosDryRun lists an artist's music videos without downloading.
+func (b *TelegramBot) runArtistMusicVideosDryRun(chatID int64, storefront, artistID, lang string, replyToID int) {
+	mvItems, ok := b.listArtistMusicVideos(chatID, storefront, artistID, lang, replyToID)
+	if !ok {
+		return
+	}
+	if len(mvItems) == 0 {
+		_ = b.sendMessageWithReply(chatID, "🧪 Dry run: 0 music videos found.", nil, replyToID)
+		return
+	}
+	var chunk strings.Builder
+	fmt.Fprintf(&chunk, "🧪 Dry run: %d music video(s):", len(mvItems))
+	for i, mv := range mvItems {
+		name := strings.TrimSpace(mv.Name)
+		if name == "" {
+			name = mv.ID
+		}
+		line := fmt.Sprintf("\n%02d. %s", i+1, name)
+		if chunk.Len()+len(line) > 3500 {
+			_ = b.sendMessageWithReply(chatID, chunk.String(), nil, replyToID)
+			chunk.Reset()
+			chunk.WriteString("🧪 Dry run: music videos (cont.)")
+		}
+		chunk.WriteString(line)
+	}
+	_ = b.sendMessageWithReply(chatID, chunk.String(), nil, replyToID)
+}
+
 // runArtistMusicVideos queues each of an artist's music videos for Telegram delivery.
-func (b *TelegramBot) runArtistMusicVideos(chatID int64, storefront string, items []ampapi.ArtistSectionItem, replyToID int) {
+func (b *TelegramBot) runArtistMusicVideos(chatID int64, storefront string, items []ampapi.ArtistSectionItem, replyToID int, noCache bool) {
 	queued := 0
 	for _, mv := range items {
 		if mv.ID == "" {
 			continue
 		}
-		b.enqueueMvDownload(chatID, storefront, mv.ID, replyToID, 0, transferModeMv, false)
+		b.enqueueMvDownload(chatID, storefront, mv.ID, replyToID, 0, transferModeMv, noCache)
 		queued++
 	}
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📺 Queued %d music video(s).", queued), nil, replyToID)

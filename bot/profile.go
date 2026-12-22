@@ -198,6 +198,8 @@ func applyProfileToggle(p *UserPrefs, field string) {
 		p.ArtistDryRun = togglePtr(p.ArtistDryRun)
 	case "artist_skip_deluxe":
 		p.ArtistSkipDeluxe = togglePtr(p.ArtistSkipDeluxe)
+	case "artist_include_mvs":
+		p.ArtistIncludeMVs = togglePtr(p.ArtistIncludeMVs)
 	case "auto_stop_codespace":
 		p.AutoStopCodespace = togglePtr(p.AutoStopCodespace)
 	}
@@ -378,6 +380,7 @@ func discographySummaryRows(p UserPrefs) [][2]string {
 	return [][2]string{
 		{"Dry run", boolLabel(p.ArtistDryRun)},
 		{"Skip deluxe", boolLabel(p.ArtistSkipDeluxe)},
+		{"Include MVs", boolLabel(p.ArtistIncludeMVs)},
 	}
 }
 
@@ -493,6 +496,7 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 		return InlineKeyboardMarkup{InlineKeyboard: concatRows(
 			toggleRow("artist_dry_run", "Dry run", p.ArtistDryRun),
 			toggleRow("artist_skip_deluxe", "Skip deluxe", p.ArtistSkipDeluxe),
+			toggleRow("artist_include_mvs", "Include MVs", p.ArtistIncludeMVs),
 			backRow(),
 		)}
 	case "codespace":
