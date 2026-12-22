@@ -129,12 +129,14 @@ func panelForField(parts []string) string {
 	switch parts[1] {
 	case "codec", "quality", "aac_type":
 		return "audio"
+	case "mv_max":
+		return "video"
 	case "lyric_mode", "lyric_provider":
 		return "lyrics"
 	case "cover_delivery":
 		return "artwork"
-	case "language", "mv_max":
-		return "delivery"
+	case "language":
+		return "general"
 	}
 	return "root"
 }
@@ -147,10 +149,10 @@ func panelForToggle(field string) string {
 		return "artwork"
 	case "apple_master":
 		return "audio"
-	case "artist_dry_run", "artist_skip_deluxe":
+	case "artist_dry_run", "artist_skip_deluxe", "artist_include_mvs":
 		return "discography"
 	case "auto_stop_codespace":
-		return "codespace"
+		return "general"
 	}
 	return "root"
 }
@@ -230,13 +232,16 @@ func (b *TelegramBot) renderProfile(panel string, p UserPrefs) (rich, plain stri
 	var rb, pb strings.Builder
 	switch panel {
 	case "done":
-		rb.WriteString("# " + symDone + " Profile saved\n")
+		rb.WriteString("# " + symDone + " Settings saved\n")
 		rb.WriteString(profileCompactRich(p))
-		pb.WriteString("Profile saved.\n")
+		pb.WriteString("Settings saved.\n")
 		pb.WriteString(profileCompactPlain(p))
 		return rb.String(), pb.String()
 	case "audio":
 		writeProfilePanelHeader(&rb, &pb, "🎵 Audio", audioSummaryRows(p))
+		return rb.String(), pb.String()
+	case "video", "delivery":
+		writeProfilePanelHeader(&rb, &pb, "🎬 Video", videoSummaryRows(p))
 		return rb.String(), pb.String()
 	case "lyrics":
 		writeProfilePanelHeader(&rb, &pb, "🎤 Lyrics", lyricsSummaryRows(p))
@@ -244,25 +249,27 @@ func (b *TelegramBot) renderProfile(panel string, p UserPrefs) (rich, plain stri
 	case "artwork":
 		writeProfilePanelHeader(&rb, &pb, "🖼 Artwork", artworkSummaryRows(p))
 		return rb.String(), pb.String()
-	case "delivery":
-		writeProfilePanelHeader(&rb, &pb, "📤 Delivery", deliverySummaryRows(p))
-		return rb.String(), pb.String()
 	case "discography":
-		writeProfilePanelHeader(&rb, &pb, "🎼 Discography", discographySummaryRows(p))
+		rb.WriteString("# 🎼 Discography\n")
+		rb.WriteString("Active choice is marked " + symDone + ". Tap it again to clear. Include MVs applies when ripping Entire discography.\n")
+		rb.WriteString(panelTableRich(discographySummaryRows(p)))
+		pb.WriteString("🎼 Discography\n")
+		pb.WriteString("Active choice is marked. Tap it again to clear. Include MVs applies when ripping Entire discography.\n")
+		pb.WriteString(panelTablePlain(discographySummaryRows(p)))
 		return rb.String(), pb.String()
-	case "codespace":
-		rb.WriteString("# ⚡ Codespace\n")
-		rb.WriteString(fmt.Sprintf("When On, the Codespace stops %s after the last queued task finishes, then resets to Off for the next boot.\n", codespaceGraceLabel()))
-		rb.WriteString(panelTableRich(codespaceSummaryRows(p)))
-		pb.WriteString("⚡ Codespace\n")
-		pb.WriteString(fmt.Sprintf("When On, the Codespace stops %s after the last queued task finishes, then resets to Off for the next boot.\n", codespaceGraceLabel()))
-		pb.WriteString(panelTablePlain(codespaceSummaryRows(p)))
+	case "general", "codespace":
+		rb.WriteString("# ⚙︎ General\n")
+		rb.WriteString(fmt.Sprintf("When Auto-stop is On, the Codespace stops %s after the last queued task finishes, then resets to Off for the next boot.\n", codespaceGraceLabel()))
+		rb.WriteString(panelTableRich(generalPanelRows(p)))
+		pb.WriteString("⚙︎ General\n")
+		pb.WriteString(fmt.Sprintf("When Auto-stop is On, the Codespace stops %s after the last queued task finishes, then resets to Off for the next boot.\n", codespaceGraceLabel()))
+		pb.WriteString(panelTablePlain(generalPanelRows(p)))
 		return rb.String(), pb.String()
 	default: // root
-		rb.WriteString("# ⚙︎ Global rip profile\n")
+		rb.WriteString("# ⚙︎ Settings\n")
 		rb.WriteString("Applies globally to all downloads. Tap a category to change it; unset values follow the bot defaults.\n")
 		rb.WriteString(profileCompactRich(p))
-		pb.WriteString("⚙︎ Global rip profile\n")
+		pb.WriteString("⚙︎ Settings\n")
 		pb.WriteString("Applies globally to all downloads. Tap a category to change it; unset values follow the bot defaults.\n")
 		pb.WriteString(profileCompactPlain(p))
 		return rb.String(), pb.String()
@@ -333,11 +340,11 @@ func profileGroups(p UserPrefs) []profileGroup {
 	}
 	return []profileGroup{
 		{"🎵", join(audioSummaryRows(p))},
+		{"🎬", join(videoSummaryRows(p))},
 		{"🎤", join(lyricsSummaryRows(p))},
 		{"🖼", join(artworkSummaryRows(p))},
-		{"📤", join(deliverySummaryRows(p))},
 		{"🎼", join(discographySummaryRows(p))},
-		{"⚡", join(codespaceSummaryRows(p))},
+		{"⚙︎", join(generalSummaryRows(p))},
 	}
 }
 
@@ -346,19 +353,22 @@ func audioSummaryRows(p UserPrefs) [][2]string {
 		{"Codec", choiceLabel(pfCodecChoices, p.Codec)},
 		{"Quality", choiceLabel(pfQualityChoices, p.Quality)},
 		{"AAC variant", choiceLabel(pfAacChoices, p.AacType)},
-		{"Apple Master", boolLabel(p.AppleMaster)},
+		{"ADM tag [M]", boolLabel(p.AppleMaster)},
+	}
+}
+
+func videoSummaryRows(p UserPrefs) [][2]string {
+	return [][2]string{
+		{"MV resolution", mvLabel(p.MVMax)},
 	}
 }
 
 func lyricsSummaryRows(p UserPrefs) [][2]string {
-	rows := [][2]string{
+	return [][2]string{
 		{"Lyrics", choiceLabel(pfLyricChoices, p.LyricMode)},
+		{"Provider", choiceLabel(pfLyricProviderChoices, p.LyricProvider)},
 		{"Embed lyrics", boolLabel(p.EmbedLrc)},
 	}
-	if p.LyricProvider != "" {
-		rows = append(rows, [2]string{"Provider", choiceLabel(pfLyricProviderChoices, p.LyricProvider)})
-	}
-	return rows
 }
 
 func artworkSummaryRows(p UserPrefs) [][2]string {
@@ -366,13 +376,6 @@ func artworkSummaryRows(p UserPrefs) [][2]string {
 		{"Cover delivery", choiceLabel(pfCoverDelivChoices, p.CoverDelivery)},
 		{"Animated artwork", boolLabel(p.AnimatedArt)},
 		{"Embed cover", boolLabel(p.EmbedCover)},
-	}
-}
-
-func deliverySummaryRows(p UserPrefs) [][2]string {
-	return [][2]string{
-		{"Catalog language", choiceLabel(pfLanguageChoices, p.Language)},
-		{"MV resolution", mvLabel(p.MVMax)},
 	}
 }
 
@@ -384,7 +387,14 @@ func discographySummaryRows(p UserPrefs) [][2]string {
 	}
 }
 
-func codespaceSummaryRows(p UserPrefs) [][2]string {
+func generalSummaryRows(p UserPrefs) [][2]string {
+	return [][2]string{
+		{"Language", choiceLabel(pfLanguageChoices, p.Language)},
+		{"Auto-stop", autoStopLabel(p.AutoStopCodespace)},
+	}
+}
+
+func generalPanelRows(p UserPrefs) [][2]string {
 	name := codespaceName()
 	if name == "" {
 		name = "Not set"
@@ -394,6 +404,7 @@ func codespaceSummaryRows(p UserPrefs) [][2]string {
 		tokenState = "Configured"
 	}
 	return [][2]string{
+		{"Catalog language", choiceLabel(pfLanguageChoices, p.Language)},
 		{"Auto-stop", autoStopLabel(p.AutoStopCodespace)},
 		{"Codespace", name},
 		{"Stop token", tokenState},
@@ -402,10 +413,7 @@ func codespaceSummaryRows(p UserPrefs) [][2]string {
 }
 
 func autoStopLabel(b *bool) string {
-	if b == nil {
-		return "Off (default)"
-	}
-	if *b {
+	if b != nil && *b {
 		return "On"
 	}
 	return "Off"
@@ -464,7 +472,13 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 			choiceRows("quality", pfQualityChoices, p.Quality),
 			labelRow("AAC variant"),
 			choiceRows("aac_type", pfAacChoices, p.AacType),
-			toggleRow("apple_master", "Apple Master", p.AppleMaster),
+			toggleRow("apple_master", "ADM tag [M]", p.AppleMaster),
+			backRow(),
+		)}
+	case "video", "delivery":
+		return InlineKeyboardMarkup{InlineKeyboard: concatRows(
+			labelRow("MV resolution"),
+			choiceRowsPerRow("mv_max", pfMVChoices, strconv.Itoa(p.MVMax), 4),
 			backRow(),
 		)}
 	case "lyrics":
@@ -484,14 +498,6 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 			toggleRow("embed_cover", "Embed cover", p.EmbedCover),
 			backRow(),
 		)}
-	case "delivery":
-		return InlineKeyboardMarkup{InlineKeyboard: concatRows(
-			labelRow("Language"),
-			choiceRows("language", pfLanguageChoices, p.Language),
-			labelRow("MV resolution"),
-			choiceRows("mv_max", pfMVChoices, strconv.Itoa(p.MVMax)),
-			backRow(),
-		)}
 	case "discography":
 		return InlineKeyboardMarkup{InlineKeyboard: concatRows(
 			toggleRow("artist_dry_run", "Dry run", p.ArtistDryRun),
@@ -499,8 +505,11 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 			toggleRow("artist_include_mvs", "Include MVs", p.ArtistIncludeMVs),
 			backRow(),
 		)}
-	case "codespace":
+	case "general", "codespace":
 		return InlineKeyboardMarkup{InlineKeyboard: concatRows(
+			labelRow("Catalog language"),
+			choiceRows("language", pfLanguageChoices, p.Language),
+			labelRow("Codespace"),
 			autoStopToggleRow(p.AutoStopCodespace),
 			backRow(),
 		)}
@@ -508,15 +517,15 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 		return InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 			{
 				{Text: "🎵 Audio", CallbackData: "pf:nav:audio", Style: "primary"},
-				{Text: "🎤 Lyrics", CallbackData: "pf:nav:lyrics", Style: "primary"},
+				{Text: "🎬 Video", CallbackData: "pf:nav:video", Style: "primary"},
 			},
 			{
+				{Text: "🎤 Lyrics", CallbackData: "pf:nav:lyrics", Style: "primary"},
 				{Text: "🖼 Artwork", CallbackData: "pf:nav:artwork", Style: "primary"},
-				{Text: "📤 Delivery", CallbackData: "pf:nav:delivery", Style: "primary"},
 			},
 			{
 				{Text: "🎼 Discography", CallbackData: "pf:nav:discography", Style: "primary"},
-				{Text: "⚡ Codespace", CallbackData: "pf:nav:codespace", Style: "primary"},
+				{Text: "⚙︎ General", CallbackData: "pf:nav:general", Style: "primary"},
 			},
 			{
 				{Text: "↺ Reset", CallbackData: "pf:reset", Style: "danger"},
@@ -529,6 +538,10 @@ func (b *TelegramBot) profileMarkup(panel string, p UserPrefs) InlineKeyboardMar
 // choiceRows lays out a field's choices as tappable buttons (max 3 per row), the
 // active value marked with a leading symDone.
 func choiceRows(field string, choices []pfChoice, current string) [][]InlineKeyboardButton {
+	return choiceRowsPerRow(field, choices, current, 3)
+}
+
+func choiceRowsPerRow(field string, choices []pfChoice, current string, perRow int) [][]InlineKeyboardButton {
 	var rows [][]InlineKeyboardButton
 	var row []InlineKeyboardButton
 	for _, c := range choices {
@@ -543,7 +556,7 @@ func choiceRows(field string, choices []pfChoice, current string) [][]InlineKeyb
 			CallbackData: "pf:set:" + field + ":" + c.value,
 			Style:        style,
 		})
-		if len(row) == 3 {
+		if len(row) == perRow {
 			rows = append(rows, row)
 			row = nil
 		}
@@ -574,13 +587,9 @@ func toggleRow(field, label string, v *bool) [][]InlineKeyboardButton {
 
 func autoStopToggleRow(v *bool) [][]InlineKeyboardButton {
 	state := autoStopLabel(v)
-	style := ""
-	if v != nil {
-		if *v {
-			style = "success"
-		} else {
-			style = "danger"
-		}
+	style := "danger"
+	if v != nil && *v {
+		style = "success"
 	}
 	return [][]InlineKeyboardButton{{
 		{Text: "Auto-stop when idle: " + state, CallbackData: "pf:toggle:auto_stop_codespace", Style: style},

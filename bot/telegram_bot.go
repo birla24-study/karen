@@ -1406,7 +1406,7 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 	switch cmd {
 	case "start", "help":
 		b.handleHelpCommand(chatID, replyToID)
-	case "profile":
+	case "settings", "profile":
 		b.handleProfileCommand(chatID, replyToID)
 	case "status", "queue":
 		// Split active boards into this chat's and others'. Boards in this chat are
@@ -6884,11 +6884,11 @@ func helpRich(panel string) string {
 | ` + "`/search <query>`" + ` | Search Apple Music (or type a name directly in DM) |
 | ` + "`/check <link>`" + ` | Inspect a link: track count + metadata, or an artist breakdown |
 | ` + "`/status`" + ` · ` + "`/queue`" + ` | Show the active task and queue |
-| ` + "`/profile`" + ` | Set your saved rip preferences (all buttons) |
+| ` + "`/settings`" + ` | Configure global rip settings (all buttons) |
 | ` + "`/stop_<id>`" + ` | Cancel a running or queued download |
 | ` + "`/help`" + ` | Show this card |
 
-> Tip: set your defaults once in ` + "`/profile`" + ` and you can paste an Apple Music link directly without ` + "`/dl`" + `!
+> Tip: set your defaults once in ` + "`/settings`" + ` and you can paste an Apple Music link directly without ` + "`/dl`" + `!
 `)
 	case "flags":
 		return strings.TrimSpace(`
@@ -6935,7 +6935,7 @@ Rips lossless **ALAC**, **Dolby Atmos**, and **AAC** from Apple Music straight t
 
 **Quick start:** paste an Apple Music link directly or send ` + "`/dl <apple-music-link>`" + ` — that's it.
 
-Tap below for the rest, or set your defaults in ` + "`/profile`" + `.
+Tap below for the rest, or set your defaults in ` + "`/settings`" + `.
 `)
 	}
 }
@@ -6950,7 +6950,7 @@ Commands:
 /search <query>      search Apple Music (or type a name directly in DM)
 /check <link>        inspect a link: track count + metadata, or artist breakdown
 /status or /queue    show the active task and queue
-/profile             set your saved rip preferences (buttons)
+/settings            configure global rip settings (buttons)
 /stop_<id>           cancel a running or queued download
 /help                show this message
 `)
@@ -6994,8 +6994,8 @@ Rips lossless ALAC, Dolby Atmos, and AAC from Apple Music straight to your chat.
 
 Quick start: paste an Apple Music link directly or send /dl <apple-music-link>.
 
-Commands: /dl, /check, /status, /profile, /stop_<id>, /help
-Set your defaults in /profile.
+Commands: /dl, /check, /status, /settings, /stop_<id>, /help
+Set your defaults in /settings.
 `)
 	}
 }

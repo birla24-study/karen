@@ -101,7 +101,7 @@ func (b *TelegramBot) scheduleAutoStopCheck(lastChatID int64) {
 	b.autoStopMu.Unlock()
 	b.queueMu.Unlock()
 
-	b.notifyCodespaceStatus(lastChatID, fmt.Sprintf("⏳ All tasks finished — Codespace %s will shut down in %s. Toggle Auto-stop Off in /profile or start a new task to cancel.", name, codespaceGraceLabel()))
+	b.notifyCodespaceStatus(lastChatID, fmt.Sprintf("⏳ All tasks finished — Codespace %s will shut down in %s. Toggle Auto-stop Off in /settings or start a new task to cancel.", name, codespaceGraceLabel()))
 }
 
 func (b *TelegramBot) rearmAutoStopCheck(expectedGen uint64, lastChatID int64, delay time.Duration) {
