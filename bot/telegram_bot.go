@@ -2368,17 +2368,54 @@ func (b *TelegramBot) trySendCachedTrack(chatID int64, replyToID int, trackID st
 		return false
 	}
 	if entry.FileID != "" {
+		b.sendSongCover(chatID, trackID, entry, format, replyToID)
 		if err := b.sendAudioByFileID(chatID, entry, 0, trackID); err == nil {
 			return true
 		}
 	}
 	if entry.ChatID != 0 && entry.MessageID > 0 && b.mtproto != nil && b.mtproto.IsReady() {
+		if entry.FileID == "" {
+			b.sendSongCover(chatID, trackID, entry, format, replyToID)
+		}
 		if err := b.mtproto.DeliverFromDump(context.Background(), entry.ChatID, entry.MessageID, chatID, replyToID); err == nil {
 			return true
 		}
 	}
 	b.deleteCachedAudio(trackID, entry.Format, entry.QualityTier, entry.Compressed)
 	return false
+}
+
+func (b *TelegramBot) sendSongCover(chatID int64, trackID string, entry CachedAudio, format string, replyToID int) {
+	if b == nil || trackID == "" {
+		return
+	}
+	resp, err := ampapi.GetSongResp(Config.Storefront, trackID, b.searchLanguage(), b.appleToken)
+	if err != nil || resp == nil || len(resp.Data) == 0 {
+		return
+	}
+	data := resp.Data[0]
+	artworkURL := strings.TrimSpace(data.Attributes.Artwork.URL)
+	if artworkURL == "" {
+		return
+	}
+	artist := strings.TrimSpace(data.Attributes.ArtistName)
+	if artist == "" {
+		artist = entry.Performer
+	}
+	albumName := strings.TrimSpace(data.Attributes.AlbumName)
+	if albumName == "" {
+		albumName = entry.AlbumName
+	}
+	if albumName == "" {
+		albumName = strings.TrimSpace(data.Attributes.Name)
+	}
+	b.sendCollectionCover(chatID, &collectionMeta{
+		artworkURL:    artworkURL,
+		artist:        artist,
+		name:          albumName,
+		releaseDate:   strings.TrimSpace(data.Attributes.ReleaseDate),
+		contentRating: strings.TrimSpace(data.Attributes.ContentRating),
+	}, format, 1, replyToID)
 }
 
 func (b *TelegramBot) tryEditInlineCachedTrack(inlineMessageID string, trackID string, format string, tier string) bool {
@@ -3508,11 +3545,6 @@ func (b *TelegramBot) sendAudioFile(ctx context.Context, chatID int64, filePath 
 			if err := writer.WriteField("chat_id", strconv.FormatInt(chatID, 10)); err != nil {
 				return err
 			}
-			if replyToID > 0 {
-				if err := writer.WriteField("reply_to_message_id", strconv.Itoa(replyToID)); err != nil {
-					return err
-				}
-			}
 			if caption != "" {
 				if err := writer.WriteField("caption", caption); err != nil {
 					return err
@@ -3643,11 +3675,6 @@ func (b *TelegramBot) sendDocumentFile(chatID int64, filePath string, displayNam
 			if err := writer.WriteField("chat_id", strconv.FormatInt(chatID, 10)); err != nil {
 				return err
 			}
-			if replyToID > 0 {
-				if err := writer.WriteField("reply_to_message_id", strconv.Itoa(replyToID)); err != nil {
-					return err
-				}
-			}
 			part, err := writer.CreateFormFile("document", displayName)
 			if err != nil {
 				return err
@@ -3710,9 +3737,6 @@ func (b *TelegramBot) sendDocumentByFileID(chatID int64, entry CachedDocument, r
 	payload := map[string]any{
 		"chat_id":  chatID,
 		"document": entry.FileID,
-	}
-	if replyToID > 0 {
-		payload["reply_to_message_id"] = replyToID
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -5343,11 +5367,6 @@ func (b *TelegramBot) sendMediaWithReply(chatID int64, endpoint, fieldName, file
 		if wErr = writer.WriteField("chat_id", strconv.FormatInt(chatID, 10)); wErr != nil {
 			return
 		}
-		if replyToID > 0 {
-			if wErr = writer.WriteField("reply_to_message_id", strconv.Itoa(replyToID)); wErr != nil {
-				return
-			}
-		}
 		if caption != "" {
 			if wErr = writer.WriteField("caption", caption); wErr != nil {
 				return
@@ -5414,9 +5433,6 @@ func (b *TelegramBot) sendMessageWithReplyReturn(chatID int64, text string, mark
 	}
 	if markup != nil {
 		payload["reply_markup"] = markup
-	}
-	if replyToID > 0 {
-		payload["reply_to_message_id"] = replyToID
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -5526,9 +5542,6 @@ func (b *TelegramBot) sendRichMessage(chatID int64, markdown, plainFallback stri
 	}
 	if markup != nil {
 		payload["reply_markup"] = markup
-	}
-	if replyToID > 0 {
-		payload["reply_parameters"] = map[string]any{"message_id": replyToID}
 	}
 	id, desc, ok, err := b.doRichRequest("sendRichMessage", payload)
 	if err == nil && ok {
@@ -5676,9 +5689,6 @@ func (b *TelegramBot) sendAudioByFileID(chatID int64, entry CachedAudio, replyTo
 	}
 	if entry.Performer != "" {
 		payload["performer"] = entry.Performer
-	}
-	if replyToID > 0 {
-		payload["reply_to_message_id"] = replyToID
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

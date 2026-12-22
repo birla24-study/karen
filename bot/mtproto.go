@@ -748,12 +748,6 @@ func (m *MTProtoClient) uploadAndSendAudioOnce(
 		Message:  caption,
 		RandomID: rnd,
 	}
-	if replyToID > 0 {
-		req.ReplyTo = &tg.InputReplyToMessage{
-			ReplyToMsgID: replyToID,
-		}
-		req.SetFlags()
-	}
 
 	updates, err := api.MessagesSendMedia(ctx, req)
 	if err != nil {
@@ -919,12 +913,6 @@ func (m *MTProtoClient) uploadAndSendAudioGroupOnce(
 		Peer:       peer,
 		MultiMedia: multiMedia,
 	}
-	if replyToID > 0 {
-		req.ReplyTo = &tg.InputReplyToMessage{
-			ReplyToMsgID: replyToID,
-		}
-		req.SetFlags()
-	}
 
 	// Send request (retries on FLOOD_WAIT are handled by middleware)
 	_, err = api.MessagesSendMultiMedia(ctx, req)
@@ -997,12 +985,6 @@ func (m *MTProtoClient) uploadAndSendDocumentOnce(
 		Media:    media,
 		Message:  caption,
 		RandomID: rnd,
-	}
-	if replyToID > 0 {
-		req.ReplyTo = &tg.InputReplyToMessage{
-			ReplyToMsgID: replyToID,
-		}
-		req.SetFlags()
 	}
 
 	if _, err = api.MessagesSendMedia(ctx, req); err != nil {
@@ -1105,12 +1087,6 @@ func (m *MTProtoClient) uploadAndSendVideoOnce(
 		Media:    media,
 		Message:  caption,
 		RandomID: rnd,
-	}
-	if replyToID > 0 {
-		req.ReplyTo = &tg.InputReplyToMessage{
-			ReplyToMsgID: replyToID,
-		}
-		req.SetFlags()
 	}
 
 	if _, err = api.MessagesSendMedia(ctx, req); err != nil {
@@ -1310,9 +1286,6 @@ func (m *MTProtoClient) DeliverFromDump(ctx context.Context, dumpChatID int64, m
 		DropAuthor:        true,
 		DropMediaCaptions: true,
 	}
-	if replyToID > 0 {
-		req.ReplyTo = &tg.InputReplyToMessage{ReplyToMsgID: replyToID}
-	}
 	req.SetFlags()
 	return m.withRPCRetry(ctx, "dump copy", func(api *tg.Client) error {
 		_, err := api.MessagesForwardMessages(ctx, req)
@@ -1349,9 +1322,6 @@ func (m *MTProtoClient) DeliverManyFromDump(ctx context.Context, dumpChatID int6
 		RandomID:          rnd,
 		DropAuthor:        true,
 		DropMediaCaptions: true,
-	}
-	if replyToID > 0 {
-		req.ReplyTo = &tg.InputReplyToMessage{ReplyToMsgID: replyToID}
 	}
 	req.SetFlags()
 	return m.withRPCRetry(ctx, "dump copy batch", func(api *tg.Client) error {
