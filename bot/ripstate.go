@@ -872,19 +872,31 @@ func (rs *RipState) streamTrack(ctx context.Context, path string) bool {
 // of the same album is still uploading. Best-effort: failures are ignored (the
 // periodic cache cleanup is the backstop).
 func (rs *RipState) removeFlushedFiles(paths []string) {
-	dirs := make(map[string]struct{})
+	roots := downloadSaveFolders(false)
+	removedPaths := make(map[string]struct{})
 	for _, p := range paths {
 		if p == "" {
 			continue
 		}
 		if rs.releaseHeldAndRemove(p) {
-			dirs[filepath.Dir(p)] = struct{}{}
+			removedPaths[p] = struct{}{}
 		}
 	}
-	for d := range dirs {
-		// os.Remove only succeeds on an already-empty dir, so this never deletes a
-		// folder that still holds undelivered files.
-		_ = os.Remove(d)
+	for p := range removedPaths {
+		cleanP := filepath.Clean(p)
+		pruned := false
+		for _, root := range roots {
+			if strings.HasPrefix(cleanP, root+string(filepath.Separator)) {
+				pruneEmptyAncestors(cleanP, root)
+				pruned = true
+				break
+			}
+		}
+		if !pruned {
+			// os.Remove only succeeds on an already-empty dir, so this never deletes a
+			// folder that still holds undelivered files.
+			_ = os.Remove(filepath.Dir(cleanP))
+		}
 	}
 }
 

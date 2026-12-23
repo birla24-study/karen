@@ -590,10 +590,12 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 	return bot
 }
 
-// startPurgeRoutine launches a background ticker that wipes the local download
-// cache folders every downloadPurgeInterval. It's a safety net so finished
-// downloads never accumulate on disk between the size-based cleanups.
+// startPurgeRoutine runs an immediate startup purge (to clear anything orphaned
+// before the previous exit/crash) and launches a background ticker that wipes
+// the local download cache folders every downloadPurgeInterval. It's a safety
+// net so finished downloads never accumulate on disk between size cleanups.
 func (b *TelegramBot) startPurgeRoutine() {
+	b.purgeDownloadCaches()
 	go func() {
 		ticker := time.NewTicker(downloadPurgeInterval)
 		defer ticker.Stop()
@@ -603,25 +605,77 @@ func (b *TelegramBot) startPurgeRoutine() {
 	}()
 }
 
+// downloadSaveFolders returns the deduplicated, safety-checked list of
+// configured download root directories (ALAC / Atmos / AAC).
+func downloadSaveFolders(logUnsafe bool) []string {
+	var roots []string
+	seen := make(map[string]bool)
+	for _, root := range []string{Config.AlacSaveFolder, Config.AtmosSaveFolder, Config.AacSaveFolder} {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		cleanRoot := filepath.Clean(root)
+		// Guard against wiping the working dir or filesystem root if a folder is
+		// misconfigured.
+		if cleanRoot == "." || cleanRoot == string(filepath.Separator) {
+			if logUnsafe {
+				fmt.Printf("Skip cleanup for unsafe download folder: %s\n", root)
+			}
+			continue
+		}
+		if seen[cleanRoot] {
+			continue
+		}
+		seen[cleanRoot] = true
+		roots = append(roots, cleanRoot)
+	}
+	return roots
+}
+
+// isOrphanTempName matches temporary files/directories created by Karen in
+// zipTempDir() or os.TempDir().
+func isOrphanTempName(name string) bool {
+	return strings.HasPrefix(name, "amdl-thumb-") ||
+		strings.HasPrefix(name, "amdl-photo-") ||
+		strings.HasPrefix(name, "amdl-flac-cover-") ||
+		strings.HasPrefix(name, "karencover") ||
+		(strings.HasPrefix(name, "enc_mv_data-") && strings.HasSuffix(name, ".mp4")) ||
+		(strings.HasPrefix(name, "amdl-") && (strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".flac")))
+}
+
+// pruneEmptyAncestors removes empty parent directories above filePath, stopping
+// strictly inside root so root itself is never removed.
+func pruneEmptyAncestors(filePath, root string) {
+	cleanRoot := filepath.Clean(root)
+	prefix := cleanRoot + string(filepath.Separator)
+	for dir := filepath.Dir(filepath.Clean(filePath)); dir != cleanRoot && strings.HasPrefix(dir, prefix); dir = filepath.Dir(dir) {
+		if err := os.Remove(dir); err != nil {
+			break
+		}
+	}
+}
+
 // purgeDownloadCaches empties every configured save folder (ALAC / Atmos / AAC)
-// plus orphaned temp ZIPs/transcodes/thumbnails, and returns the removed entry
-// count and freed byte total. It skips while a download or upload is active so
-// it never yanks files out from under an in-flight transfer, and keeps the save
-// directories themselves intact so volume mounts stay valid.
-func (b *TelegramBot) purgeDownloadCaches() (int, int64) {
+// plus orphaned temp ZIPs/transcodes/covers/MVs, and returns the removed entry
+// count, freed byte total, and failed removal count. It skips while a download
+// or upload is active so it never yanks files out from under an in-flight
+// transfer, and keeps the save directories themselves intact so volume mounts
+// stay valid.
+func (b *TelegramBot) purgeDownloadCaches() (int, int64, int) {
 	b.queueMu.Lock()
 	busy := b.inProgress
 	b.queueMu.Unlock()
 	if busy {
 		fmt.Println("Scheduled download purge skipped: a transfer is in progress.")
-		return 0, 0
+		return 0, 0, 0
 	}
 	// A detached/concurrent upload can still be reading downloaded files even when
 	// inProgress has cleared, so also skip while any rip holds files in use — the
 	// purge does a recursive RemoveAll and would wipe them out from under it.
 	if anyInUse() {
 		fmt.Println("Scheduled download purge skipped: files still in use by an active rip.")
-		return 0, 0
+		return 0, 0, 0
 	}
 
 	cacheFile := ""
@@ -631,33 +685,22 @@ func (b *TelegramBot) purgeDownloadCaches() (int, int64) {
 
 	totalRemoved := 0
 	var totalFreed int64
+	totalFailed := 0
 
 	seen := make(map[string]bool)
-	for _, root := range []string{Config.AlacSaveFolder, Config.AtmosSaveFolder, Config.AacSaveFolder} {
-		root = strings.TrimSpace(root)
-		if root == "" {
-			continue
-		}
-		cleanRoot := filepath.Clean(root)
-		// Guard against wiping the working dir or filesystem root if a folder is
-		// misconfigured (mirrors cleanupDownloadsIfNeeded's safety check).
-		if cleanRoot == "." || cleanRoot == string(filepath.Separator) {
-			fmt.Printf("Skip purge for unsafe download folder: %s\n", root)
-			continue
-		}
-		if seen[cleanRoot] {
-			continue
-		}
+	for _, cleanRoot := range downloadSaveFolders(true) {
 		seen[cleanRoot] = true
-		n, freed := b.purgeMatchingEntries(cleanRoot, func(_, fullPath string) bool {
+		n, freed, failed := b.purgeMatchingEntries(cleanRoot, func(_, fullPath string) bool {
 			return cacheFile == "" || filepath.Clean(fullPath) != cacheFile
 		})
 		totalRemoved += n
 		totalFreed += freed
+		totalFailed += failed
 	}
 
-	// Also sweep orphaned temp ZIPs, transcoded FLACs, and cover/thumb temps
-	// left behind by interrupted tasks in zipTempDir() and os.TempDir().
+	// Also sweep orphaned temp ZIPs, transcoded FLACs, cover/thumb temps, and
+	// encrypted MV downloads left behind by interrupted tasks in zipTempDir()
+	// and os.TempDir().
 	seenTmp := make(map[string]bool)
 	for _, tmpDir := range []string{zipTempDir(), os.TempDir()} {
 		tmpDir = strings.TrimSpace(tmpDir)
@@ -669,19 +712,18 @@ func (b *TelegramBot) purgeDownloadCaches() (int, int64) {
 			continue
 		}
 		seenTmp[cleanTmp] = true
-		n, freed := b.purgeMatchingEntries(cleanTmp, func(name, fullPath string) bool {
+		n, freed, failed := b.purgeMatchingEntries(cleanTmp, func(name, fullPath string) bool {
 			if cacheFile != "" && filepath.Clean(fullPath) == cacheFile {
 				return false
 			}
-			return strings.HasPrefix(name, "amdl-thumb-") ||
-				strings.HasPrefix(name, "karencover") ||
-				(strings.HasPrefix(name, "amdl-") && (strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".flac")))
+			return isOrphanTempName(name)
 		})
 		totalRemoved += n
 		totalFreed += freed
+		totalFailed += failed
 	}
 
-	return totalRemoved, totalFreed
+	return totalRemoved, totalFreed, totalFailed
 }
 
 func pathSize(root string) int64 {
@@ -699,17 +741,19 @@ func pathSize(root string) int64 {
 }
 
 // purgeMatchingEntries deletes every entry inside dir satisfying match (keeping
-// dir itself), returning the number of removed top-level entries and bytes freed.
-func (b *TelegramBot) purgeMatchingEntries(dir string, match func(name, fullPath string) bool) (int, int64) {
+// dir itself), returning the number of removed top-level entries, bytes freed,
+// and failed removals.
+func (b *TelegramBot) purgeMatchingEntries(dir string, match func(name, fullPath string) bool) (int, int64, int) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			fmt.Printf("Purge scan failed for %s: %v\n", dir, err)
 		}
-		return 0, 0
+		return 0, 0, 0
 	}
 	removed := 0
 	var freed int64
+	failed := 0
 	for _, entry := range entries {
 		name := entry.Name()
 		p := filepath.Join(dir, name)
@@ -719,15 +763,16 @@ func (b *TelegramBot) purgeMatchingEntries(dir string, match func(name, fullPath
 		sz := pathSize(p)
 		if err := os.RemoveAll(p); err != nil {
 			fmt.Printf("Purge failed to remove %s: %v\n", p, err)
+			failed++
 			continue
 		}
 		removed++
 		freed += sz
 	}
-	if removed > 0 {
-		fmt.Printf("Purged %d item(s) (%s) from %s\n", removed, formatBytes(freed), dir)
+	if removed > 0 || failed > 0 {
+		fmt.Printf("Purged %d item(s) (%s, %d failed) from %s\n", removed, formatBytes(freed), failed, dir)
 	}
-	return removed, freed
+	return removed, freed, failed
 }
 
 func (b *TelegramBot) loop() {
@@ -3402,36 +3447,38 @@ func makeVideoThumb(ctx context.Context, path string) string {
 }
 
 type downloadFileEntry struct {
+	root    string
 	path    string
 	size    int64
 	modTime time.Time
 }
 
 func (b *TelegramBot) cleanupDownloadsIfNeeded() {
-	root := strings.TrimSpace(Config.AlacSaveFolder)
-	if root == "" {
+	roots := downloadSaveFolders(true)
+	if len(roots) == 0 {
 		return
 	}
-	cleanRoot := filepath.Clean(root)
-	if cleanRoot == "." || cleanRoot == string(filepath.Separator) {
-		fmt.Printf("Skip cleanup for unsafe download folder: %s\n", root)
-		return
-	}
-	info, err := os.Stat(cleanRoot)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return
+	var totalSize int64
+	var files []downloadFileEntry
+	for _, cleanRoot := range roots {
+		info, err := os.Stat(cleanRoot)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			fmt.Printf("Download folder check failed for %s: %v\n", cleanRoot, err)
+			continue
 		}
-		fmt.Printf("Download folder check failed: %v\n", err)
-		return
-	}
-	if !info.IsDir() {
-		return
-	}
-	totalSize, files, err := scanDownloadFolder(cleanRoot, Config.TelegramCacheFile)
-	if err != nil {
-		fmt.Printf("Download folder scan failed: %v\n", err)
-		return
+		if !info.IsDir() {
+			continue
+		}
+		sz, entries, err := scanDownloadFolder(cleanRoot, Config.TelegramCacheFile)
+		if err != nil {
+			fmt.Printf("Download folder scan failed for %s: %v\n", cleanRoot, err)
+			continue
+		}
+		totalSize += sz
+		files = append(files, entries...)
 	}
 	maxBytes := telegramDownloadMaxBytes()
 	if totalSize <= maxBytes {
@@ -3448,7 +3495,7 @@ func (b *TelegramBot) cleanupDownloadsIfNeeded() {
 		// is content-keyed, so one rip's trailing cleanup runs while a *different*
 		// concurrent rip is still uploading the same/oldest files — deleting them
 		// here is what produced "open …: no such file or directory" mid-upload. A
-		// single album can exceed maxBytes (default 3 GB) on its own, so this guard
+		// single album can exceed maxBytes (default 22 GB) on its own, so this guard
 		// can legitimately leave the folder over the cap until in-flight rips finish;
 		// the next cleanup reclaims the space once they release their files.
 		if isInUse(entry.path) {
@@ -3457,6 +3504,7 @@ func (b *TelegramBot) cleanupDownloadsIfNeeded() {
 		if err := os.Remove(entry.path); err != nil {
 			continue
 		}
+		pruneEmptyAncestors(entry.path, entry.root)
 		totalSize -= entry.size
 	}
 }
@@ -3484,6 +3532,7 @@ func scanDownloadFolder(root string, cacheFile string) (int64, []downloadFileEnt
 		size := info.Size()
 		totalSize += size
 		entries = append(entries, downloadFileEntry{
+			root:    root,
 			path:    path,
 			size:    size,
 			modTime: info.ModTime(),
@@ -7006,8 +7055,21 @@ func (b *TelegramBot) adminRestart(chatID int64, replyToID int) {
 	b.cancelAllTasksLocked()
 	b.queueMu.Unlock()
 
-	// Best-effort: the periodic purge ticker and the startup purge are backstops if a
-	// just-cancelled upload still briefly holds files.
+	// Give just-cancelled downloads a brief window to unwind and release in-use
+	// refs so the purge below can actually reclaim disk before exit.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		b.queueMu.Lock()
+		busy := b.inProgress
+		b.queueMu.Unlock()
+		if !busy && !anyInUse() {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Best-effort: the startup purge and periodic purge ticker are backstops if a
+	// just-cancelled upload still briefly holds files past the wait window.
 	b.purgeDownloadCaches()
 
 	// Cycle the wrapper-manager containers via the Docker socket. Best-effort: a

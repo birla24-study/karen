@@ -244,12 +244,16 @@ func (b *TelegramBot) adminPurge(chatID int64, replyToID int) {
 		_ = b.sendMessageWithReply(chatID, "A transfer is in progress — purge skipped. Try again when idle.", nil, replyToID)
 		return
 	}
-	removed, freed := b.purgeDownloadCaches()
-	if removed == 0 {
+	removed, freed, failed := b.purgeDownloadCaches()
+	if removed == 0 && failed == 0 {
 		_ = b.sendMessageWithReply(chatID, "🧹 Cache already clean (0 B freed).", nil, replyToID)
 		return
 	}
-	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Purged %d cached item(s) (%s freed).", removed, formatBytes(freed)), nil, replyToID)
+	msg := fmt.Sprintf("🧹 Purged %d cached item(s) (%s freed).", removed, formatBytes(freed))
+	if failed > 0 {
+		msg += fmt.Sprintf(" ⚠️ Failed to remove %d item(s) — check logs.", failed)
+	}
+	_ = b.sendMessageWithReply(chatID, msg, nil, replyToID)
 }
 
 // dhakaZone is UTC+6, used to format /sys timestamps.
