@@ -83,6 +83,38 @@ type AudioMeta struct {
 	SizeBytes          int64
 }
 
+func normalizeStorefront(sf string) string {
+	sf = strings.ToLower(strings.TrimSpace(sf))
+	if len(sf) != 2 {
+		return ""
+	}
+	for i := 0; i < 2; i++ {
+		if sf[i] < 'a' || sf[i] > 'z' {
+			return ""
+		}
+	}
+	return sf
+}
+
+func firstValidRegion(regions []string) string {
+	for _, r := range regions {
+		if sf := normalizeStorefront(r); sf != "" {
+			return sf
+		}
+	}
+	return ""
+}
+
+func resolveStorefront(sf string) string {
+	if norm := normalizeStorefront(sf); norm != "" {
+		return norm
+	}
+	if norm := normalizeStorefront(Config.Storefront); norm != "" {
+		return norm
+	}
+	return "in"
+}
+
 func loadConfig() error {
 	data, err := os.ReadFile("config.yaml")
 	if err != nil {
@@ -92,9 +124,7 @@ func loadConfig() error {
 	if err != nil {
 		return err
 	}
-	if len(Config.Storefront) != 2 {
-		Config.Storefront = "us"
-	}
+	Config.Storefront = normalizeStorefront(Config.Storefront)
 	// MV defaults tuned for Telegram inline playback when unset in config.
 	// Negative values (e.g. -1) mean uncapped ("Best").
 	if Config.MVMax == 0 {
@@ -2902,7 +2932,14 @@ func main() {
 		status, statusErr := wmClient.Status(readyCtx)
 		if statusErr == nil && status.Ready && status.ClientCount > 0 {
 			setWrapperCapacity(status.ClientCount)
-			fmt.Printf("wrapper-manager ready: %d account(s), regions=%v\n", status.ClientCount, status.Regions)
+			if Config.Storefront == "" {
+				if region := firstValidRegion(status.Regions); region != "" {
+					Config.Storefront = region
+				} else {
+					Config.Storefront = "in"
+				}
+			}
+			fmt.Printf("wrapper-manager ready: %d account(s), regions=%v, default storefront=%s\n", status.ClientCount, status.Regions, Config.Storefront)
 			break
 		}
 		if readyCtx.Err() != nil {

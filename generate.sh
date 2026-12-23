@@ -110,7 +110,7 @@ use-songinfo-for-playlist: true
 dl-albumcover-for-playlist: true
 mv-audio-type: aac
 mv-max: 1080
-storefront: "us"
+storefront: "${STOREFRONT:-}"
 convert-after-download: false
 convert-format: "flac"
 convert-keep-original: false

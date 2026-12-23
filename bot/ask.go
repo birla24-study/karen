@@ -48,9 +48,7 @@ type pendingAsk struct {
 }
 
 func (b *TelegramBot) promptAskQuality(chatID int64, kind, storefront, id string, replyToID int, noCache bool) {
-	if storefront == "" {
-		storefront = Config.Storefront
-	}
+	storefront = resolveStorefront(storefront)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -132,7 +130,7 @@ func (b *TelegramBot) promptAskQuality(chatID int64, kind, storefront, id string
 			return
 		}
 		if st.Type == "stream" {
-			b.enqueueStationDownload(chatID, id, replyToID, 0, transferModeTelegramIndividual, true, false, false, noCache)
+			b.enqueueStationDownload(chatID, storefront, id, replyToID, 0, transferModeTelegramIndividual, true, false, false, noCache)
 			return
 		}
 		title = strings.TrimSpace(st.Name)

@@ -178,7 +178,7 @@ type PendingSelection struct {
 type bulkItem struct {
 	kind       string
 	id         string
-	storefront string // only meaningful for music videos
+	storefront string
 }
 
 // dlFlags bundles the one-off force-flags parsed from a /dl command so they can be
@@ -1534,48 +1534,53 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 			return
 		}
 
-		_, songID := checkUrlSong(link)
+		songStorefront, songID := checkUrlSong(link)
 		if songID == "" {
-			if _, albumID := checkUrl(link); albumID != "" {
+			if albumSF, albumID := checkUrl(link); albumID != "" {
+				songStorefront = albumSF
 				songID = songIDFromURLParam(link)
 			}
 		}
 		if songID != "" {
+			songStorefront = resolveStorefront(songStorefront)
 			if forceAsk {
-				go b.promptAskQuality(chatID, "song", Config.Storefront, songID, replyToID, forceNoCache)
+				go b.promptAskQuality(chatID, "song", songStorefront, songID, replyToID, forceNoCache)
 				return
 			}
-			b.queueDownloadSongWithReply(chatID, songID, replyToID, forceAAC, forceAtmos, forceFlac, forceNoCache)
+			b.queueDownloadSongWithReply(chatID, songStorefront, songID, replyToID, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
-		_, albumID := checkUrl(link)
+		albumStorefront, albumID := checkUrl(link)
 		if albumID != "" {
+			albumStorefront = resolveStorefront(albumStorefront)
 			if forceAsk {
-				go b.promptAskQuality(chatID, "album", Config.Storefront, albumID, replyToID, forceNoCache)
+				go b.promptAskQuality(chatID, "album", albumStorefront, albumID, replyToID, forceNoCache)
 				return
 			}
-			b.enqueueAlbumDownload(chatID, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
+			b.enqueueAlbumDownload(chatID, albumStorefront, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
-		_, playlistID := checkUrlPlaylist(link)
+		playlistStorefront, playlistID := checkUrlPlaylist(link)
 		if playlistID != "" {
+			playlistStorefront = resolveStorefront(playlistStorefront)
 			if forceAsk {
-				go b.promptAskQuality(chatID, "playlist", Config.Storefront, playlistID, replyToID, forceNoCache)
+				go b.promptAskQuality(chatID, "playlist", playlistStorefront, playlistID, replyToID, forceNoCache)
 				return
 			}
-			b.enqueuePlaylistDownload(chatID, playlistID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
+			b.enqueuePlaylistDownload(chatID, playlistStorefront, playlistID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
-		_, stationID := checkUrlStation(link)
+		stationStorefront, stationID := checkUrlStation(link)
 		if stationID != "" {
+			stationStorefront = resolveStorefront(stationStorefront)
 			if forceAsk {
-				go b.promptAskQuality(chatID, "station", Config.Storefront, stationID, replyToID, forceNoCache)
+				go b.promptAskQuality(chatID, "station", stationStorefront, stationID, replyToID, forceNoCache)
 				return
 			}
-			b.enqueueStationDownload(chatID, stationID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
+			b.enqueueStationDownload(chatID, stationStorefront, stationID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, forceNoCache)
 			return
 		}
 
@@ -1839,21 +1844,21 @@ func (b *TelegramBot) handleSelection(chatID int64, messageID int, choice int) s
 			go b.promptAskQuality(chatID, "song", Config.Storefront, selected.ID, replyToID, false)
 			return ""
 		}
-		b.queueDownloadSongWithReply(chatID, selected.ID, replyToID, forceAAC, forceAtmos, forceFlac, false)
+		b.queueDownloadSongWithReply(chatID, Config.Storefront, selected.ID, replyToID, forceAAC, forceAtmos, forceFlac, false)
 	case "album", "artist_album":
 		forceAAC, forceAtmos, forceFlac, forceAsk := b.applyGlobalProfileDefaults(false, false, false, false)
 		if forceAsk {
 			go b.promptAskQuality(chatID, "album", Config.Storefront, selected.ID, replyToID, false)
 			return ""
 		}
-		b.enqueueAlbumDownload(chatID, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false)
+		b.enqueueAlbumDownload(chatID, Config.Storefront, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false)
 	case "playlist":
 		forceAAC, forceAtmos, forceFlac, forceAsk := b.applyGlobalProfileDefaults(false, false, false, false)
 		if forceAsk {
 			go b.promptAskQuality(chatID, "playlist", Config.Storefront, selected.ID, replyToID, false)
 			return ""
 		}
-		b.enqueuePlaylistDownload(chatID, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false)
+		b.enqueuePlaylistDownload(chatID, Config.Storefront, selected.ID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, false)
 	case "artist":
 		b.showArtistAlbums(chatID, selected.ID, selected.Name, replyToID)
 	default:
@@ -1961,11 +1966,12 @@ func (b *TelegramBot) currentCacheTier(forceAAC, forceAtmos, forceFlac bool) str
 	return ""
 }
 
-func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, songID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
+func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, storefront string, songID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if songID == "" {
 		_ = b.sendMessage(chatID, "Song ID is empty.", nil)
 		return
 	}
+	storefront = resolveStorefront(storefront)
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	tier := b.currentCacheTier(forceAAC, forceAtmos, forceFlac)
 	// --no-cache bypasses the file_id cache so the track is genuinely re-ripped.
@@ -1978,7 +1984,7 @@ func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, songID string, re
 				rs.Atmos = true
 			}
 		}
-		return ripSong(songID, b.appleToken, Config.Storefront, forceAAC, ctx)
+		return ripSong(songID, b.appleToken, storefront, forceAAC, ctx)
 	})
 }
 
@@ -2023,8 +2029,8 @@ func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlin
 	}
 }
 
-func (b *TelegramBot) queueDownloadAlbumWithReply(chatID int64, albumID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
-	b.enqueueAlbumDownload(chatID, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, noCache)
+func (b *TelegramBot) queueDownloadAlbumWithReply(chatID int64, storefront string, albumID string, replyToID int, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
+	b.enqueueAlbumDownload(chatID, storefront, albumID, replyToID, 0, transferModeTelegramIndividual, forceAAC, forceAtmos, forceFlac, noCache)
 }
 
 func (b *TelegramBot) queueDownloadMvWithReply(chatID int64, storefront string, mvID string, replyToID int, noCache bool) {
@@ -2032,17 +2038,13 @@ func (b *TelegramBot) queueDownloadMvWithReply(chatID int64, storefront string, 
 		_ = b.sendMessage(chatID, "Music video ID is empty.", nil)
 		return
 	}
-	if storefront == "" {
-		storefront = Config.Storefront
-	}
+	storefront = resolveStorefront(storefront)
 	b.enqueueMvDownload(chatID, storefront, mvID, replyToID, 0, transferModeMv, noCache)
 }
 
 // enqueueMvDownload queues a music-video rip for native Telegram video delivery.
 func (b *TelegramBot) enqueueMvDownload(chatID int64, storefront string, mvID string, replyToID int, statusMessageID int, transferMode string, noCache bool) {
-	if storefront == "" {
-		storefront = Config.Storefront
-	}
+	storefront = resolveStorefront(storefront)
 	saveDir := Config.AlacSaveFolder
 	if saveDir == "" {
 		saveDir = "."
@@ -2055,11 +2057,11 @@ func (b *TelegramBot) enqueueMvDownload(chatID int64, storefront string, mvID st
 func (b *TelegramBot) enqueueBulkItem(item bulkItem, fl dlFlags, chatID int64, replyToID int) {
 	switch item.kind {
 	case "song":
-		b.queueDownloadSongWithReply(chatID, item.id, replyToID, fl.aac, fl.atmos, fl.flac, fl.noCache)
+		b.queueDownloadSongWithReply(chatID, item.storefront, item.id, replyToID, fl.aac, fl.atmos, fl.flac, fl.noCache)
 	case "album":
-		b.enqueueAlbumDownload(chatID, item.id, replyToID, 0, transferModeTelegramIndividual, fl.aac, fl.atmos, fl.flac, fl.noCache)
+		b.enqueueAlbumDownload(chatID, item.storefront, item.id, replyToID, 0, transferModeTelegramIndividual, fl.aac, fl.atmos, fl.flac, fl.noCache)
 	case "station":
-		b.enqueueStationDownload(chatID, item.id, replyToID, 0, transferModeTelegramIndividual, fl.aac, fl.atmos, fl.flac, fl.noCache)
+		b.enqueueStationDownload(chatID, item.storefront, item.id, replyToID, 0, transferModeTelegramIndividual, fl.aac, fl.atmos, fl.flac, fl.noCache)
 	case "mv":
 		b.enqueueMvDownload(chatID, item.storefront, item.id, replyToID, 0, transferModeMv, fl.noCache)
 	}
@@ -2080,20 +2082,20 @@ func (b *TelegramBot) handleBulkDl(chatID int64, links []string, replyToID int, 
 			eligible = append(eligible, bulkItem{kind: "mv", id: mvID, storefront: st})
 			continue
 		}
-		if _, songID := checkUrlSong(link); songID != "" {
-			eligible = append(eligible, bulkItem{kind: "song", id: songID})
+		if st, songID := checkUrlSong(link); songID != "" {
+			eligible = append(eligible, bulkItem{kind: "song", id: songID, storefront: st})
 			continue
 		}
-		if _, albumID := checkUrl(link); albumID != "" {
+		if st, albumID := checkUrl(link); albumID != "" {
 			if songID := songIDFromURLParam(link); songID != "" {
-				eligible = append(eligible, bulkItem{kind: "song", id: songID})
+				eligible = append(eligible, bulkItem{kind: "song", id: songID, storefront: st})
 			} else {
-				eligible = append(eligible, bulkItem{kind: "album", id: albumID})
+				eligible = append(eligible, bulkItem{kind: "album", id: albumID, storefront: st})
 			}
 			continue
 		}
-		if _, stationID := checkUrlStation(link); stationID != "" {
-			eligible = append(eligible, bulkItem{kind: "station", id: stationID})
+		if st, stationID := checkUrlStation(link); stationID != "" {
+			eligible = append(eligible, bulkItem{kind: "station", id: stationID, storefront: st})
 			continue
 		}
 		skipped++ // playlist, artist, or unrecognized
@@ -2228,42 +2230,45 @@ func (b *TelegramBot) startArtistScope(sel *pendingArtistSel, section string) {
 	b.runArtistRipScoped(sel.chatID, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac, sel.forceAsk, sel.noCache, sel.dryRun)
 }
 
-func (b *TelegramBot) enqueueAlbumDownload(chatID int64, albumID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
+func (b *TelegramBot) enqueueAlbumDownload(chatID int64, storefront string, albumID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if albumID == "" {
 		_ = b.sendMessage(chatID, "Album ID is empty.", nil)
 		return
 	}
+	storefront = resolveStorefront(storefront)
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, albumID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos && rs != nil {
 			rs.Atmos = true
 		}
-		return ripAlbum(albumID, b.appleToken, Config.Storefront, "", forceAAC, ctx)
+		return ripAlbum(albumID, b.appleToken, storefront, "", forceAAC, ctx)
 	})
 }
 
-func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, playlistID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
+func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, storefront string, playlistID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if playlistID == "" {
 		_ = b.sendMessage(chatID, "Playlist ID is empty.", nil)
 		return
 	}
+	storefront = resolveStorefront(storefront)
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, playlistID, noCache, func(ctx context.Context) error {
 		rs := ripStateFrom(ctx)
 		if forceAtmos && rs != nil {
 			rs.Atmos = true
 		}
-		return ripPlaylist(playlistID, b.appleToken, Config.Storefront, forceAAC, ctx)
+		return ripPlaylist(playlistID, b.appleToken, storefront, forceAAC, ctx)
 	})
 }
 
 // enqueueStationDownload queues an Apple Music radio/station rip.
-func (b *TelegramBot) enqueueStationDownload(chatID int64, stationID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
+func (b *TelegramBot) enqueueStationDownload(chatID int64, storefront string, stationID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
 	if stationID == "" {
 		_ = b.sendMessage(chatID, "Station ID is empty.", nil)
 		return
 	}
+	storefront = resolveStorefront(storefront)
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
 	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, "", noCache, func(ctx context.Context) error {
 		if rs := ripStateFrom(ctx); rs != nil {
@@ -2274,7 +2279,7 @@ func (b *TelegramBot) enqueueStationDownload(chatID int64, stationID string, rep
 				rs.AAC = true
 			}
 		}
-		return ripStation(stationID, b.appleToken, Config.Storefront, ctx)
+		return ripStation(stationID, b.appleToken, storefront, ctx)
 	})
 }
 
