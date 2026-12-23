@@ -271,30 +271,31 @@ func extractKidBase64(b string, mvmode bool) (string, string, string, error) {
 	}
 	return kidbase64, urlBuilder.String(), uriPrefix, nil
 }
-func extsong(ctx context.Context, b string, progress ProgressFunc) bytes.Buffer {
+func extsong(ctx context.Context, b string, progress ProgressFunc) (bytes.Buffer, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", b, nil)
 	if err != nil {
 		fmt.Printf("创建请求失败: %v\n", err)
-		return bytes.Buffer{}
+		return bytes.Buffer{}, err
 	}
 	resp, err := runv3HTTP.Do(req)
 	if err != nil {
 		fmt.Printf("下载文件失败: %v\n", err)
-		return bytes.Buffer{}
+		return bytes.Buffer{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		fmt.Printf("下载文件失败: HTTP %d\n", resp.StatusCode)
-		return bytes.Buffer{}
+		return bytes.Buffer{}, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var buffer bytes.Buffer
+	var written int64
 	if progress != nil {
 		pw := &progressWriter{
 			cb:    progress,
 			phase: "Downloading",
 			total: resp.ContentLength,
 		}
-		io.Copy(io.MultiWriter(&buffer, pw), resp.Body)
+		written, err = io.Copy(io.MultiWriter(&buffer, pw), resp.Body)
 	} else {
 		bar := progressbar.NewOptions64(
 			resp.ContentLength,
@@ -314,9 +315,15 @@ func extsong(ctx context.Context, b string, progress ProgressFunc) bytes.Buffer 
 				BarEnd:        "",
 			}),
 		)
-		io.Copy(io.MultiWriter(&buffer, bar), resp.Body)
+		written, err = io.Copy(io.MultiWriter(&buffer, bar), resp.Body)
 	}
-	return buffer
+	if err != nil {
+		return bytes.Buffer{}, fmt.Errorf("download body failed: %w", err)
+	}
+	if resp.ContentLength > 0 && written != resp.ContentLength {
+		return bytes.Buffer{}, fmt.Errorf("incomplete download: got %d of %d bytes", written, resp.ContentLength)
+	}
+	return buffer, nil
 }
 func Run(ctx context.Context, adamId string, trackpath string, authtoken string, mutoken string, mvmode bool, serverUrl string, progress ProgressFunc) (string, error) {
 	var keystr string //for mv key
@@ -375,7 +382,10 @@ func Run(ctx context.Context, adamId string, trackpath string, authtoken string,
 		keyAndUrls := "1:" + keystr + ";" + fileurl
 		return keyAndUrls, nil
 	}
-	body := extsong(ctx, fileurl, progress)
+	body, err := extsong(ctx, fileurl, progress)
+	if err != nil {
+		return "", err
+	}
 	fmt.Print("Downloaded\n")
 
 	if progress != nil {
