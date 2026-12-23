@@ -40,10 +40,10 @@ func normalizeLyrics(lrc string) string {
 // including the picture header, MIME type, and description. Reserve 64 KiB headroom.
 const flacMaxCoverBytes = 16*1024*1024 - 64*1024
 
-// prepareFlacCover ensures the image passed to ffmpeg fits inside FLAC's 16 MiB
+// PrepareFlacCover ensures the image passed to ffmpeg fits inside FLAC's 16 MiB
 // METADATA_BLOCK_PICTURE limit. Oversized covers are re-encoded to a temporary
 // JPEG without modifying the original cover file on disk.
-func prepareFlacCover(ffmpegPath, coverPath string) (string, func(), error) {
+func PrepareFlacCover(ffmpegPath, coverPath string) (string, func(), error) {
 	noop := func() {}
 	if coverPath == "" {
 		return "", noop, nil
@@ -55,7 +55,12 @@ func prepareFlacCover(ffmpegPath, coverPath string) (string, func(), error) {
 	if info.Size() <= flacMaxCoverBytes {
 		return coverPath, noop, nil
 	}
+	return reencodeFlacCover(ffmpegPath, coverPath, info.Size())
+}
 
+// reencodeFlacCover always re-encodes coverPath to a temporary JPEG under flacMaxCoverBytes.
+func reencodeFlacCover(ffmpegPath, coverPath string, origSize int64) (string, func(), error) {
+	noop := func() {}
 	if ffmpegPath == "" {
 		ffmpegPath = "ffmpeg"
 	}
@@ -110,8 +115,8 @@ func prepareFlacCover(ffmpegPath, coverPath string) (string, func(), error) {
 			continue
 		}
 		if outInfo.Size() <= flacMaxCoverBytes {
-			fmt.Printf("[cover] Re-encoded oversized cover for FLAC embed (%.2fMB -> %.2fMB, %s): %s\n",
-				float64(info.Size())/(1024*1024), float64(outInfo.Size())/(1024*1024), label, filepath.Base(coverPath))
+			fmt.Printf("[cover] Re-encoded cover for FLAC embed (%.2fMB -> %.2fMB, %s): %s\n",
+				float64(origSize)/(1024*1024), float64(outInfo.Size())/(1024*1024), label, filepath.Base(coverPath))
 			return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
 		}
 		_ = os.Remove(tmpPath)
@@ -121,8 +126,8 @@ func prepareFlacCover(ffmpegPath, coverPath string) (string, func(), error) {
 	return "", noop, lastErr
 }
 
-// hasFlacPicture reports whether a FLAC file contains a METADATA_BLOCK_PICTURE (type 6) block.
-func hasFlacPicture(flacPath string) bool {
+// HasFlacPicture reports whether a FLAC file contains a METADATA_BLOCK_PICTURE (type 6) block.
+func HasFlacPicture(flacPath string) bool {
 	f, err := os.Open(flacPath)
 	if err != nil {
 		return false
@@ -152,6 +157,53 @@ func hasFlacPicture(flacPath string) bool {
 			return false
 		}
 	}
+}
+
+// EmbedFlacPicture re-encodes coverPath to a JPEG under FLAC's 16 MiB picture
+// block limit and remuxes it into an existing FLAC file without re-encoding audio.
+func EmbedFlacPicture(ffmpegPath, flacPath, coverPath string) error {
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
+	info, err := os.Stat(coverPath)
+	if err != nil {
+		return err
+	}
+	coverJPG, cleanup, err := reencodeFlacCover(ffmpegPath, coverPath, info.Size())
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	tmpPath := flacPath + ".pic.tmp.flac"
+	args := []string{
+		"-y",
+		"-i", flacPath,
+		"-i", coverJPG,
+		"-map", "0:a",
+		"-map", "1:v",
+		"-map_metadata", "0",
+		"-c:a", "copy",
+		"-c:v", "copy",
+		"-disposition:v", "attached_pic",
+		tmpPath,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("ffmpeg cover remux error: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	if !HasFlacPicture(tmpPath) {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("no METADATA_BLOCK_PICTURE written after cover re-encode")
+	}
+	if err := os.Rename(tmpPath, flacPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // CONVERSION FEATURE: Build ffmpeg arguments for desired target.
@@ -259,7 +311,7 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 	if targetFmt == "flac" && coverPath != "" {
 		var cleanupCover func()
 		var prepErr error
-		embedCoverPath, cleanupCover, prepErr = prepareFlacCover(cfg.FFmpegPath, coverPath)
+		embedCoverPath, cleanupCover, prepErr = PrepareFlacCover(cfg.FFmpegPath, coverPath)
 		if prepErr != nil {
 			fmt.Printf("[cover] Failed to prepare cover art for FLAC embed: %v\n", prepErr)
 			embedCoverPath = ""
@@ -289,14 +341,19 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 
 	if targetFmt == "flac" {
 		if embedCoverPath != "" {
-			if hasFlacPicture(outPath) {
+			if HasFlacPicture(outPath) {
 				fmt.Printf("[cover] Embedded cover art in FLAC: %s\n", filepath.Base(outPath))
 			} else {
-				fmt.Printf("[cover] Failed to embed cover art in FLAC: %s (no METADATA_BLOCK_PICTURE written)\n", filepath.Base(outPath))
+				fmt.Printf("[cover] Missing cover art in FLAC after conversion, re-encoding and retrying: %s\n", filepath.Base(outPath))
 				for _, line := range strings.Split(string(out), "\n") {
 					if strings.Contains(strings.ToLower(line), "picture") {
 						fmt.Printf("[cover] ffmpeg: %s\n", strings.TrimSpace(line))
 					}
+				}
+				if retryErr := EmbedFlacPicture(cfg.FFmpegPath, outPath, coverPath); retryErr != nil {
+					fmt.Printf("[cover] Failed to embed cover art in FLAC: %v\n", retryErr)
+				} else {
+					fmt.Printf("[cover] Embedded cover art in FLAC (after re-encode): %s\n", filepath.Base(outPath))
 				}
 			}
 		}

@@ -5460,6 +5460,14 @@ func runFlacCompress(srcPath, outPath string, sampleRate int, channels int, forc
 	if err != nil {
 		return fmt.Errorf("ffmpeg compress failed: %v: %s", err, strings.TrimSpace(string(output)))
 	}
+	if coverPath != "" && !apputils.HasFlacPicture(outPath) {
+		fmt.Printf("[cover] Missing cover art in compressed FLAC, re-encoding and retrying: %s\n", filepath.Base(outPath))
+		if retryErr := apputils.EmbedFlacPicture(Config.FFmpegPath, outPath, coverPath); retryErr != nil {
+			fmt.Printf("[cover] Failed to embed cover art in compressed FLAC: %v\n", retryErr)
+		} else {
+			fmt.Printf("[cover] Embedded cover art in compressed FLAC (after re-encode): %s\n", filepath.Base(outPath))
+		}
+	}
 	return nil
 }
 
