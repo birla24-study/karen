@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -2390,12 +2391,18 @@ func (b *TelegramBot) sendSongCover(chatID int64, trackID string, entry CachedAu
 		return
 	}
 	resp, err := ampapi.GetSongResp(Config.Storefront, trackID, b.searchLanguage(), b.appleToken)
-	if err != nil || resp == nil || len(resp.Data) == 0 {
+	if err != nil {
+		fmt.Printf("[cover] sendSongCover: GetSongResp failed for %s: %v\n", trackID, err)
+		return
+	}
+	if resp == nil || len(resp.Data) == 0 {
+		fmt.Printf("[cover] sendSongCover: empty song response for %s\n", trackID)
 		return
 	}
 	data := resp.Data[0]
 	artworkURL := strings.TrimSpace(data.Attributes.Artwork.URL)
 	if artworkURL == "" {
+		fmt.Printf("[cover] sendSongCover: empty artwork URL for %s\n", trackID)
 		return
 	}
 	artist := strings.TrimSpace(data.Attributes.ArtistName)
@@ -2447,31 +2454,65 @@ type playlistCollectionKey struct{}
 
 func (b *TelegramBot) sendCollectionCover(chatID int64, m *collectionMeta, format string, totalTracks, replyToID int) {
 	if m == nil || strings.TrimSpace(m.artworkURL) == "" {
+		fmt.Printf("[cover] sendCollectionCover: empty artwork URL for %q\n", func() string {
+			if m == nil {
+				return ""
+			}
+			return m.name
+		}())
 		return
 	}
 	dir, err := os.MkdirTemp("", "karencover")
 	if err != nil {
+		fmt.Printf("[cover] sendCollectionCover: mkdir temp failed: %v\n", err)
 		return
 	}
 	defer os.RemoveAll(dir)
 	cfg := b.effectiveConfig()
 	coverPath, err := writeCoverWithConfig(&cfg, dir, "cover", m.artworkURL)
 	if err != nil || coverPath == "" {
+		fmt.Printf("[cover] sendCollectionCover: download failed for %q: %v\n", m.name, err)
 		return
 	}
 	b.sendCoverWithPref(chatID, coverPath, buildCachedCoverCaption(m, format, totalTracks), replyToID)
 }
 
 func (b *TelegramBot) sendCoverWithPref(chatID int64, coverPath, caption string, replyToID int) {
+	sendAsDoc := func() error {
+		err := b.sendDocumentFile(chatID, coverPath, filepath.Base(coverPath), replyToID, nil, "")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(caption) != "" {
+			_ = b.sendMessageWithReply(chatID, caption, nil, replyToID)
+		}
+		return nil
+	}
+
 	if b != nil && b.getGlobalPrefs().CoverDelivery == "document" {
-		if err := b.sendDocumentFile(chatID, coverPath, filepath.Base(coverPath), replyToID, nil, ""); err == nil {
-			if strings.TrimSpace(caption) != "" {
-				_ = b.sendMessageWithReply(chatID, caption, nil, replyToID)
-			}
+		if err := sendAsDoc(); err == nil {
 			return
+		} else {
+			fmt.Printf("[cover] document delivery failed for %s: %v — falling back to photo\n", filepath.Base(coverPath), err)
 		}
 	}
-	_ = b.sendPhotoWithReply(chatID, coverPath, caption, replyToID)
+
+	photoPath, cleanup, prepErr := prepareTelegramPhoto(coverPath)
+	if prepErr != nil {
+		fmt.Printf("[cover] prepareTelegramPhoto failed for %s: %v — trying document fallback\n", filepath.Base(coverPath), prepErr)
+		if derr := sendAsDoc(); derr != nil {
+			fmt.Printf("[cover] document fallback failed for %s: %v\n", filepath.Base(coverPath), derr)
+		}
+		return
+	}
+	defer cleanup()
+
+	if err := b.sendPhotoWithReply(chatID, photoPath, caption, replyToID); err != nil {
+		fmt.Printf("[cover] sendPhoto failed for %s: %v — trying document fallback\n", filepath.Base(coverPath), err)
+		if derr := sendAsDoc(); derr != nil {
+			fmt.Printf("[cover] document fallback failed for %s: %v\n", filepath.Base(coverPath), derr)
+		}
+	}
 }
 
 func buildCachedCoverCaption(m *collectionMeta, format string, totalTracks int) string {
@@ -5189,6 +5230,118 @@ func findCoverFile(dir string) string {
 	return ""
 }
 
+const (
+	// Telegram Bot API sendPhoto caps: 10 MB file size (use decimal 10,000,000
+	// bytes to stay safely under both decimal and binary caps), width+height <= 10,000,
+	// and aspect ratio <= 20:1.
+	telegramPhotoMaxBytes  int64 = 10 * 1000 * 1000
+	telegramPhotoMaxDimSum       = 10000
+	telegramPhotoMaxAspect       = 20.0
+)
+
+// prepareTelegramPhoto returns a path safe to upload via Telegram's sendPhoto API.
+// If coverPath already fits within Telegram's limits, it is returned untouched.
+// Otherwise a resized/recompressed temporary JPEG copy is created with ffmpeg while
+// leaving the original master cover on disk intact (for audio embedding/document mode).
+func prepareTelegramPhoto(coverPath string) (string, func(), error) {
+	noop := func() {}
+	info, err := os.Stat(coverPath)
+	if err != nil {
+		return "", noop, err
+	}
+
+	origW, origH := 0, 0
+	ext := strings.ToLower(filepath.Ext(coverPath))
+	if f, openErr := os.Open(coverPath); openErr == nil {
+		if cfg, _, decErr := image.DecodeConfig(f); decErr == nil {
+			origW, origH = cfg.Width, cfg.Height
+		}
+		_ = f.Close()
+	}
+
+	if origW > 0 && origH > 0 {
+		maxDim, minDim := origW, origH
+		if origH > origW {
+			maxDim, minDim = origH, origW
+		}
+		if float64(maxDim)/float64(minDim) > telegramPhotoMaxAspect {
+			return "", noop, fmt.Errorf("aspect ratio %dx%d exceeds Telegram limit", origW, origH)
+		}
+	}
+
+	isSupportedPhotoExt := ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp"
+	fitsSize := info.Size() > 0 && info.Size() <= telegramPhotoMaxBytes
+	fitsDims := origW > 0 && origH > 0 && (origW+origH) <= telegramPhotoMaxDimSum
+	if isSupportedPhotoExt && fitsSize && fitsDims {
+		return coverPath, noop, nil
+	}
+
+	ffmpegBin := strings.TrimSpace(Config.FFmpegPath)
+	if ffmpegBin == "" {
+		ffmpegBin = "ffmpeg"
+	}
+
+	// Descending (maxSide, JPEG q:v) tiers. Any maxSide <= 4000 guarantees
+	// width + height <= 8000 <= 10,000 for all aspect ratios.
+	tiers := []struct {
+		maxSide int
+		qv      int
+	}{
+		{4000, 2},
+		{3000, 3},
+		{2048, 4},
+		{1600, 6},
+		{1280, 8},
+	}
+
+	var lastErr error
+	for _, tier := range tiers {
+		tmp, err := os.CreateTemp("", "amdl-photo-*.jpg")
+		if err != nil {
+			return "", noop, err
+		}
+		tmpPath := tmp.Name()
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", noop, err
+		}
+
+		vf := fmt.Sprintf("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease", tier.maxSide, tier.maxSide)
+		args := []string{
+			"-y", "-i", coverPath,
+			"-vf", vf,
+			"-frames:v", "1",
+			"-q:v", strconv.Itoa(tier.qv),
+			tmpPath,
+		}
+		resizeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cmd := exec.CommandContext(resizeCtx, ffmpegBin, args...)
+		output, runErr := cmd.CombinedOutput()
+		cancel()
+		if runErr != nil {
+			_ = os.Remove(tmpPath)
+			lastErr = fmt.Errorf("ffmpeg resize (%dpx q%d) failed: %v: %s", tier.maxSide, tier.qv, runErr, strings.TrimSpace(string(output)))
+			continue
+		}
+
+		outInfo, statErr := os.Stat(tmpPath)
+		if statErr != nil || outInfo.Size() == 0 {
+			_ = os.Remove(tmpPath)
+			lastErr = fmt.Errorf("ffmpeg resize (%dpx q%d) produced empty output", tier.maxSide, tier.qv)
+			continue
+		}
+		if outInfo.Size() <= telegramPhotoMaxBytes {
+			fmt.Printf("[cover] Resized cover for Telegram photo (%dx%d %s -> max %dpx q%d %s): %s\n",
+				origW, origH, formatBytes(info.Size()), tier.maxSide, tier.qv, formatBytes(outInfo.Size()), filepath.Base(coverPath))
+			return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
+		}
+		_ = os.Remove(tmpPath)
+		lastErr = fmt.Errorf("resized cover still too large (%s > %s) at %dpx q%d",
+			formatBytes(outInfo.Size()), formatBytes(telegramPhotoMaxBytes), tier.maxSide, tier.qv)
+	}
+	return "", noop, lastErr
+}
+
 func makeTelegramThumb(coverPath string) (string, error) {
 	tmp, err := os.CreateTemp("", "amdl-thumb-*.jpg")
 	if err != nil {
@@ -5420,6 +5573,15 @@ func (b *TelegramBot) sendMediaWithReply(chatID int64, endpoint, fieldName, file
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var apiResp apiResponse
+		if json.Unmarshal(body, &apiResp) == nil && strings.TrimSpace(apiResp.Description) != "" {
+			return fmt.Errorf("telegram %s failed: %s (%s)", endpoint, resp.Status, b.sanitizeTelegramText(apiResp.Description))
+		}
+		detail := b.sanitizeTelegramText(strings.TrimSpace(string(body)))
+		if detail != "" {
+			return fmt.Errorf("telegram %s failed: %s (%s)", endpoint, resp.Status, detail)
+		}
 		return fmt.Errorf("telegram %s failed: %s", endpoint, resp.Status)
 	}
 	return nil
