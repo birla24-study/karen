@@ -787,14 +787,6 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 		}
 	}
 	covPath := filepath.Join(sanAlbumFolder, name+"."+ext)
-	exists, err := fileExists(covPath)
-	if err != nil {
-		fmt.Println("Failed to check if cover exists.")
-		return "", err
-	}
-	if exists {
-		_ = os.Remove(covPath)
-	}
 
 	// Build candidate URLs in order of preference (highest quality uncompressed master first).
 	var candidates []string
@@ -836,6 +828,7 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 
 	var resp *http.Response
 	var lastErr error
+	var lastStatus string
 	for _, targetURL := range candidates {
 		req, err := http.NewRequest("GET", targetURL, nil)
 		if err != nil {
@@ -852,6 +845,7 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 			resp = r
 			break
 		}
+		lastStatus = r.Status
 		r.Body.Close()
 	}
 
@@ -859,24 +853,42 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 		if lastErr != nil {
 			return "", fmt.Errorf("failed to download cover: %v", lastErr)
 		}
+		if lastStatus != "" {
+			return "", fmt.Errorf("failed to download cover: all candidate URLs returned non-200 (last: %s)", lastStatus)
+		}
 		return "", errors.New("failed to download cover: all candidate URLs returned non-200")
 	}
 	defer resp.Body.Close()
 
-	f, err := os.Create(covPath)
+	// Download to a hidden temp file in the same directory and atomically rename
+	// over covPath so concurrent rips never observe a deleted or truncated cover.
+	tmpFile, err := os.CreateTemp(sanAlbumFolder, "."+name+".*.tmp")
 	if err != nil {
 		return "", err
 	}
-	_, err = io.Copy(f, resp.Body)
-	_ = f.Close()
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	written, err := io.Copy(tmpFile, resp.Body)
+	if closeErr := tmpFile.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
 	if err != nil {
 		return "", err
 	}
+	if err := os.Rename(tmpPath, covPath); err != nil {
+		return "", err
+	}
+	renamed = true
 
-	// Log the actual downloaded resolution
+	// Log the actual downloaded resolution and size
 	if imgF, err := os.Open(covPath); err == nil {
 		if imgCfg, _, err := image.DecodeConfig(imgF); err == nil {
-			fmt.Printf("[cover] Downloaded cover art (%dx%d): %s\n", imgCfg.Width, imgCfg.Height, filepath.Base(covPath))
+			fmt.Printf("[cover] Downloaded cover art (%dx%d, %s): %s\n", imgCfg.Width, imgCfg.Height, formatBytes(written), filepath.Base(covPath))
 		}
 		_ = imgF.Close()
 	}
