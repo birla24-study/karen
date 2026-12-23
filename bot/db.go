@@ -347,6 +347,49 @@ func (s *SongDB) CountSongs() (int, error) {
 	return count, err
 }
 
+// PurgeAll deletes every row from all cache and transfer tables, then compacts
+// the SQLite file and truncates the WAL.
+func (s *SongDB) PurgeAll() (songs, docs, transfers int64, err error) {
+	if s == nil || s.db == nil {
+		return 0, 0, 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM transfer_items`); err != nil {
+		return 0, 0, 0, err
+	}
+	if res, err := tx.Exec(`DELETE FROM transfers`); err != nil {
+		return 0, 0, 0, err
+	} else {
+		transfers, _ = res.RowsAffected()
+	}
+	if res, err := tx.Exec(`DELETE FROM documents`); err != nil {
+		return 0, 0, 0, err
+	} else {
+		docs, _ = res.RowsAffected()
+	}
+	if res, err := tx.Exec(`DELETE FROM songs`); err != nil {
+		return 0, 0, 0, err
+	} else {
+		songs, _ = res.RowsAffected()
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, err
+	}
+	// Reclaim freed pages on disk; best-effort (VACUUM cannot run inside a tx).
+	if _, verr := s.db.Exec(`VACUUM`); verr != nil {
+		fmt.Printf("sqlite vacuum after purge failed: %v\n", verr)
+	}
+	if _, cerr := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); cerr != nil {
+		fmt.Printf("sqlite wal checkpoint after purge failed: %v\n", cerr)
+	}
+	return songs, docs, transfers, nil
+}
+
 // ImportLegacyCache imports entries from telegram-cache.json without overwriting
 // any newer rows already in SQLite.
 func (s *SongDB) ImportLegacyCache(items map[string]CachedAudio, docs map[string]CachedDocument) (int, int, error) {
