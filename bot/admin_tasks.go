@@ -256,6 +256,53 @@ func (b *TelegramBot) adminPurge(chatID int64, replyToID int) {
 	_ = b.sendMessageWithReply(chatID, msg, nil, replyToID)
 }
 
+// adminPurgeDB clears the SQLite song/document/transfer database along with the
+// in-memory caches and legacy telegram-cache.json (so old entries are not
+// re-imported on restart). User prefs/state (telegram-state.json) and the
+// MTProto session are untouched.
+func (b *TelegramBot) adminPurgeDB(chatID int64, replyToID int) {
+	b.queueMu.Lock()
+	busy := b.inProgress
+	b.queueMu.Unlock()
+	if busy || anyInUse() {
+		_ = b.sendMessageWithReply(chatID, "A transfer is in progress — database purge skipped. Try again when idle.", nil, replyToID)
+		return
+	}
+
+	var songs, docs, transfers int64
+	if b.db != nil {
+		var err error
+		songs, docs, transfers, err = b.db.PurgeAll()
+		if err != nil {
+			fmt.Printf("Database purge failed: %v\n", err)
+			_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⚠️ Failed to purge database: %v", err), nil, replyToID)
+			return
+		}
+	}
+
+	b.cacheMu.Lock()
+	memSongs := len(b.cache)
+	memDocs := len(b.docCache)
+	b.cache = make(map[string]CachedAudio)
+	b.docCache = make(map[string]CachedDocument)
+	b.saveCacheLocked()
+	b.cacheMu.Unlock()
+
+	if songs == 0 && docs == 0 && transfers == 0 && memSongs == 0 && memDocs == 0 {
+		_ = b.sendMessageWithReply(chatID, "🧹 Database already clean.", nil, replyToID)
+		return
+	}
+	if b.db == nil {
+		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Purged JSON/memory cache: %d song(s), %d doc(s) cleared.", memSongs, memDocs), nil, replyToID)
+		return
+	}
+	if songs == 0 && docs == 0 && transfers == 0 {
+		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Cleared memory/JSON cache: %d song(s), %d doc(s) (SQLite already empty).", memSongs, memDocs), nil, replyToID)
+		return
+	}
+	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Purged database: %d song(s), %d doc(s), %d transfer(s) cleared.", songs, docs, transfers), nil, replyToID)
+}
+
 // dhakaZone is UTC+6, used to format /sys timestamps.
 var dhakaZone = time.FixedZone("Asia/Dhaka", 6*3600)
 

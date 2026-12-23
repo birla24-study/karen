@@ -1677,6 +1677,8 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 		b.promptSearchType(chatID, query, replyToID)
 	case "purge":
 		b.adminPurge(chatID, replyToID)
+	case "purgedb":
+		b.adminPurgeDB(chatID, replyToID)
 	case "sys":
 		go b.handleSysStatus(chatID, replyToID)
 	case "stopall":
