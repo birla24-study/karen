@@ -1615,16 +1615,23 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		remuxPath := dlPath + ".remux.m4a"
 		remuxCmd := exec.CommandContext(ctx, "ffmpeg",
 			"-y",
+			"-fflags", "+genpts",
 			"-i", dlPath,
+			"-map", "0:a:0",
 			"-c", "copy",
+			"-movflags", "+faststart",
 			remuxPath,
 		)
-		if out, err := remuxCmd.CombinedOutput(); err != nil {
+		out, err := remuxCmd.CombinedOutput()
+		if err != nil {
 			_ = os.Remove(remuxPath)
 			fmt.Printf("Failed to remux fMP4: %v. Output: %s\n", err, string(out))
 			recordDownloadFailure(ctx, "%s: ffmpeg remux failed: %v, output: %s", track.Name, err, string(out))
 			ctr.Inc(&ctr.Error)
 			return trackRetryableFailure
+		}
+		if outStr := string(out); strings.Contains(outStr, "Non-monotonic DTS") || strings.Contains(outStr, "discarding") || strings.Contains(outStr, "corrupt") {
+			fmt.Printf("[remux] Warnings for %s:\n%s\n", track.Name, strings.TrimSpace(outStr))
 		}
 		if err := os.Rename(remuxPath, dlPath); err != nil {
 			_ = os.Remove(remuxPath)
