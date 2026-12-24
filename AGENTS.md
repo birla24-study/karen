@@ -24,6 +24,7 @@ cp .env.example .env
 | Goal | Action |
 | --- | --- |
 | Ship a code/script change | `git push origin main` — deploy SSHes in, `git reset --hard origin/main`, regenerates config, rebuilds bot |
+| Rebuild & test the bot locally (Docker) | `docker compose --env-file /dev/null up -d --build --force-recreate bot` (run `./generate.sh` first if `.env` changed) |
 | Add / remove Apple accounts | edit `.env` on the VPS, then `./setup.sh` (logs in only NEW accounts) |
 | Force fresh login of all accounts | `RELOGIN=1 ./setup.sh` |
 
@@ -106,7 +107,11 @@ cp .env.example .env
 - ~~`mtproto-session.json` is NOT in a compose volume~~ **FIXED** — the session now lives in the bind-mounted state dir (`state/mtproto-session.json`). `newTelegramBot` passes the cache-file's dir (default `state/`) to `NewMTProtoClient` instead of `"."`, so it survives `--build` deploys. (Bot tokens re-auth non-interactively anyway, so this was always cosmetic — but it stops the `Generating new auth key` churn.)
 
 ## Build & deploy (read before touching a branch)
-- **Never build locally.** The only Go module is `bot/go.mod` (module `main`, Go 1.25.5); `wrapper-manager/` is NOT a Go module. Don't run `go build`/`go vet`/`gofmt` on the dev box — push and let GitHub compile.
+- **Local Docker builds/tests are allowed.** To test bot changes locally, regenerate config if `.env` changed (`./generate.sh`), then rebuild and recreate the bot container with:
+  ```bash
+  docker compose --env-file /dev/null up -d --build --force-recreate bot
+  ```
+  (Use `docker compose --env-file /dev/null build bot` for a build-only compile check, and `docker compose logs -f bot` to tail logs.) Still avoid bare host `go build`/`go vet`/`gofmt` — the only Go module is `bot/go.mod` (module `main`, Go 1.25.5); `wrapper-manager/` is NOT a Go module, and the Docker build matches the production toolchain and `libtemari.so` setup.
 - **CI compile gate:** `.github/workflows/build-check.yml` runs `go build ./...` (working-dir `bot/`, Go version read from `bot/go.mod`) on **feature-branch pushes and all PRs** (pushes to `main` are excluded — Deploy's own `--build` is the gate there). Green = it compiles. This is the ONLY automated compile check — there is no test suite.
 - **Deploy:** `.github/workflows/deploy.yml` triggers **only on push to `main`**. It SSHes to the VPS and runs `git fetch origin main` → `git reset --hard origin/main` → `docker compose up -d --build bot`. It never references any other branch, so feature-branch pushes are deploy-safe.
 - **Branch workflow:** do work on a feature branch (e.g. `UX`) → push → confirm "Build Check" is green on the GitHub Actions page → merge to `main` (PR or fast-forward) → the `main` push deploys. A feature branch can never reach prod until you deliberately merge it.
