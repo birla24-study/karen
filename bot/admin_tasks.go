@@ -330,6 +330,10 @@ func artistScopeFor(key string) (artistScope, bool) {
 		return artistScope{key: "all", apiPath: "albums", label: "entire discography"}, true
 	case "full-albums":
 		return artistScope{key: "full-albums", apiPath: "view/full-albums", label: "full albums"}, true
+	case "featured-albums", "essential-albums":
+		return artistScope{key: "featured-albums", apiPath: "view/featured-albums", label: "essential albums"}, true
+	case "compilation-albums", "compilations":
+		return artistScope{key: "compilation-albums", apiPath: "view/compilation-albums", label: "compilations"}, true
 	case "singles":
 		return artistScope{key: "singles", apiPath: "view/singles", label: "singles & EPs"}, true
 	case "music-videos":
