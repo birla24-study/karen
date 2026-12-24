@@ -192,7 +192,8 @@ type ArtistSectionItem struct {
 }
 
 // ListArtistSection paginates any artist relationship or view (e.g. "albums",
-// "view/full-albums", "view/singles", "music-videos") and returns its items in
+// "view/full-albums", "view/featured-albums", "view/compilation-albums",
+// "view/singles", "music-videos") and returns its items in
 // the order Apple serves them. apiPath is appended to /artists/{id}/ verbatim,
 // so callers pass either a relationship name or a "view/<name>" path.
 func ListArtistSection(storefront, artistID, apiPath, language, token string) ([]ArtistSectionItem, error) {

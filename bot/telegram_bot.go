@@ -2187,6 +2187,10 @@ func buildArtistScopeKeyboard() InlineKeyboardMarkup {
 			{Text: "💿 Full albums", CallbackData: "artsel:full-albums"},
 			{Text: "🎵 Singles & EPs", CallbackData: "artsel:singles"},
 		},
+		{
+			{Text: "⭐ Essential albums", CallbackData: "artsel:featured-albums"},
+			{Text: "🗂 Compilations", CallbackData: "artsel:compilation-albums"},
+		},
 		{{Text: "📺 Music videos", CallbackData: "artsel:music-videos"}},
 		{{Text: "🧪 Dry run (discography)", CallbackData: "artsel:dry-run"}},
 		{{Text: "❌ Cancel", CallbackData: "artsel:cancel", Style: "danger"}},
