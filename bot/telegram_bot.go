@@ -157,9 +157,10 @@ type TelegramBot struct {
 
 	// autoStopMu guards the delayed Codespace shutdown timer. Lock order is
 	// always queueMu -> autoStopMu.
-	autoStopMu    sync.Mutex
-	autoStopTimer *time.Timer
-	autoStopGen   uint64
+	autoStopMu           sync.Mutex
+	autoStopTimer        *time.Timer
+	autoStopGen          uint64
+	autoStopWaitNotified bool
 }
 
 type PendingSelection struct {
@@ -1352,6 +1353,8 @@ func (b *TelegramBot) handleCallback(cb *CallbackQuery) {
 		alert = b.handleAskCallback(cb, strings.TrimPrefix(data, "ask:"))
 	} else if strings.HasPrefix(data, "srch:") {
 		alert = b.handleSearchCallback(cb, strings.TrimPrefix(data, "srch:"))
+	} else if strings.HasPrefix(data, "cs:") {
+		alert = b.handleCodespaceCallback(cb, strings.TrimPrefix(data, "cs:"))
 	}
 	if alert != "" {
 		_ = b.answerCallbackAlert(cb.ID, alert)
@@ -1643,6 +1646,7 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 				forceAsk:   forceAsk,
 				noCache:    forceNoCache,
 				dryRun:     forceDryRun,
+				autoStop:   b.isAutoStopEnabled(),
 			}
 			if section := artistURLSection(link); section != "" {
 				if _, ok := artistScopeFor(section); ok {
@@ -1817,6 +1821,7 @@ func (b *TelegramBot) handleSearchCallback(cb *CallbackQuery, rest string) strin
 			forceAtmos: forceAtmos,
 			forceFlac:  forceFlac,
 			forceAsk:   forceAsk,
+			autoStop:   b.isAutoStopEnabled(),
 		}
 		b.promptArtistScope(chatID, sel)
 		return ""
@@ -2165,22 +2170,48 @@ func (b *TelegramBot) handleBulkDl(chatID int64, links []string, replyToID int, 
 // pendingArtistSel is an open artist-scope selector prompt: everything needed to
 // start (or schedule) a scoped rip once the user taps a button.
 type pendingArtistSel struct {
-	chatID     int64
-	storefront string
-	artistID   string
-	link       string
-	replyToID  int
-	forceAAC   bool
-	forceAtmos bool
-	forceFlac  bool
-	forceAsk   bool
-	noCache    bool
-	dryRun     bool
-	createdAt  time.Time
+	chatID          int64
+	storefront      string
+	artistID        string
+	link            string
+	replyToID       int
+	forceAAC        bool
+	forceAtmos      bool
+	forceFlac       bool
+	forceAsk        bool
+	noCache         bool
+	dryRun          bool
+	dryRunTouched   bool
+	autoStop        bool
+	autoStopTouched bool
+	createdAt       time.Time
+}
+
+func artistScopePromptText(sel *pendingArtistSel) string {
+	text := "Which part of this artist's catalog?"
+	if sel.dryRun {
+		text += "\n🧪 Dry run is On — the selected scope will only list items (no downloads)."
+	}
+	if sel.autoStop {
+		if sel.dryRun {
+			text += "\n🛑 Auto-stop is skipped during dry runs."
+		} else {
+			text += fmt.Sprintf("\n🛑 Codespace will shut down %s after the queue finishes.", codespaceGraceLabel())
+		}
+	}
+	return text
 }
 
 // buildArtistScopeKeyboard renders the scope selector for an artist link.
-func buildArtistScopeKeyboard() InlineKeyboardMarkup {
+func buildArtistScopeKeyboard(dryRun, autoStop bool) InlineKeyboardMarkup {
+	dryLabel, dryStyle := "🧪 Dry run: Off", ""
+	if dryRun {
+		dryLabel, dryStyle = "🧪 Dry run: On", "success"
+	}
+	stopLabel, stopStyle := "🛑 Auto-stop: Off", ""
+	if autoStop {
+		stopLabel, stopStyle = "🛑 Auto-stop: On", "success"
+	}
 	return InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{{Text: "🎼 Entire discography", CallbackData: "artsel:all", Style: "primary"}},
 		{
@@ -2192,7 +2223,10 @@ func buildArtistScopeKeyboard() InlineKeyboardMarkup {
 			{Text: "🗂 Compilations", CallbackData: "artsel:compilation-albums"},
 		},
 		{{Text: "📺 Music videos", CallbackData: "artsel:music-videos"}},
-		{{Text: "🧪 Dry run (discography)", CallbackData: "artsel:dry-run"}},
+		{
+			{Text: dryLabel, CallbackData: "artsel:toggle-dry-run", Style: dryStyle},
+			{Text: stopLabel, CallbackData: "artsel:toggle-autostop", Style: stopStyle},
+		},
 		{{Text: "❌ Cancel", CallbackData: "artsel:cancel", Style: "danger"}},
 	}}
 }
@@ -2201,7 +2235,13 @@ func buildArtistScopeKeyboard() InlineKeyboardMarkup {
 // keyed by chatID:messageID (owner-guarded on tap).
 func (b *TelegramBot) promptArtistScope(chatID int64, sel *pendingArtistSel) {
 	sel.createdAt = time.Now()
-	messageID, err := b.sendMessageWithReplyReturn(chatID, "Which part of this artist's catalog?", buildArtistScopeKeyboard(), sel.replyToID)
+	if !sel.dryRun {
+		prefs := b.getGlobalPrefs()
+		if prefs.ArtistDryRun != nil && *prefs.ArtistDryRun {
+			sel.dryRun = true
+		}
+	}
+	messageID, err := b.sendMessageWithReplyReturn(chatID, artistScopePromptText(sel), buildArtistScopeKeyboard(sel.dryRun, sel.autoStop), sel.replyToID)
 	if err != nil || messageID == 0 {
 		return
 	}
@@ -2239,6 +2279,41 @@ func (b *TelegramBot) handleArtistScope(cb *CallbackQuery, choice string) string
 	messageID := cb.Message.MessageID
 	key := profileKey(chatID, messageID)
 
+	if choice == "toggle-dry-run" || choice == "toggle-autostop" {
+		b.artistSelMu.Lock()
+		sel, ok := b.pendingArtistSels[key]
+		if !ok {
+			b.artistSelMu.Unlock()
+			return ""
+		}
+		if time.Since(sel.createdAt) > pendingTTL {
+			delete(b.pendingArtistSels, key)
+			b.artistSelMu.Unlock()
+			_ = b.editMessageText(chatID, messageID, "Selection expired — send the artist link again.", nil)
+			return ""
+		}
+		var alert string
+		if choice == "toggle-dry-run" {
+			sel.dryRun = !sel.dryRun
+			sel.dryRunTouched = true
+		} else {
+			if !sel.autoStop && (codespaceName() == "" || ghStopToken() == "") {
+				alert = "GH_STOP_TOKEN or CODESPACE_NAME is missing."
+			} else {
+				sel.autoStop = !sel.autoStop
+				sel.autoStopTouched = true
+			}
+		}
+		text := artistScopePromptText(sel)
+		kb := buildArtistScopeKeyboard(sel.dryRun, sel.autoStop)
+		b.artistSelMu.Unlock()
+		if alert != "" {
+			return alert
+		}
+		_ = b.editMessageText(chatID, messageID, text, &kb)
+		return ""
+	}
+
 	b.artistSelMu.Lock()
 	sel, ok := b.pendingArtistSels[key]
 	if ok {
@@ -2258,27 +2333,41 @@ func (b *TelegramBot) handleArtistScope(cb *CallbackQuery, choice string) string
 		_ = b.editMessageText(chatID, messageID, "Cancelled.", nil)
 		return ""
 	}
-	if choice == "dry-run" {
-		sel.dryRun = true
-		choice = "all"
-	}
 	scope, valid := artistScopeFor(choice)
 	if !valid {
 		_ = b.editMessageText(chatID, messageID, "Unknown option.", nil)
 		return ""
 	}
+
+	var notes []string
 	if sel.dryRun {
-		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Selected: %s (dry run).", scope.label), nil)
-	} else {
-		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("Selected: %s.", scope.label), nil)
+		notes = append(notes, "dry run")
+		if sel.autoStop && sel.autoStopTouched {
+			notes = append(notes, "auto-stop skipped")
+		}
+	} else if sel.autoStop {
+		b.setAutoStop(true)
+		notes = append(notes, "auto-stop after")
+	} else if sel.autoStopTouched {
+		b.setAutoStop(false)
 	}
+
+	msg := fmt.Sprintf("Selected: %s.", scope.label)
+	if len(notes) > 0 {
+		msg = fmt.Sprintf("Selected: %s (%s).", scope.label, strings.Join(notes, ", "))
+	}
+	_ = b.editMessageText(chatID, messageID, msg, nil)
 	go b.startArtistScope(sel, choice)
 	return ""
 }
 
 // startArtistScope enumerates and queues the chosen artist catalog scope.
 func (b *TelegramBot) startArtistScope(sel *pendingArtistSel, section string) {
-	b.runArtistRipScoped(sel.chatID, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac, sel.forceAsk, sel.noCache, sel.dryRun)
+	queued := b.runArtistRipScoped(sel.chatID, sel.storefront, sel.artistID, section, sel.replyToID, sel.forceAAC, sel.forceAtmos, sel.forceFlac, sel.forceAsk, sel.noCache, sel.dryRun, !sel.dryRunTouched)
+	if !queued && sel.autoStop && !sel.dryRun {
+		b.setAutoStop(false)
+		_ = b.sendMessageWithReply(sel.chatID, "ℹ️ Auto-stop cancelled because nothing was queued.", nil, sel.replyToID)
+	}
 }
 
 func (b *TelegramBot) enqueueAlbumDownload(chatID int64, storefront string, albumID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {

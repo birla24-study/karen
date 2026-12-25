@@ -211,14 +211,22 @@ func (b *TelegramBot) setPrefs(mutate func(*UserPrefs)) {
 }
 
 // resetPrefs clears the global profile (every field back to inherit-global)
-// and persists. A no-op if already unset.
+// and persists, preserving AutoStopCodespace since it lives outside /settings.
 func (b *TelegramBot) resetPrefs() {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
 	if b.globalProfile == nil {
 		return
 	}
-	b.globalProfile = nil
+	if b.globalProfile.AutoStopCodespace != nil {
+		keep := *b.globalProfile.AutoStopCodespace
+		b.globalProfile = &UserPrefs{
+			AutoStopCodespace: &keep,
+			UpdatedAtUnix:     time.Now().Unix(),
+		}
+	} else {
+		b.globalProfile = nil
+	}
 	b.saveStateLocked()
 }
 
@@ -453,8 +461,10 @@ func filterSkipDeluxeReleases(items []ampapi.ArtistSectionItem) (filtered []ampa
 
 // runArtistRipScoped enumerates one section of an artist's catalog and enqueues
 // it for 1-by-1 Telegram delivery. Music videos are queued per item.
+// When respectDryRunPref is true, a saved ArtistDryRun preference turns dry run on.
+// Returns true when at least one job/prompt was queued (or a dry run ran).
 // Blocks on network — call in a goroutine from the update loop.
-func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac, forceAsk, noCache, dryRun bool) {
+func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sectionKey string, replyToID int, forceAAC, forceAtmos, forceFlac, forceAsk, noCache, dryRun, respectDryRunPref bool) bool {
 	if storefront == "" {
 		storefront = Config.Storefront
 	}
@@ -468,26 +478,31 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 	if err != nil {
 		if isAppleRateLimitErr(err) {
 			b.sendAppleRateLimitNotice(chatID, replyToID)
-			return
+			return false
 		}
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Failed to load this artist's %s: %v", scope.label, err), nil, replyToID)
-		return
+		return false
 	}
 	if len(items) == 0 {
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("No %s found for this artist.", scope.label), nil, replyToID)
-		return
+		return false
+	}
+
+	prefs := b.getGlobalPrefs()
+	if respectDryRunPref && !dryRun && prefs.ArtistDryRun != nil && *prefs.ArtistDryRun {
+		dryRun = true
 	}
 
 	if scope.isMV {
+		if dryRun {
+			b.sendArtistMVDryRun(chatID, items, replyToID)
+			return true
+		}
 		b.runArtistMusicVideos(chatID, storefront, items, replyToID, noCache)
-		return
+		return true
 	}
 
 	items = sortAndDedupeArtistReleases(items)
-	prefs := b.getGlobalPrefs()
-	if !dryRun && prefs.ArtistDryRun != nil && *prefs.ArtistDryRun {
-		dryRun = true
-	}
 	skippedDeluxe := 0
 	if prefs.ArtistSkipDeluxe != nil && *prefs.ArtistSkipDeluxe {
 		items, skippedDeluxe = filterSkipDeluxeReleases(items)
@@ -505,12 +520,12 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 		if scope.key == "all" && prefs.ArtistIncludeMVs != nil && *prefs.ArtistIncludeMVs {
 			b.runArtistMusicVideosDryRun(chatID, storefront, artistID, lang, replyToID)
 		}
-		return
+		return true
 	}
 
 	if forceAsk {
 		b.promptAskArtist(chatID, storefront, artistID, sectionKey, items, replyToID, label, noCache)
-		return
+		return true
 	}
 
 	b.runArtistRip(chatID, storefront, artistID, sectionKey, items, replyToID, forceAAC, forceAtmos, forceFlac, noCache, label)
@@ -519,6 +534,7 @@ func (b *TelegramBot) runArtistRipScoped(chatID int64, storefront, artistID, sec
 			b.runArtistMusicVideos(chatID, storefront, mvItems, replyToID, noCache)
 		}
 	}
+	return true
 }
 
 func artistReleaseTypeLabel(alb ampapi.ArtistSectionItem) string {
@@ -619,6 +635,10 @@ func (b *TelegramBot) runArtistMusicVideosDryRun(chatID int64, storefront, artis
 	if !ok {
 		return
 	}
+	b.sendArtistMVDryRun(chatID, mvItems, replyToID)
+}
+
+func (b *TelegramBot) sendArtistMVDryRun(chatID int64, mvItems []ampapi.ArtistSectionItem, replyToID int) {
 	if len(mvItems) == 0 {
 		_ = b.sendMessageWithReply(chatID, "🧪 Dry run: 0 music videos found.", nil, replyToID)
 		return
