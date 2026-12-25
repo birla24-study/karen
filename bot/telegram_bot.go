@@ -137,6 +137,11 @@ type TelegramBot struct {
 	docCache  map[string]CachedDocument
 	db        *SongDB
 
+	// dryRunMu/dryRunMsgs are only used when db is nil (in-memory fallback for
+	// tracking dry-run messages so /purge can delete them).
+	dryRunMu   sync.Mutex
+	dryRunMsgs []DryRunMessage
+
 	// admins is built once from Config.TelegramAdminIDs and is immutable after
 	// construction (no lock needed to read).
 	admins map[int64]bool
@@ -657,6 +662,82 @@ func pruneEmptyAncestors(filePath, root string) {
 	}
 }
 
+type purgeDirSpec struct {
+	dir   string
+	match func(name, fullPath string) bool
+}
+
+// purgeDirSpecs returns the deduplicated set of directories and matchers that
+// /purge both previews and deletes (configured save folders plus orphaned temp
+// files in zipTempDir and os.TempDir, always excluding Config.TelegramCacheFile).
+func purgeDirSpecs(logUnsafe bool) []purgeDirSpec {
+	cacheFile := ""
+	if cf := strings.TrimSpace(Config.TelegramCacheFile); cf != "" {
+		cacheFile = filepath.Clean(cf)
+	}
+
+	var specs []purgeDirSpec
+	seen := make(map[string]bool)
+	for _, cleanRoot := range downloadSaveFolders(logUnsafe) {
+		seen[cleanRoot] = true
+		specs = append(specs, purgeDirSpec{
+			dir: cleanRoot,
+			match: func(_, fullPath string) bool {
+				return cacheFile == "" || filepath.Clean(fullPath) != cacheFile
+			},
+		})
+	}
+
+	// Also sweep orphaned temp ZIPs, transcoded FLACs, cover/thumb temps, and
+	// encrypted MV downloads left behind by interrupted tasks in zipTempDir()
+	// and os.TempDir().
+	seenTmp := make(map[string]bool)
+	for _, tmpDir := range []string{zipTempDir(), os.TempDir()} {
+		tmpDir = strings.TrimSpace(tmpDir)
+		if tmpDir == "" {
+			continue
+		}
+		cleanTmp := filepath.Clean(tmpDir)
+		if seen[cleanTmp] || seenTmp[cleanTmp] {
+			continue
+		}
+		seenTmp[cleanTmp] = true
+		specs = append(specs, purgeDirSpec{
+			dir: cleanTmp,
+			match: func(name, fullPath string) bool {
+				if cacheFile != "" && filepath.Clean(fullPath) == cacheFile {
+					return false
+				}
+				return isOrphanTempName(name)
+			},
+		})
+	}
+	return specs
+}
+
+// scanDownloadCaches counts purgeable items and their total size without
+// deleting anything (used by the /purge menu).
+func (b *TelegramBot) scanDownloadCaches() (int, int64) {
+	totalItems := 0
+	var totalBytes int64
+	for _, spec := range purgeDirSpecs(false) {
+		entries, err := os.ReadDir(spec.dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			p := filepath.Join(spec.dir, name)
+			if spec.match != nil && !spec.match(name, p) {
+				continue
+			}
+			totalItems++
+			totalBytes += pathSize(p)
+		}
+	}
+	return totalItems, totalBytes
+}
+
 // purgeDownloadCaches empties every configured save folder (ALAC / Atmos / AAC)
 // plus orphaned temp ZIPs/transcodes/covers/MVs, and returns the removed entry
 // count, freed byte total, and failed removal count. It skips while a download
@@ -679,46 +760,12 @@ func (b *TelegramBot) purgeDownloadCaches() (int, int64, int) {
 		return 0, 0, 0
 	}
 
-	cacheFile := ""
-	if cf := strings.TrimSpace(Config.TelegramCacheFile); cf != "" {
-		cacheFile = filepath.Clean(cf)
-	}
-
 	totalRemoved := 0
 	var totalFreed int64
 	totalFailed := 0
 
-	seen := make(map[string]bool)
-	for _, cleanRoot := range downloadSaveFolders(true) {
-		seen[cleanRoot] = true
-		n, freed, failed := b.purgeMatchingEntries(cleanRoot, func(_, fullPath string) bool {
-			return cacheFile == "" || filepath.Clean(fullPath) != cacheFile
-		})
-		totalRemoved += n
-		totalFreed += freed
-		totalFailed += failed
-	}
-
-	// Also sweep orphaned temp ZIPs, transcoded FLACs, cover/thumb temps, and
-	// encrypted MV downloads left behind by interrupted tasks in zipTempDir()
-	// and os.TempDir().
-	seenTmp := make(map[string]bool)
-	for _, tmpDir := range []string{zipTempDir(), os.TempDir()} {
-		tmpDir = strings.TrimSpace(tmpDir)
-		if tmpDir == "" {
-			continue
-		}
-		cleanTmp := filepath.Clean(tmpDir)
-		if seen[cleanTmp] || seenTmp[cleanTmp] {
-			continue
-		}
-		seenTmp[cleanTmp] = true
-		n, freed, failed := b.purgeMatchingEntries(cleanTmp, func(name, fullPath string) bool {
-			if cacheFile != "" && filepath.Clean(fullPath) == cacheFile {
-				return false
-			}
-			return isOrphanTempName(name)
-		})
+	for _, spec := range purgeDirSpecs(true) {
+		n, freed, failed := b.purgeMatchingEntries(spec.dir, spec.match)
 		totalRemoved += n
 		totalFreed += freed
 		totalFailed += failed
@@ -1355,6 +1402,8 @@ func (b *TelegramBot) handleCallback(cb *CallbackQuery) {
 		alert = b.handleSearchCallback(cb, strings.TrimPrefix(data, "srch:"))
 	} else if strings.HasPrefix(data, "cs:") {
 		alert = b.handleCodespaceCallback(cb, strings.TrimPrefix(data, "cs:"))
+	} else if strings.HasPrefix(data, "purge:") {
+		alert = b.handlePurgeCallback(cb, strings.TrimPrefix(data, "purge:"))
 	}
 	if alert != "" {
 		_ = b.answerCallbackAlert(cb.ID, alert)
@@ -1679,10 +1728,8 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 			return
 		}
 		b.promptSearchType(chatID, query, replyToID)
-	case "purge":
-		b.adminPurge(chatID, replyToID)
-	case "purgedb":
-		b.adminPurgeDB(chatID, replyToID)
+	case "purge", "clean", "delete":
+		b.sendPurgeMenu(chatID, replyToID)
 	case "sys":
 		go b.handleSysStatus(chatID, replyToID)
 	case "stopall":
@@ -6335,6 +6382,22 @@ func (b *TelegramBot) deleteMessage(chatID int64, messageID int) error {
 		return b.sanitizeTelegramError(err)
 	}
 	defer resp.Body.Close()
+	var apiResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("telegram deleteMessage failed: %s", resp.Status)
+		}
+		return err
+	}
+	if !apiResp.OK {
+		return fmt.Errorf("telegram deleteMessage error: %s", b.sanitizeTelegramText(apiResp.Description))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("telegram deleteMessage failed: %s", resp.Status)
+	}
 	return nil
 }
 

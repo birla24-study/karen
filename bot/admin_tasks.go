@@ -241,40 +241,235 @@ func (b *TelegramBot) isAdmin(userID int64) bool {
 	return userID != 0 && b.admins[userID]
 }
 
-// adminPurge wipes the local download caches on demand. It refuses while a
-// transfer is in progress (purgeDownloadCaches also self-guards) so it can never
-// yank files out from under an active upload.
-func (b *TelegramBot) adminPurge(chatID int64, replyToID int) {
+// dryRunDeleteMaxAge is Telegram's Bot API limit for deleting bot messages.
+const dryRunDeleteMaxAge = 48 * time.Hour
+
+func (b *TelegramBot) isTransferBusy() bool {
 	b.queueMu.Lock()
 	busy := b.inProgress
 	b.queueMu.Unlock()
-	if busy || anyInUse() {
-		_ = b.sendMessageWithReply(chatID, "A transfer is in progress — purge skipped. Try again when idle.", nil, replyToID)
+	return busy || anyInUse()
+}
+
+func (b *TelegramBot) recordDryRunMessage(chatID int64, messageID int, sentAt time.Time) {
+	if chatID == 0 || messageID <= 0 {
 		return
+	}
+	if sentAt.IsZero() {
+		sentAt = time.Now()
+	}
+	if b.db != nil {
+		if err := b.db.RecordDryRunMessage(chatID, messageID, sentAt); err != nil {
+			fmt.Printf("dry-run message record failed: %v\n", err)
+		}
+		return
+	}
+	b.dryRunMu.Lock()
+	b.dryRunMsgs = append(b.dryRunMsgs, DryRunMessage{
+		ChatID:    chatID,
+		MessageID: messageID,
+		SentAt:    sentAt,
+	})
+	b.dryRunMu.Unlock()
+}
+
+func (b *TelegramBot) sendDryRunMessage(chatID int64, text string, replyToID int) {
+	msgID, err := b.sendMessageWithReplyReturn(chatID, text, nil, replyToID)
+	if err == nil && msgID > 0 {
+		b.recordDryRunMessage(chatID, msgID, time.Now())
+	}
+}
+
+func (b *TelegramBot) listDryRunMessages() []DryRunMessage {
+	cutoff := time.Now().Add(-dryRunDeleteMaxAge)
+	if b.db != nil {
+		_ = b.db.PruneDryRunMessagesBefore(cutoff)
+		msgs, err := b.db.ListDryRunMessages()
+		if err != nil {
+			fmt.Printf("dry-run message list failed: %v\n", err)
+			return nil
+		}
+		return msgs
+	}
+	b.dryRunMu.Lock()
+	defer b.dryRunMu.Unlock()
+	kept := make([]DryRunMessage, 0, len(b.dryRunMsgs))
+	for _, m := range b.dryRunMsgs {
+		if !m.SentAt.IsZero() && m.SentAt.Before(cutoff) {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	b.dryRunMsgs = kept
+	out := make([]DryRunMessage, len(kept))
+	copy(out, kept)
+	return out
+}
+
+func (b *TelegramBot) removeDryRunMessage(chatID int64, messageID int) {
+	if b.db != nil {
+		_ = b.db.DeleteDryRunMessage(chatID, messageID)
+		return
+	}
+	b.dryRunMu.Lock()
+	defer b.dryRunMu.Unlock()
+	for i, m := range b.dryRunMsgs {
+		if m.ChatID == chatID && m.MessageID == messageID {
+			b.dryRunMsgs = append(b.dryRunMsgs[:i], b.dryRunMsgs[i+1:]...)
+			return
+		}
+	}
+}
+
+func (b *TelegramBot) purgeMenuView() (string, InlineKeyboardMarkup) {
+	fileCount, fileBytes := b.scanDownloadCaches()
+	dryMsgs := b.listDryRunMessages()
+	busy := b.isTransferBusy()
+
+	var dbLine string
+	var dbBtnLabel string
+	if b.db != nil {
+		st, err := b.db.Stats()
+		if err != nil {
+			dbLine = fmt.Sprintf("• Database: error reading stats (%v)", err)
+			dbBtnLabel = "🗄 Database"
+		} else {
+			total := st.Songs + st.Docs + st.Transfers
+			dbLine = fmt.Sprintf("• Database: %d song(s), %d doc(s), %d transfer(s)", st.Songs, st.Docs, st.Transfers)
+			if st.FileSize > 0 {
+				dbLine += fmt.Sprintf(" (%s)", formatBytes(st.FileSize))
+			}
+			dbBtnLabel = fmt.Sprintf("🗄 Database (%d)", total)
+		}
+	} else {
+		b.cacheMu.Lock()
+		memSongs := len(b.cache)
+		memDocs := len(b.docCache)
+		b.cacheMu.Unlock()
+		total := memSongs + memDocs
+		dbLine = fmt.Sprintf("• Database: %d song(s), %d doc(s) (memory/JSON)", memSongs, memDocs)
+		dbBtnLabel = fmt.Sprintf("🗄 Database (%d)", total)
+	}
+
+	var sb strings.Builder
+	sb.WriteString("🧹 Purge Menu\n\n")
+	fmt.Fprintf(&sb, "• Files: %d item(s) (%s)\n", fileCount, formatBytes(fileBytes))
+	sb.WriteString(dbLine)
+	sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "• Dry-run messages: %d msg(s) (<48h)", len(dryMsgs))
+	if busy {
+		sb.WriteString("\n\n⚠️ Transfer in progress — files & database purge paused until idle.")
+	}
+
+	kb := InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{
+			{
+				{Text: fmt.Sprintf("🗂 Files (%s)", formatBytes(fileBytes)), CallbackData: "purge:files"},
+				{Text: dbBtnLabel, CallbackData: "purge:db"},
+			},
+			{
+				{Text: fmt.Sprintf("🧪 Dry run (%d msgs)", len(dryMsgs)), CallbackData: "purge:dry"},
+			},
+			{
+				{Text: "❌ Cancel", CallbackData: "purge:cancel", Style: "danger"},
+			},
+		},
+	}
+	return sb.String(), kb
+}
+
+func purgeBackKeyboard() InlineKeyboardMarkup {
+	return InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{
+			{
+				{Text: "‹ Back", CallbackData: "purge:menu"},
+				{Text: "Close", CallbackData: "purge:cancel"},
+			},
+		},
+	}
+}
+
+// sendPurgeMenu posts the interactive /purge (/clean, /delete) menu showing
+// live file size, database entry counts, and tracked dry-run message count.
+func (b *TelegramBot) sendPurgeMenu(chatID int64, replyToID int) {
+	text, kb := b.purgeMenuView()
+	_ = b.sendMessageWithReply(chatID, text, kb, replyToID)
+}
+
+func (b *TelegramBot) handlePurgeCallback(cb *CallbackQuery, action string) string {
+	chatID := cb.Message.Chat.ID
+	messageID := cb.Message.MessageID
+
+	switch action {
+	case "cancel":
+		_ = b.editMessageText(chatID, messageID, "Purge cancelled.", nil)
+		return ""
+	case "menu":
+		text, kb := b.purgeMenuView()
+		_ = b.editMessageText(chatID, messageID, text, kb)
+		return ""
+	case "files":
+		if b.isTransferBusy() {
+			return "A transfer is in progress — files purge skipped. Try again when idle."
+		}
+		_ = b.editMessageText(chatID, messageID, "🧹 Purging cached files…", nil)
+		go func() {
+			msg := b.executePurgeFiles()
+			_ = b.editMessageText(chatID, messageID, msg, purgeBackKeyboard())
+		}()
+		return ""
+	case "db":
+		if b.isTransferBusy() {
+			return "A transfer is in progress — database purge skipped. Try again when idle."
+		}
+		_ = b.editMessageText(chatID, messageID, "🧹 Purging database…", nil)
+		go func() {
+			msg := b.executePurgeDB()
+			_ = b.editMessageText(chatID, messageID, msg, purgeBackKeyboard())
+		}()
+		return ""
+	case "dry":
+		msgs := b.listDryRunMessages()
+		if len(msgs) == 0 {
+			_ = b.editMessageText(chatID, messageID, "🧹 No tracked dry-run messages to delete.", purgeBackKeyboard())
+			return ""
+		}
+		_ = b.editMessageText(chatID, messageID, fmt.Sprintf("🧪 Deleting %d dry-run message(s)…", len(msgs)), nil)
+		go func() {
+			msg := b.executePurgeDryRun(msgs)
+			_ = b.editMessageText(chatID, messageID, msg, purgeBackKeyboard())
+		}()
+		return ""
+	default:
+		return "Unknown purge action."
+	}
+}
+
+// executePurgeFiles wipes the local download caches on demand. It refuses while
+// a transfer is in progress (purgeDownloadCaches also self-guards) so it can
+// never yank files out from under an active upload.
+func (b *TelegramBot) executePurgeFiles() string {
+	if b.isTransferBusy() {
+		return "A transfer is in progress — purge skipped. Try again when idle."
 	}
 	removed, freed, failed := b.purgeDownloadCaches()
 	if removed == 0 && failed == 0 {
-		_ = b.sendMessageWithReply(chatID, "🧹 Cache already clean (0 B freed).", nil, replyToID)
-		return
+		return "🧹 Cache already clean (0 B freed)."
 	}
 	msg := fmt.Sprintf("🧹 Purged %d cached item(s) (%s freed).", removed, formatBytes(freed))
 	if failed > 0 {
 		msg += fmt.Sprintf(" ⚠️ Failed to remove %d item(s) — check logs.", failed)
 	}
-	_ = b.sendMessageWithReply(chatID, msg, nil, replyToID)
+	return msg
 }
 
-// adminPurgeDB clears the SQLite song/document/transfer database along with the
-// in-memory caches and legacy telegram-cache.json (so old entries are not
-// re-imported on restart). User prefs/state (telegram-state.json) and the
-// MTProto session are untouched.
-func (b *TelegramBot) adminPurgeDB(chatID int64, replyToID int) {
-	b.queueMu.Lock()
-	busy := b.inProgress
-	b.queueMu.Unlock()
-	if busy || anyInUse() {
-		_ = b.sendMessageWithReply(chatID, "A transfer is in progress — database purge skipped. Try again when idle.", nil, replyToID)
-		return
+// executePurgeDB clears the SQLite song/document/transfer database along with
+// the in-memory caches and legacy telegram-cache.json (so old entries are not
+// re-imported on restart). User prefs/state (telegram-state.json), tracked
+// dry-run messages, and the MTProto session are untouched.
+func (b *TelegramBot) executePurgeDB() string {
+	if b.isTransferBusy() {
+		return "A transfer is in progress — database purge skipped. Try again when idle."
 	}
 
 	var songs, docs, transfers int64
@@ -283,8 +478,7 @@ func (b *TelegramBot) adminPurgeDB(chatID int64, replyToID int) {
 		songs, docs, transfers, err = b.db.PurgeAll()
 		if err != nil {
 			fmt.Printf("Database purge failed: %v\n", err)
-			_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⚠️ Failed to purge database: %v", err), nil, replyToID)
-			return
+			return fmt.Sprintf("⚠️ Failed to purge database: %v", err)
 		}
 	}
 
@@ -297,18 +491,51 @@ func (b *TelegramBot) adminPurgeDB(chatID int64, replyToID int) {
 	b.cacheMu.Unlock()
 
 	if songs == 0 && docs == 0 && transfers == 0 && memSongs == 0 && memDocs == 0 {
-		_ = b.sendMessageWithReply(chatID, "🧹 Database already clean.", nil, replyToID)
-		return
+		return "🧹 Database already clean."
 	}
 	if b.db == nil {
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Purged JSON/memory cache: %d song(s), %d doc(s) cleared.", memSongs, memDocs), nil, replyToID)
-		return
+		return fmt.Sprintf("🧹 Purged JSON/memory cache: %d song(s), %d doc(s) cleared.", memSongs, memDocs)
 	}
 	if songs == 0 && docs == 0 && transfers == 0 {
-		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Cleared memory/JSON cache: %d song(s), %d doc(s) (SQLite already empty).", memSongs, memDocs), nil, replyToID)
-		return
+		return fmt.Sprintf("🧹 Cleared memory/JSON cache: %d song(s), %d doc(s) (SQLite already empty).", memSongs, memDocs)
 	}
-	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧹 Purged database: %d song(s), %d doc(s), %d transfer(s) cleared.", songs, docs, transfers), nil, replyToID)
+	return fmt.Sprintf("🧹 Purged database: %d song(s), %d doc(s), %d transfer(s) cleared.", songs, docs, transfers)
+}
+
+// executePurgeDryRun deletes all tracked dry-run messages from Telegram.
+func (b *TelegramBot) executePurgeDryRun(msgs []DryRunMessage) string {
+	deleted := 0
+	gone := 0
+	failed := 0
+	for _, m := range msgs {
+		err := b.deleteMessage(m.ChatID, m.MessageID)
+		if err == nil {
+			deleted++
+			b.removeDryRunMessage(m.ChatID, m.MessageID)
+			continue
+		}
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "message to delete not found") {
+			gone++
+			b.removeDryRunMessage(m.ChatID, m.MessageID)
+			continue
+		}
+		if strings.Contains(errLower, "message can't be deleted") {
+			failed++
+			b.removeDryRunMessage(m.ChatID, m.MessageID)
+			continue
+		}
+		failed++
+		fmt.Printf("Dry-run delete failed (chat=%d msg=%d): %v\n", m.ChatID, m.MessageID, err)
+	}
+	msg := fmt.Sprintf("🧹 Deleted %d dry-run message(s).", deleted)
+	if gone > 0 {
+		msg += fmt.Sprintf(" (%d already gone)", gone)
+	}
+	if failed > 0 {
+		msg += fmt.Sprintf(" ⚠️ Failed to delete %d message(s).", failed)
+	}
+	return msg
 }
 
 // dhakaZone is UTC+6, used to format /sys timestamps.
@@ -556,7 +783,7 @@ func artistReleaseTypeLabel(alb ampapi.ArtistSectionItem) string {
 // messages listing each release and its track names without downloading or
 // uploading any audio files.
 func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label string, albums []ampapi.ArtistSectionItem, replyToID int) {
-	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧪 Dry run: %s (%d releases, chronological — no downloads).", label, len(albums)), nil, replyToID)
+	b.sendDryRunMessage(chatID, fmt.Sprintf("🧪 Dry run: %s (%d releases, chronological — no downloads).", label, len(albums)), replyToID)
 
 	totalTracks := 0
 	okReleases := 0
@@ -580,11 +807,11 @@ func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label stri
 		if err != nil {
 			if isAppleRateLimitErr(err) {
 				b.sendAppleRateLimitNotice(chatID, replyToID)
-				_ = b.sendMessageWithReply(chatID, fmt.Sprintf("🧪 Dry run stopped at %d/%d due to Apple rate limit (429).", i+1, len(albums)), nil, replyToID)
+				b.sendDryRunMessage(chatID, fmt.Sprintf("🧪 Dry run stopped at %d/%d due to Apple rate limit (429).", i+1, len(albums)), replyToID)
 				return
 			}
 			failedReleases++
-			_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⚠️ [%d/%d] %s (%s · %s) — failed to load tracks: %v", i+1, len(albums), name, date, kind, err), nil, replyToID)
+			b.sendDryRunMessage(chatID, fmt.Sprintf("⚠️ [%d/%d] %s (%s · %s) — failed to load tracks: %v", i+1, len(albums), name, date, kind, err), replyToID)
 			continue
 		}
 
@@ -602,16 +829,16 @@ func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label stri
 			}
 			line := fmt.Sprintf("\n%02d. %s", tIdx+1, trName)
 			if chunk.Len()+len(line) > 3500 {
-				_ = b.sendMessageWithReply(chatID, chunk.String(), nil, replyToID)
+				b.sendDryRunMessage(chatID, chunk.String(), replyToID)
 				chunk.Reset()
 				fmt.Fprintf(&chunk, "🧪 [%d/%d] %s (cont.)", i+1, len(albums), name)
 			}
 			chunk.WriteString(line)
 		}
-		_ = b.sendMessageWithReply(chatID, chunk.String(), nil, replyToID)
+		b.sendDryRunMessage(chatID, chunk.String(), replyToID)
 	}
 
-	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("✅ Dry run complete: %d/%d releases, %d tracks (%d failed).", okReleases, len(albums), totalTracks, failedReleases), nil, replyToID)
+	b.sendDryRunMessage(chatID, fmt.Sprintf("✅ Dry run complete: %d/%d releases, %d tracks (%d failed).", okReleases, len(albums), totalTracks, failedReleases), replyToID)
 }
 
 // listArtistMusicVideos fetches an artist's music-videos section, reporting
@@ -640,7 +867,7 @@ func (b *TelegramBot) runArtistMusicVideosDryRun(chatID int64, storefront, artis
 
 func (b *TelegramBot) sendArtistMVDryRun(chatID int64, mvItems []ampapi.ArtistSectionItem, replyToID int) {
 	if len(mvItems) == 0 {
-		_ = b.sendMessageWithReply(chatID, "🧪 Dry run: 0 music videos found.", nil, replyToID)
+		b.sendDryRunMessage(chatID, "🧪 Dry run: 0 music videos found.", replyToID)
 		return
 	}
 	var chunk strings.Builder
@@ -652,13 +879,13 @@ func (b *TelegramBot) sendArtistMVDryRun(chatID int64, mvItems []ampapi.ArtistSe
 		}
 		line := fmt.Sprintf("\n%02d. %s", i+1, name)
 		if chunk.Len()+len(line) > 3500 {
-			_ = b.sendMessageWithReply(chatID, chunk.String(), nil, replyToID)
+			b.sendDryRunMessage(chatID, chunk.String(), replyToID)
 			chunk.Reset()
 			chunk.WriteString("🧪 Dry run: music videos (cont.)")
 		}
 		chunk.WriteString(line)
 	}
-	_ = b.sendMessageWithReply(chatID, chunk.String(), nil, replyToID)
+	b.sendDryRunMessage(chatID, chunk.String(), replyToID)
 }
 
 // runArtistMusicVideos queues each of an artist's music videos for Telegram delivery.

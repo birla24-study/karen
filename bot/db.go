@@ -123,6 +123,13 @@ CREATE TABLE IF NOT EXISTS transfer_items (
 	updated_at  INTEGER NOT NULL,
 	PRIMARY KEY (transfer_id, item_index)
 );
+
+CREATE TABLE IF NOT EXISTS dry_run_messages (
+	chat_id    INTEGER NOT NULL,
+	message_id INTEGER NOT NULL,
+	sent_at    INTEGER NOT NULL,
+	PRIMARY KEY (chat_id, message_id)
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("sqlite migrate: %w", err)
@@ -347,8 +354,108 @@ func (s *SongDB) CountSongs() (int, error) {
 	return count, err
 }
 
+// DBStats summarizes row counts and on-disk size for the /purge menu.
+type DBStats struct {
+	Songs         int64
+	Docs          int64
+	Transfers     int64
+	TransferItems int64
+	FileSize      int64
+}
+
+func (s *SongDB) Stats() (DBStats, error) {
+	if s == nil || s.db == nil {
+		return DBStats{}, nil
+	}
+	var st DBStats
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM songs`).Scan(&st.Songs); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM documents`).Scan(&st.Docs); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM transfers`).Scan(&st.Transfers); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM transfer_items`).Scan(&st.TransferItems); err != nil {
+		return st, err
+	}
+	if s.path != "" {
+		if info, err := os.Stat(s.path); err == nil {
+			st.FileSize = info.Size()
+		}
+		if info, err := os.Stat(s.path + "-wal"); err == nil {
+			st.FileSize += info.Size()
+		}
+	}
+	return st, nil
+}
+
+// DryRunMessage identifies a dry-run text message sent by the bot so /purge
+// can remove it later (within Telegram's 48-hour deletion window).
+type DryRunMessage struct {
+	ChatID    int64
+	MessageID int
+	SentAt    time.Time
+}
+
+func (s *SongDB) RecordDryRunMessage(chatID int64, messageID int, sentAt time.Time) error {
+	if s == nil || s.db == nil || chatID == 0 || messageID <= 0 {
+		return nil
+	}
+	if sentAt.IsZero() {
+		sentAt = time.Now()
+	}
+	_, err := s.db.Exec(
+		`INSERT OR REPLACE INTO dry_run_messages (chat_id, message_id, sent_at) VALUES (?, ?, ?)`,
+		chatID, messageID, sentAt.Unix(),
+	)
+	return err
+}
+
+func (s *SongDB) ListDryRunMessages() ([]DryRunMessage, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT chat_id, message_id, sent_at FROM dry_run_messages ORDER BY sent_at ASC, message_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var msgs []DryRunMessage
+	for rows.Next() {
+		var m DryRunMessage
+		var sentUnix int64
+		if err := rows.Scan(&m.ChatID, &m.MessageID, &sentUnix); err != nil {
+			continue
+		}
+		if sentUnix > 0 {
+			m.SentAt = time.Unix(sentUnix, 0)
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs, rows.Err()
+}
+
+func (s *SongDB) DeleteDryRunMessage(chatID int64, messageID int) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM dry_run_messages WHERE chat_id = ? AND message_id = ?`, chatID, messageID)
+	return err
+}
+
+func (s *SongDB) PruneDryRunMessagesBefore(cutoff time.Time) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM dry_run_messages WHERE sent_at < ?`, cutoff.Unix())
+	return err
+}
+
 // PurgeAll deletes every row from all cache and transfer tables, then compacts
-// the SQLite file and truncates the WAL.
+// the SQLite file and truncates the WAL. Dry-run message tracking is kept so
+// database and dry-run purges stay independent.
 func (s *SongDB) PurgeAll() (songs, docs, transfers int64, err error) {
 	if s == nil || s.db == nil {
 		return 0, 0, 0, nil
