@@ -256,18 +256,30 @@ func buildFFmpegArgs(ffmpegPath, inPath, outPath, targetFmt, extraArgs string, c
 
 // ConvertIfNeeded performs post-download conversion when enabled.
 func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, coverPath string, progress ProgressFunc) {
+	_ = ConvertIfNeededWithContext(context.Background(), track, lrc, cfg, coverPath, progress)
+}
+
+// ConvertIfNeededWithContext performs post-download conversion honoring ctx
+// cancellation and returning any cancellation or ffmpeg error.
+func ConvertIfNeededWithContext(parentCtx context.Context, track *task.Track, lrc string, cfg *structs.ConfigSet, coverPath string, progress ProgressFunc) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return err
+	}
 	if cfg == nil {
-		return
+		return nil
 	}
 	if !cfg.ConvertAfterDownload {
-		return
+		return nil
 	}
 	if cfg.ConvertFormat == "" {
-		return
+		return nil
 	}
 	srcPath := track.SavePath
 	if srcPath == "" {
-		return
+		return nil
 	}
 	ext := strings.ToLower(filepath.Ext(srcPath))
 	targetFmt := strings.ToLower(cfg.ConvertFormat)
@@ -275,13 +287,13 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 	// Map extension for output
 	if targetFmt == "copy" {
 		fmt.Println("Convert (copy) requested; skipping because it produces no new format.")
-		return
+		return nil
 	}
 
 	if cfg.ConvertSkipIfSourceMatch {
 		if ext == "."+targetFmt {
 			fmt.Printf("Conversion skipped (already %s)\n", targetFmt)
-			return
+			return nil
 		}
 	}
 
@@ -292,7 +304,7 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 	if (targetFmt == "flac" || targetFmt == "wav") && isLossySource(ext, track.Codec) {
 		if cfg.ConvertSkipLossyToLossless {
 			fmt.Println("Skipping conversion: source appears lossy and target is lossless; configured to skip.")
-			return
+			return nil
 		}
 		if cfg.ConvertWarnLossyToLossless {
 			fmt.Println("Warning: Converting lossy source to lossless container will not improve quality.")
@@ -301,7 +313,7 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 
 	if _, err := exec.LookPath(cfg.FFmpegPath); err != nil {
 		fmt.Printf("ffmpeg not found at '%s'; skipping conversion.\n", cfg.FFmpegPath)
-		return
+		return fmt.Errorf("ffmpeg not found at %q: %w", cfg.FFmpegPath, err)
 	}
 
 	if progress != nil {
@@ -316,16 +328,18 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 			fmt.Printf("[cover] Failed to prepare cover art for FLAC embed: %v\n", prepErr)
 			embedCoverPath = ""
 		}
-		defer cleanupCover()
+		if cleanupCover != nil {
+			defer cleanupCover()
+		}
 	}
 
 	args, err := buildFFmpegArgs(cfg.FFmpegPath, srcPath, outPath, targetFmt, cfg.ConvertExtraArgs, embedCoverPath, lrc)
 	if err != nil {
 		fmt.Println("Conversion config error:", err)
-		return
+		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Minute)
 	defer cancel()
 	fmt.Printf("Converting -> %s ...\n", targetFmt)
 	cmd := exec.CommandContext(ctx, cfg.FFmpegPath, args...)
@@ -335,7 +349,7 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 		_ = os.Remove(outPath)
 		fmt.Printf("Conversion failed: %v\n%s\n", err, strings.TrimSpace(string(out)))
 		// leave original
-		return
+		return err
 	}
 	fmt.Printf("Conversion completed in %s: %s\n", time.Since(start).Truncate(time.Millisecond), filepath.Base(outPath))
 
@@ -377,6 +391,7 @@ func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, cove
 		track.SavePath = outPath
 		track.SaveName = filepath.Base(outPath)
 	}
+	return nil
 }
 
 // HasFlacLyrics checks whether a FLAC file has lyrics embedded in its metadata tags (LYRICS or UNSYNCEDLYRICS).

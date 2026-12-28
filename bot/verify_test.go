@@ -68,3 +68,38 @@ func TestIsRetryableWidevineErr(t *testing.T) {
 		}
 	}
 }
+
+func TestIsRetryableForWrapperOp(t *testing.T) {
+	// Bare "EOF" in a non-transport error must not look transient.
+	if isTransientWrapperErr(errors.New("decode box failed: bad EOF marker")) {
+		t.Fatal("expected bare EOF substring not to match as transient wrapper error")
+	}
+	// wrapper HTTP EOF IS transient.
+	if !isRetryableForWrapperOp("DownloadAndDecrypt", errors.New("wrapper HTTP /key: unexpected EOF")) {
+		t.Fatal("expected wrapper HTTP EOF to be retryable")
+	}
+	// CDN timeout during DownloadAndDecrypt must NOT trigger 5x wrapper retry.
+	if isRetryableForWrapperOp("DownloadAndDecrypt", errors.New("download segment 3: context deadline exceeded")) {
+		t.Fatal("expected CDN segment timeout not to trigger wrapper retry")
+	}
+	// Pool busy during DownloadAndDecrypt SHOULD retry.
+	if !isRetryableForWrapperOp("DownloadAndDecrypt", errors.New("no available instance")) {
+		t.Fatal("expected no available instance to trigger wrapper retry")
+	}
+	// M3U8 still retries general transient transport errors.
+	if !isRetryableForWrapperOp("M3U8", errors.New("Client.Timeout exceeded")) {
+		t.Fatal("expected M3U8 timeout to trigger wrapper retry")
+	}
+}
+
+func TestIsRetryableMVErr(t *testing.T) {
+	if isRetryableMVErr(errors.New("media-user-token may be wrong or expired")) {
+		t.Fatal("expected missing token error not to retry")
+	}
+	if isRetryableMVErr(errors.New("music video 123 not found or unavailable")) {
+		t.Fatal("expected not found MV not to retry")
+	}
+	if !isRetryableMVErr(errors.New("video track download failed: incomplete")) {
+		t.Fatal("expected incomplete MV download to retry")
+	}
+}

@@ -397,7 +397,7 @@ func (b *TelegramBot) resumeTransferByID(fallbackChatID int64, id string, replyT
 			saveDir = "."
 		}
 		queued = b.enqueueDownloadWithTransfer(targetChatID, replyToID, 0, true, "", transferMode, "", p.NoCache, spec, setup, func(ctx context.Context) error {
-			return mvDownloader(ctx, rec.SourceID, saveDir, b.appleToken, storefront, nil, nil)
+			return mvDownloaderWithRetry(ctx, rec.SourceID, saveDir, b.appleToken, storefront, nil, nil)
 		}, nil)
 	case "album":
 		queued = b.enqueueDownloadWithTransfer(targetChatID, replyToID, 0, false, format, transferMode, rec.SourceID, p.NoCache, spec, setup, func(ctx context.Context) error {

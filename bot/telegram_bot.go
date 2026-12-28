@@ -2176,7 +2176,7 @@ func (b *TelegramBot) enqueueMvDownload(chatID int64, storefront string, mvID st
 		},
 	}
 	b.enqueueDownloadWithTransfer(chatID, replyToID, statusMessageID, true, "", transferMode, "", noCache, spec, nil, func(ctx context.Context) error {
-		return mvDownloader(ctx, mvID, saveDir, b.appleToken, storefront, nil, nil)
+		return mvDownloaderWithRetry(ctx, mvID, saveDir, b.appleToken, storefront, nil, nil)
 	}, nil)
 }
 

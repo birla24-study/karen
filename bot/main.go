@@ -508,13 +508,15 @@ func isRetryableWidevineErr(err error) bool {
 
 // resampleToRedBook converts a flat ALAC .m4a file in-place to 16-bit / 44.1 kHz
 // using ffmpeg's built-in swresample with triangular dither.
-func resampleToRedBook(ctx context.Context, trackPath string, progress apputils.ProgressFunc) error {
+func resampleToRedBook(ctx context.Context, trackPath string, expectedDurSec float64, progress apputils.ProgressFunc) error {
 	if progress != nil {
 		progress("Resampling 16/44.1", 0, 0)
 	}
 	outPath := trackPath + ".rb.m4a"
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-y",
+		"-nostdin",
+		"-loglevel", "warning",
 		"-i", trackPath,
 		"-map", "0:a",
 		"-c:a", "alac",
@@ -525,7 +527,11 @@ func resampleToRedBook(ctx context.Context, trackPath string, progress apputils.
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		_ = os.Remove(outPath)
-		return fmt.Errorf("ffmpeg redbook resample failed: %w: %s", err, string(out))
+		return fmt.Errorf("ffmpeg redbook resample failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if err := verifyAudioFile(ctx, outPath, expectedDurSec); err != nil {
+		_ = os.Remove(outPath)
+		return fmt.Errorf("redbook resample verification failed: %w", err)
 	}
 	if err := os.Rename(outPath, trackPath); err != nil {
 		_ = os.Remove(outPath)
@@ -1247,7 +1253,7 @@ func handleSearch(searchType string, queryParts []string, token string, rs *RipS
 	return selection.URL, nil
 }
 
-func convertIfNeeded(cfg *structs.ConfigSet, track *task.Track, lrc string, progress apputils.ProgressFunc) {
+func convertIfNeeded(ctx context.Context, cfg *structs.ConfigSet, track *task.Track, lrc string, progress apputils.ProgressFunc) error {
 	coverPath := ""
 	if cfg != nil && cfg.EmbedCover && strings.EqualFold(cfg.ConvertFormat, "flac") {
 		if track.CoverPath != "" {
@@ -1259,7 +1265,7 @@ func convertIfNeeded(cfg *structs.ConfigSet, track *task.Track, lrc string, prog
 			coverPath = findCoverFile(track.SaveDir)
 		}
 	}
-	apputils.ConvertIfNeeded(track, lrc, cfg, coverPath, progress)
+	return apputils.ConvertIfNeededWithContext(ctx, track, lrc, cfg, coverPath, progress)
 }
 
 // lrcLineTimestampRe matches a line-level LRC timestamp tag like "[00:12.34]" or
@@ -1291,14 +1297,33 @@ func isTransientWrapperErr(err error) bool {
 	}
 	s := err.Error()
 	return strings.Contains(s, "no available instance") ||
-		strings.Contains(s, "instance") && strings.Contains(s, "busy") ||
+		(strings.Contains(s, "instance") && strings.Contains(s, "busy")) ||
 		strings.Contains(s, "connection refused") ||
 		strings.Contains(s, "Client.Timeout") ||
 		strings.Contains(s, "context deadline exceeded") ||
 		strings.Contains(s, "upstream error") ||
 		strings.Contains(s, "connection reset by peer") ||
-		strings.Contains(s, "EOF") ||
-		strings.Contains(s, "server closed idle connection")
+		strings.Contains(s, "server closed idle connection") ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		(strings.Contains(s, "wrapper HTTP") && strings.Contains(s, "EOF"))
+}
+
+// isRetryableForWrapperOp scopes DownloadAndDecrypt retries to actual
+// wrapper-manager errors so CDN timeouts or segment errors do not trigger 5x
+// full-track re-downloads on top of per-segment and whole-track retries.
+func isRetryableForWrapperOp(op string, err error) bool {
+	if !isTransientWrapperErr(err) {
+		return false
+	}
+	if op != "DownloadAndDecrypt" {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "wrapper HTTP") ||
+		strings.Contains(s, "no available instance") ||
+		(strings.Contains(s, "instance") && strings.Contains(s, "busy")) ||
+		strings.Contains(s, "upstream error")
 }
 
 // withWrapperRetry retries transient calls to the shared HTTP manager. Permanent
@@ -1315,7 +1340,7 @@ func withWrapperRetry(ctx context.Context, op string, fn func(wm *wmclient.Clien
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, wmclient.ErrNoFairPlayKey) || !isTransientWrapperErr(err) {
+		if errors.Is(err, wmclient.ErrNoFairPlayKey) || !isRetryableForWrapperOp(op, err) {
 			return err
 		}
 		if attempt == maxAttempts {
@@ -1717,11 +1742,15 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 						}
 					} else {
 						lrc := fetchLyrics(lrcFilename)
-						convertIfNeeded(&cfg, track, lrc, trackProgress)
+						if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil && ctx.Err() != nil {
+							return true, false, trackCancelled
+						}
 					}
 				} else {
 					lrc := fetchLyrics(lrcFilename)
-					convertIfNeeded(&cfg, track, lrc, trackProgress)
+					if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil && ctx.Err() != nil {
+						return true, false, trackCancelled
+					}
 				}
 			}
 			recordDownloadedTrack(ctx, track)
@@ -1926,7 +1955,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	if err != nil {
 		fmt.Println("Failed to download/decrypt:", err)
 		recordDownloadFailure(ctx, "%s: download/decrypt failed: %v", track.Name, err)
-		if strings.Contains(err.Error(), "Unavailable") {
+		if strings.Contains(err.Error(), "wrapper HTTP") && strings.Contains(err.Error(), "Unavailable") {
 			ctr.Inc(&ctr.Unavailable)
 			return trackUnavailable
 		}
@@ -1961,7 +1990,8 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	if rs.isRedBook() && track.Codec == "ALAC" {
 		if codec, sr, bd := probeAudioSpec(ctx, dlPath); codec == "alac" && (sr != 44100 || bd != 16) {
 			fmt.Printf("Red Book requested; resampling %d-bit/%d Hz ALAC -> 16-bit/44.1 kHz via ffmpeg\n", bd, sr)
-			if err := resampleToRedBook(ctx, dlPath, trackProgress); err != nil {
+			expectedDurSec := float64(track.Resp.Attributes.DurationInMillis) / 1000.0
+			if err := resampleToRedBook(ctx, dlPath, expectedDurSec, trackProgress); err != nil {
 				fmt.Println("Red Book resample failed:", err)
 				recordDownloadFailure(ctx, "%s: %v", track.Name, err)
 				ctr.Inc(&ctr.Error)
@@ -2004,7 +2034,9 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		track.SavePath = trackPath
 	}
 
-	convertIfNeeded(&cfg, track, lrc, trackProgress)
+	if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil && ctx.Err() != nil {
+		return trackCancelled
+	}
 
 	// Clean up per-track cover written above (not the shared album cover).
 	if cfg.EmbedCover && (strings.Contains(track.PreID, "pl.") || strings.Contains(track.PreID, "ra.")) && cfg.DlAlbumcoverForPlaylist {
@@ -3364,7 +3396,7 @@ func main() {
 				mvSaveDir = Config.AlacSaveFolder
 			}
 			storefront, albumId = checkUrlMv(urlRaw)
-			err := mvDownloader(cliCtx, albumId, mvSaveDir, token, storefront, nil, nil)
+			err := mvDownloaderWithRetry(cliCtx, albumId, mvSaveDir, token, storefront, nil, nil)
 			if err != nil {
 				fmt.Println("\u26A0 Failed to dl MV:", err)
 				cliCtr.Error++
@@ -3432,6 +3464,34 @@ func main() {
 	}
 }
 
+func isRetryableMVErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "not found or unavailable") ||
+		strings.Contains(s, "media-user-token may be wrong or expired") ||
+		strings.Contains(s, "no suitable video stream") ||
+		strings.Contains(s, "no suitable audio stream") ||
+		strings.Contains(s, "#ext-x-discontinuity") ||
+		(strings.Contains(s, "exceeds") && strings.Contains(s, "mib")) {
+		return false
+	}
+	return true
+}
+
+func mvDownloaderWithRetry(ctx context.Context, adamID string, saveDir string, token string, storefront string, track *task.Track, progress apputils.ProgressFunc) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err := mvDownloader(ctx, adamID, saveDir, token, storefront, track, progress)
+	if err == nil || ctx.Err() != nil || !isRetryableMVErr(err) {
+		return err
+	}
+	fmt.Printf("MV download failed (%v); retrying once.\n", err)
+	return mvDownloader(ctx, adamID, saveDir, token, storefront, track, progress)
+}
+
 func mvDownloader(ctx context.Context, adamID string, saveDir string, token string, storefront string, track *task.Track, progress apputils.ProgressFunc) error {
 	cfg := ripStateFrom(ctx).ripConfig()
 	MVInfo, err := ampapi.GetMusicVideoResp(storefront, adamID, cfg.Language, token)
@@ -3497,6 +3557,15 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 		exists = false
 	}
 	if exists {
+		if probe, perr := probeMediaStreamsAndDuration(ctx, mvOutPath); perr != nil || !probe.HasVideo || !probe.HasAudio {
+			if !isInUse(mvOutPath) {
+				fmt.Println("Cached MV is missing required streams or unreadable; re-ripping fresh.")
+				_ = os.Remove(mvOutPath)
+				exists = false
+			}
+		}
+	}
+	if exists {
 		fmt.Println("MV already cached locally — skipping download, will upload.")
 		if progress != nil {
 			progress("Cached, preparing upload", 0, 0)
@@ -3508,7 +3577,10 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	// Music videos are Widevine-encrypted (PSSH keys), not FairPlay (skd://).
 	// wrapper-manager only decrypts FairPlay, so MV uses the bundled Widevine CDM
 	// (runv3) + mp4decrypt path instead of the Temari audio path.
-	mvm3u8url, _, _, _ := runv3.GetWebplayback(adamID, token, mediaUserToken(), true)
+	mvm3u8url, _, _, wvpErr := runv3.GetWebplaybackWithContext(ctx, adamID, token, mediaUserToken(), true)
+	if wvpErr != nil {
+		return fmt.Errorf("MV webplayback failed: %w (check media-user-token / ./do-token.sh if unauthorized)", wvpErr)
+	}
 	if mvm3u8url == "" {
 		return errors.New("media-user-token may be wrong or expired (refresh it with ./do-token.sh on the VPS)")
 	}
@@ -3518,22 +3590,22 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	if err != nil {
 		return fmt.Errorf("extract video manifest: %w", err)
 	}
-	videokeyAndUrls, err := runv3.Run(ctx, adamID, videom3u8url, token, mediaUserToken(), true, "", nil)
+	videoPlan, err := runv3.RunMV(ctx, adamID, videom3u8url, token, mediaUserToken(), "", nil)
 	if err != nil {
 		return fmt.Errorf("video key retrieval failed: %w", err)
 	}
-	if err := runv3.ExtMvData(ctx, videokeyAndUrls, vidPath, runv3.ProgressFunc(progress)); err != nil {
+	if err := runv3.ExtMvPlan(ctx, videoPlan, vidPath, runv3.ProgressFunc(progress)); err != nil {
 		return fmt.Errorf("video track download failed: %w", err)
 	}
-	audiom3u8url, err := extractMvAudio(mvm3u8url, cfg.MVAudioType)
+	audiom3u8url, err := extractMvAudio(ctx, mvm3u8url, cfg.MVAudioType)
 	if err != nil {
 		return fmt.Errorf("extract audio manifest: %w", err)
 	}
-	audiokeyAndUrls, err := runv3.Run(ctx, adamID, audiom3u8url, token, mediaUserToken(), true, "", nil)
+	audioPlan, err := runv3.RunMV(ctx, adamID, audiom3u8url, token, mediaUserToken(), "", nil)
 	if err != nil {
 		return fmt.Errorf("audio key retrieval failed: %w", err)
 	}
-	if err := runv3.ExtMvData(ctx, audiokeyAndUrls, audPath, runv3.ProgressFunc(progress)); err != nil {
+	if err := runv3.ExtMvPlan(ctx, audioPlan, audPath, runv3.ProgressFunc(progress)); err != nil {
 		return fmt.Errorf("audio track download failed: %w", err)
 	}
 
@@ -3642,13 +3714,16 @@ func joinMP4BoxTags(tags []string) string {
 	return strings.Join(escaped, ":")
 }
 
-func extractMvAudio(c, mvAudioType string) (string, error) {
+func extractMvAudio(ctx context.Context, c, mvAudioType string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	MediaUrl, err := url.Parse(c)
 	if err != nil {
 		return "", err
 	}
 
-	resp, err := httpGetWithTimeout(context.Background(), c)
+	resp, err := httpGetWithTimeout(ctx, c)
 	if err != nil {
 		return "", err
 	}

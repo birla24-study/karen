@@ -16,11 +16,13 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 
 	"github.com/itouakirai/mp4ff/mp4"
 
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -236,24 +238,182 @@ func parseRetryAfter(header string) time.Duration {
 	return 0
 }
 
-func extractKidBase64(b string, mvmode bool) (string, string, string, error) {
-	return extractKidBase64WithContext(context.Background(), b, mvmode)
+// MVSegment describes one media or init segment in a Widevine MV download plan.
+type MVSegment struct {
+	URL    string
+	Offset int64
+	Limit  int64
 }
 
-func extractKidBase64WithContext(ctx context.Context, b string, mvmode bool) (string, string, string, error) {
+// MVDownloadPlan holds the decryption key and resolved segments for mp4decrypt.
+type MVDownloadPlan struct {
+	Key      string
+	Segments []MVSegment
+}
+
+func resolveRefURL(base *url.URL, raw string) (string, error) {
+	ref, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", err
+	}
+	if base == nil {
+		return ref.String(), nil
+	}
+	return base.ResolveReference(ref).String(), nil
+}
+
+func resolveMVSegmentByteRanges(mediaBytes []byte, mediaParsed *url.URL, segments []*m3u8.MediaSegment) {
+	prevEnd := make(map[string]int64)
+	var pendingRange, hasExplicitOffset bool
+	var pendingLimit, pendingOffset int64
+	segIdx := 0
+
+	for _, rawLine := range strings.Split(string(mediaBytes), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#EXT-X-BYTERANGE:") {
+			params := strings.SplitN(line[len("#EXT-X-BYTERANGE:"):], "@", 2)
+			limit, err := strconv.ParseInt(strings.TrimSpace(params[0]), 10, 64)
+			if err != nil || limit <= 0 {
+				pendingRange = false
+				hasExplicitOffset = false
+				continue
+			}
+			pendingRange = true
+			pendingLimit = limit
+			hasExplicitOffset = false
+			pendingOffset = 0
+			if len(params) > 1 {
+				if off, offErr := strconv.ParseInt(strings.TrimSpace(params[1]), 10, 64); offErr == nil && off >= 0 {
+					pendingOffset = off
+					hasExplicitOffset = true
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if segIdx >= len(segments) {
+			break
+		}
+		seg := segments[segIdx]
+		segIdx++
+		if pendingRange && seg != nil {
+			resolvedURI := line
+			if u, err := resolveRefURL(mediaParsed, line); err == nil {
+				resolvedURI = u
+			}
+			seg.Limit = pendingLimit
+			if hasExplicitOffset {
+				seg.Offset = pendingOffset
+			} else {
+				seg.Offset = prevEnd[resolvedURI]
+			}
+			prevEnd[resolvedURI] = seg.Offset + seg.Limit
+		}
+		pendingRange = false
+		hasExplicitOffset = false
+	}
+}
+
+func resolveMVPlaylistPlan(mediaBytes []byte, mediaParsed *url.URL, mvmode bool) (kidBase64, uriPrefix string, segments []MVSegment, err error) {
+	for _, rawLine := range strings.Split(string(mediaBytes), "\n") {
+		if strings.TrimSpace(rawLine) == "#EXT-X-DISCONTINUITY" {
+			return "", "", nil, errors.New("playlist contains #EXT-X-DISCONTINUITY; refusing to stitch across discontinuity")
+		}
+	}
+	from, listType, err := m3u8.DecodeFrom(bytes.NewReader(mediaBytes), true)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if listType != m3u8.MEDIA {
+		return "", "", nil, errors.New("not a media playlist")
+	}
+	mediaPlaylist := from.(*m3u8.MediaPlaylist)
+	if mediaPlaylist.Key == nil || strings.TrimSpace(mediaPlaylist.Key.URI) == "" {
+		return "", "", nil, errors.New("no key information found in media playlist")
+	}
+	split := strings.Split(mediaPlaylist.Key.URI, ",")
+	uriPrefix = split[0]
+	if len(split) > 1 {
+		kidBase64 = split[1]
+	}
+	if kidBase64 == "" {
+		return "", "", nil, errors.New("missing KID in media playlist key URI")
+	}
+	if mediaPlaylist.Map == nil || strings.TrimSpace(mediaPlaylist.Map.URI) == "" {
+		return "", "", nil, errors.New("missing init map in media playlist")
+	}
+	initURL, err := resolveRefURL(mediaParsed, mediaPlaylist.Map.URI)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("parse init URI: %w", err)
+	}
+	initSeg := MVSegment{
+		URL:    initURL,
+		Offset: mediaPlaylist.Map.Offset,
+		Limit:  mediaPlaylist.Map.Limit,
+	}
+	active := make([]*m3u8.MediaSegment, 0, len(mediaPlaylist.Segments))
+	for _, seg := range mediaPlaylist.Segments {
+		if seg != nil {
+			active = append(active, seg)
+		}
+	}
+	if len(active) == 0 {
+		return "", "", nil, errors.New("media playlist contains no segments")
+	}
+	resolveMVSegmentByteRanges(mediaBytes, mediaParsed, active)
+
+	// Guard against mid-stream EXT-X-MAP changes.
+	for i, seg := range active {
+		if seg.Map == nil || strings.TrimSpace(seg.Map.URI) == "" {
+			continue
+		}
+		segMapURL, mErr := resolveRefURL(mediaParsed, seg.Map.URI)
+		if mErr != nil {
+			return "", "", nil, fmt.Errorf("parse segment %d init URI: %w", i, mErr)
+		}
+		if segMapURL != initSeg.URL || seg.Map.Offset != initSeg.Offset || seg.Map.Limit != initSeg.Limit {
+			return "", "", nil, fmt.Errorf("segment %d changes EXT-X-MAP mid-stream", i)
+		}
+	}
+
+	segments = append(segments, initSeg)
+	if mvmode {
+		for i, seg := range active {
+			if strings.TrimSpace(seg.URI) == "" {
+				return "", "", nil, fmt.Errorf("segment %d has empty URI", i)
+			}
+			segURL, uErr := resolveRefURL(mediaParsed, seg.URI)
+			if uErr != nil {
+				return "", "", nil, fmt.Errorf("parse segment %d URI: %w", i, uErr)
+			}
+			segments = append(segments, MVSegment{
+				URL:    segURL,
+				Offset: seg.Offset,
+				Limit:  seg.Limit,
+			})
+		}
+	}
+	return kidBase64, uriPrefix, segments, nil
+}
+
+func fetchWidevinePlaylist(ctx context.Context, rawURL string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	const maxAttempts = 3
-	var body []byte
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			return "", "", "", ctx.Err()
+			return nil, ctx.Err()
 		}
-		req, err := http.NewRequestWithContext(ctx, "GET", b, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 		if err != nil {
-			return "", "", "", err
+			return nil, err
 		}
 		resp, err := runv3HTTP.Do(req)
 		var retryAfter time.Duration
@@ -265,19 +425,17 @@ func extractKidBase64WithContext(ctx context.Context, b string, mvmode bool) (st
 			if resp.StatusCode != http.StatusOK {
 				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
-					return "", "", "", lastErr
+					return nil, lastErr
 				}
 				retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 			} else if readErr != nil {
 				lastErr = readErr
 			} else if int64(len(data)) > maxWidevinePlaylistBytes {
-				return "", "", "", fmt.Errorf("playlist exceeds %d MiB limit", maxWidevinePlaylistBytes>>20)
+				return nil, fmt.Errorf("playlist exceeds %d MiB limit", maxWidevinePlaylistBytes>>20)
 			} else if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
 				lastErr = fmt.Errorf("incomplete download: got %d of %d bytes", len(data), resp.ContentLength)
 			} else {
-				body = data
-				lastErr = nil
-				break
+				return data, nil
 			}
 		}
 		if attempt < maxAttempts {
@@ -287,61 +445,51 @@ func extractKidBase64WithContext(ctx context.Context, b string, mvmode bool) (st
 			}
 			select {
 			case <-ctx.Done():
-				return "", "", "", ctx.Err()
+				return nil, ctx.Err()
 			case <-time.After(backoff):
 			}
 		}
 	}
-	if lastErr != nil {
-		return "", "", "", lastErr
+	return nil, lastErr
+}
+
+func extractMVPlanWithContext(ctx context.Context, playlistURL string) (kidBase64, uriPrefix string, segments []MVSegment, err error) {
+	body, err := fetchWidevinePlaylist(ctx, playlistURL)
+	if err != nil {
+		return "", "", nil, err
 	}
-	masterString := string(body)
-	from, listType, err := m3u8.DecodeFrom(strings.NewReader(masterString), true)
+	mediaParsed, err := url.Parse(playlistURL)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("parse media playlist URL: %w", err)
+	}
+	return resolveMVPlaylistPlan(body, mediaParsed, true)
+}
+
+func extractKidBase64(b string, mvmode bool) (string, string, string, error) {
+	return extractKidBase64WithContext(context.Background(), b, mvmode)
+}
+
+func extractKidBase64WithContext(ctx context.Context, b string, mvmode bool) (string, string, string, error) {
+	body, err := fetchWidevinePlaylist(ctx, b)
 	if err != nil {
 		return "", "", "", err
 	}
-	var kidbase64 string
-	var uriPrefix string
-	var urlBuilder strings.Builder
-	if listType == m3u8.MEDIA {
-		mediaPlaylist := from.(*m3u8.MediaPlaylist)
-		if mediaPlaylist.Key != nil {
-			split := strings.Split(mediaPlaylist.Key.URI, ",")
-			uriPrefix = split[0]
-			if len(split) > 1 {
-				kidbase64 = split[1]
-			}
-			lastSlashIndex := strings.LastIndex(b, "/")
-			if lastSlashIndex < 0 {
-				return "", "", "", fmt.Errorf("invalid media playlist URL %q", b)
-			}
-			if mediaPlaylist.Map == nil {
-				return "", "", "", fmt.Errorf("missing init map in media playlist")
-			}
-			urlBuilder.WriteString(b[:lastSlashIndex])
-			urlBuilder.WriteString("/")
-			urlBuilder.WriteString(mediaPlaylist.Map.URI)
-			//fileurl = b[:lastSlashIndex] + "/" + mediaPlaylist.Map.URI
-			//fmt.Println("Extracted URI:", mediaPlaylist.Map.URI)
-			if mvmode {
-				for _, segment := range mediaPlaylist.Segments {
-					if segment != nil {
-						//fmt.Println("Extracted URI:", segment.URI)
-						urlBuilder.WriteString(";")
-						urlBuilder.WriteString(b[:lastSlashIndex])
-						urlBuilder.WriteString("/")
-						urlBuilder.WriteString(segment.URI)
-						//fileurl = fileurl + ";" + b[:lastSlashIndex] + "/" + segment.URI
-					}
-				}
-			}
-		} else {
-			fmt.Println("No key information found")
-		}
-	} else {
-		fmt.Println("Not a media playlist")
+	mediaParsed, err := url.Parse(b)
+	if err != nil {
+		return "", "", "", fmt.Errorf("parse media playlist URL: %w", err)
 	}
-	return kidbase64, urlBuilder.String(), uriPrefix, nil
+	kidBase64, uriPrefix, segments, err := resolveMVPlaylistPlan(body, mediaParsed, mvmode)
+	if err != nil {
+		return "", "", "", err
+	}
+	var urlBuilder strings.Builder
+	for i, seg := range segments {
+		if i > 0 {
+			urlBuilder.WriteString(";")
+		}
+		urlBuilder.WriteString(seg.URL)
+	}
+	return kidBase64, urlBuilder.String(), uriPrefix, nil
 }
 func extsong(ctx context.Context, b string, progress ProgressFunc) (bytes.Buffer, error) {
 	if ctx == nil {
@@ -526,6 +674,50 @@ func Run(ctx context.Context, adamId string, trackpath string, authtoken string,
 	return "", nil
 }
 
+// RunMV fetches Widevine license keys and resolved segment descriptors (including
+// optional byte ranges) without packing URLs into a delimiter-separated string.
+func RunMV(ctx context.Context, adamId string, playlistURL string, authtoken string, mutoken string, serverUrl string, progress ProgressFunc) (*MVDownloadPlan, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	kidBase64, uriPrefix, segments, err := extractMVPlanWithContext(ctx, playlistURL)
+	if err != nil {
+		return nil, err
+	}
+	ctx = context.WithValue(ctx, ctxKeyPSSH, kidBase64)
+	ctx = context.WithValue(ctx, ctxKeyAdamID, adamId)
+	ctx = context.WithValue(ctx, ctxKeyURIPrefix, uriPrefix)
+	pssh, err := getPSSH("", kidBase64)
+	if err != nil {
+		return nil, err
+	}
+	headers := map[string]string{
+		"authorization":            "Bearer " + authtoken,
+		"x-apple-music-user-token": mutoken,
+	}
+	client := resty.New()
+	client.SetTimeout(90 * time.Second)
+	client.SetHeaders(headers)
+	k := key.Key{
+		ReqCli:        client,
+		BeforeRequest: BeforeRequest,
+		AfterRequest:  AfterRequest,
+	}
+	k.CdmInit()
+	licenseURL := serverUrl
+	if licenseURL == "" {
+		licenseURL = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"
+	}
+	keystr, _, err := k.GetKey(ctx, licenseURL, pssh, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &MVDownloadPlan{
+		Key:      "1:" + keystr,
+		Segments: segments,
+	}, nil
+}
+
 // Segment 结构体用于在 Channel 中传递分段数据
 type Segment struct {
 	Index int
@@ -534,12 +726,67 @@ type Segment struct {
 
 const maxMVSegmentBytes int64 = 128 << 20
 
-func downloadSegment(ctx context.Context, url string, index int, wg *sync.WaitGroup, segmentsChan chan<- Segment, client *http.Client, limiter chan struct{}, failed *int32) {
+func validateMVContentRange(header string, offset, limit int64) error {
+	if offset < 0 || limit <= 0 || offset > math.MaxInt64-limit {
+		return fmt.Errorf("invalid requested range offset=%d limit=%d", offset, limit)
+	}
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return errors.New("missing Content-Range header on HTTP 206 response")
+	}
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "bytes") {
+		return fmt.Errorf("unexpected Content-Range header %q", header)
+	}
+	rangeAndTotal := strings.SplitN(parts[1], "/", 2)
+	if len(rangeAndTotal) != 2 {
+		return fmt.Errorf("malformed Content-Range header %q", header)
+	}
+	bounds := strings.SplitN(rangeAndTotal[0], "-", 2)
+	if len(bounds) != 2 {
+		return fmt.Errorf("malformed Content-Range bounds %q", header)
+	}
+	start, err := strconv.ParseInt(bounds[0], 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid Content-Range start in %q: %w", header, err)
+	}
+	end, err := strconv.ParseInt(bounds[1], 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid Content-Range end in %q: %w", header, err)
+	}
+	wantEnd := offset + limit - 1
+	if start != offset || end != wantEnd {
+		return fmt.Errorf("Content-Range mismatch: got bytes %d-%d, want %d-%d", start, end, offset, wantEnd)
+	}
+	if rangeAndTotal[1] != "*" {
+		total, err := strconv.ParseInt(rangeAndTotal[1], 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid Content-Range total in %q: %w", header, err)
+		}
+		if total <= end {
+			return fmt.Errorf("Content-Range total %d <= end %d in %q", total, end, header)
+		}
+	}
+	return nil
+}
+
+func downloadSegment(ctx context.Context, seg MVSegment, index int, wg *sync.WaitGroup, segmentsChan chan<- Segment, client *http.Client, limiter chan struct{}, failed *int32) {
 	// 函数退出时，从 limiter 中接收一个值，释放一个并发槽位
 	defer func() {
 		<-limiter
 		wg.Done()
 	}()
+
+	useRange := seg.Limit > 0
+	if useRange && (seg.Offset < 0 || seg.Offset > math.MaxInt64-seg.Limit) {
+		fmt.Printf("错误(分段 %d): 无效字节范围 [%d, +%d)\n", index, seg.Offset, seg.Limit)
+		atomic.AddInt32(failed, 1)
+		return
+	}
+	maxBodyBytes := maxMVSegmentBytes
+	if useRange {
+		maxBodyBytes = 256 << 20
+	}
 
 	const maxAttempts = 3
 	var lastErr error
@@ -548,49 +795,77 @@ func downloadSegment(ctx context.Context, url string, index int, wg *sync.WaitGr
 			atomic.AddInt32(failed, 1)
 			return
 		}
-		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", seg.URL, nil)
 		if err != nil {
 			fmt.Printf("错误(分段 %d): 创建请求失败: %v\n", index, err)
 			atomic.AddInt32(failed, 1)
 			return
+		}
+		if useRange {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.Offset, seg.Offset+seg.Limit-1))
 		}
 		resp, err := client.Do(req)
 		var retryAfter time.Duration
 		if err != nil {
 			lastErr = err
 		} else {
-			data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxMVSegmentBytes+1))
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
+			if readErr != nil {
+				lastErr = readErr
+			} else if int64(len(data)) > maxBodyBytes {
+				fmt.Printf("错误(分段 %d): 分段大小超过 %d MiB 上限\n", index, maxBodyBytes>>20)
+				atomic.AddInt32(failed, 1)
+				return
+			} else if resp.StatusCode == http.StatusOK || (useRange && resp.StatusCode == http.StatusPartialContent) {
+				if useRange {
+					if resp.StatusCode == http.StatusOK {
+						if seg.Offset+seg.Limit > int64(len(data)) {
+							fmt.Printf("错误(分段 %d): 字节范围越界\n", index)
+							atomic.AddInt32(failed, 1)
+							return
+						}
+						if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+							lastErr = fmt.Errorf("incomplete segment: got %d of %d bytes", len(data), resp.ContentLength)
+						} else {
+							data = data[seg.Offset : seg.Offset+seg.Limit]
+							select {
+							case segmentsChan <- Segment{Index: index, Data: data}:
+							case <-ctx.Done():
+								atomic.AddInt32(failed, 1)
+							}
+							return
+						}
+					} else if crErr := validateMVContentRange(resp.Header.Get("Content-Range"), seg.Offset, seg.Limit); crErr != nil {
+						lastErr = crErr
+					} else if int64(len(data)) != seg.Limit {
+						lastErr = fmt.Errorf("short range segment: got %d of %d bytes", len(data), seg.Limit)
+					} else {
+						select {
+						case segmentsChan <- Segment{Index: index, Data: data}:
+						case <-ctx.Done():
+							atomic.AddInt32(failed, 1)
+						}
+						return
+					}
+				} else if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+					lastErr = fmt.Errorf("incomplete segment: got %d of %d bytes", len(data), resp.ContentLength)
+				} else {
+					select {
+					case segmentsChan <- Segment{Index: index, Data: data}:
+					case <-ctx.Done():
+						atomic.AddInt32(failed, 1)
+					}
+					return
+				}
+			} else {
 				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 					fmt.Printf("错误(分段 %d): 服务器返回状态码 %d\n", index, resp.StatusCode)
 					atomic.AddInt32(failed, 1)
 					return
 				}
-				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-					if secs, convErr := strconv.Atoi(ra); convErr == nil && secs > 0 {
-						retryAfter = time.Duration(secs) * time.Second
-						if retryAfter > 30*time.Second {
-							retryAfter = 30 * time.Second
-						}
-					}
-				}
-			} else if readErr != nil {
-				lastErr = readErr
-			} else if int64(len(data)) > maxMVSegmentBytes {
-				fmt.Printf("错误(分段 %d): 分段大小超过 %d MiB 上限\n", index, maxMVSegmentBytes>>20)
-				atomic.AddInt32(failed, 1)
-				return
-			} else if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
-				lastErr = fmt.Errorf("incomplete segment: got %d of %d bytes", len(data), resp.ContentLength)
-			} else {
-				select {
-				case segmentsChan <- Segment{Index: index, Data: data}:
-				case <-ctx.Done():
-					atomic.AddInt32(failed, 1)
-				}
-				return
+				retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 			}
 		}
 		if attempt < maxAttempts {
@@ -674,10 +949,28 @@ func fileWriter(wg *sync.WaitGroup, segmentsChan <-chan Segment, outputFile io.W
 }
 
 func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress ProgressFunc) error {
-	segments := strings.Split(keyAndUrls, ";")
-	key := segments[0]
-	//fmt.Println(key)
-	urls := segments[1:]
+	parts := strings.Split(keyAndUrls, ";")
+	if len(parts) < 2 {
+		return errors.New("music video download plan has no segments")
+	}
+	segs := make([]MVSegment, 0, len(parts)-1)
+	for _, u := range parts[1:] {
+		if strings.TrimSpace(u) != "" {
+			segs = append(segs, MVSegment{URL: u})
+		}
+	}
+	return ExtMvPlan(ctx, &MVDownloadPlan{Key: parts[0], Segments: segs}, savePath, progress)
+}
+
+func ExtMvPlan(ctx context.Context, plan *MVDownloadPlan, savePath string, progress ProgressFunc) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if plan == nil || strings.TrimSpace(plan.Key) == "" || len(plan.Segments) == 0 {
+		return errors.New("music video download plan is empty or missing key")
+	}
+	key := plan.Key
+	segs := plan.Segments
 	tempFile, err := os.CreateTemp("", "enc_mv_data-*.mp4")
 	if err != nil {
 		fmt.Printf("创建文件失败：%v\n", err)
@@ -690,14 +983,9 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 	var failed int32
 	const maxConcurrency = 10
 	segmentsChan := make(chan Segment, maxConcurrency*2)
-	// --- 新增代码: 创建带缓冲的 Channel 作为信号量 ---
 	limiter := make(chan struct{}, maxConcurrency)
 	client := runv3SegHTTP
 
-	// 初始化进度条。When the bot supplies a progress callback, feed byte counts to
-	// the status board (total is unknown for the concatenated HLS segments, so it
-	// stays 0 — the board still renders bytes-downloaded and speed). Otherwise fall
-	// back to the stdout progressbar.
 	var barWriter io.Writer
 	if progress != nil {
 		pw := &progressWriter{cb: progress, phase: "Downloading", total: 0}
@@ -707,18 +995,16 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 		barWriter = io.MultiWriter(tempFile, bar)
 	}
 
-	// 启动写入 Goroutine
 	downloadCtx, cancelDownloads := context.WithCancel(ctx)
 	defer cancelDownloads()
 	var writtenSegments int
 	var writeErr error
 	writerWg.Add(1)
 	go func() {
-		writtenSegments, writeErr = fileWriter(&writerWg, segmentsChan, barWriter, len(urls), cancelDownloads)
+		writtenSegments, writeErr = fileWriter(&writerWg, segmentsChan, barWriter, len(segs), cancelDownloads)
 	}()
 
-	// 启动下载 Goroutines
-	for i, url := range urls {
+	for i, seg := range segs {
 		select {
 		case limiter <- struct{}{}:
 		case <-downloadCtx.Done():
@@ -729,34 +1015,26 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 		}
 
 		downloadWg.Add(1)
-		// 将 limiter 传递给下载函数
-		go downloadSegment(downloadCtx, url, i, &downloadWg, segmentsChan, client, limiter, &failed)
+		go downloadSegment(downloadCtx, seg, i, &downloadWg, segmentsChan, client, limiter, &failed)
 	}
 
-	// 等待所有下载任务完成
 	downloadWg.Wait()
-	// 下载完成后，关闭 Channel。写入 Goroutine 会在处理完 Channel 中所有数据后退出。
 	close(segmentsChan)
-
-	// 等待写入 Goroutine 完成所有写入和缓冲处理
 	writerWg.Wait()
 
-	// Report cancellation as cancellation; otherwise fail loudly on any download,
-	// write, duplicate, or missing-segment error instead of muxing a corrupt video.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if n := atomic.LoadInt32(&failed); n > 0 {
-		return fmt.Errorf("music video download incomplete: %d of %d segment(s) failed", n, len(urls))
+		return fmt.Errorf("music video download incomplete: %d of %d segment(s) failed", n, len(segs))
 	}
 	if writeErr != nil {
 		return writeErr
 	}
-	if writtenSegments != len(urls) {
-		return fmt.Errorf("music video download incomplete: wrote %d of %d segment(s)", writtenSegments, len(urls))
+	if writtenSegments != len(segs) {
+		return fmt.Errorf("music video download incomplete: wrote %d of %d segment(s)", writtenSegments, len(segs))
 	}
 
-	// 显式关闭文件（defer会再次调用，但重复关闭是安全的）
 	if err := tempFile.Close(); err != nil {
 		fmt.Printf("关闭临时文件失败: %v\n", err)
 		return err
@@ -766,19 +1044,35 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 	if progress != nil {
 		progress("Decrypting", 0, 0)
 	}
-	cmd1 := exec.CommandContext(ctx, "mp4decrypt", "--key", key, tempFile.Name(), filepath.Base(savePath))
-	cmd1.Dir = filepath.Dir(savePath) //设置mp4decrypt的工作目录以解决中文路径错误
+	outDir := filepath.Dir(savePath)
+	decTmp, err := os.CreateTemp(outDir, ".mvdec-*.mp4")
+	if err != nil {
+		return fmt.Errorf("create temp decrypt output: %w", err)
+	}
+	decTmpPath := decTmp.Name()
+	_ = decTmp.Close()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(decTmpPath)
+		}
+	}()
+
+	cmd1 := exec.CommandContext(ctx, "mp4decrypt", "--key", key, tempFile.Name(), filepath.Base(decTmpPath))
+	cmd1.Dir = outDir //设置mp4decrypt的工作目录以解决中文路径错误
 	outlog, err := cmd1.CombinedOutput()
 	if err != nil {
-		_ = os.Remove(savePath)
 		fmt.Printf("Decrypt failed: %v\n", err)
 		fmt.Printf("Output:\n%s\n", outlog)
 		return err
 	}
-	if info, statErr := os.Stat(savePath); statErr != nil || info.Size() == 0 {
-		_ = os.Remove(savePath)
+	if info, statErr := os.Stat(decTmpPath); statErr != nil || info.Size() == 0 {
 		return fmt.Errorf("mp4decrypt produced empty or missing output for %s", filepath.Base(savePath))
 	}
+	if err := os.Rename(decTmpPath, savePath); err != nil {
+		return fmt.Errorf("commit decrypted MV output: %w", err)
+	}
+	committed = true
 	fmt.Println("Decrypted.")
 	if progress != nil {
 		progress("Decrypting", 1, 1)
@@ -797,8 +1091,11 @@ func DecryptMP4(r io.Reader, key []byte, w io.Writer) error {
 		return errors.New("file is not fragmented")
 	}
 	// Handle init segment
-	if inMp4.Init == nil {
-		return errors.New("no init part of file")
+	if inMp4.Init == nil || inMp4.Init.Moov == nil || len(inMp4.Init.Moov.Traks) == 0 {
+		return errors.New("no valid init/moov tracks in file")
+	}
+	if len(inMp4.Segments) == 0 {
+		return errors.New("file contains no media segments")
 	}
 	decryptInfo, err := mp4.DecryptInit(inMp4.Init)
 	if err != nil {
