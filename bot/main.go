@@ -1237,6 +1237,24 @@ func runTrackAttempt(track *task.Track, token string, ctx context.Context) (outc
 	return ripTrack(track, token, ctx)
 }
 
+// runTrackAttemptWithRetry runs a track once and retries a single time on a
+// retryable failure after removing any incomplete first-attempt output.
+func runTrackAttemptWithRetry(track *task.Track, token string, ctx context.Context) trackOutcome {
+	outcome := runTrackAttempt(track, token, ctx)
+	if outcome != trackRetryableFailure || ctx.Err() != nil {
+		return outcome
+	}
+	rs := ripStateFrom(ctx)
+	fmt.Printf("Track failed (%s); retrying once.\n", track.Name)
+	prepareTrackRetry(track, rs.ripConfig())
+	next := runTrackAttempt(track, token, ctx)
+	if next != trackCancelled {
+		rs.ctr().ReconcileErrorRetry()
+		return next
+	}
+	return outcome
+}
+
 // prepareTrackRetry removes an incomplete first-attempt output so ripTrack cannot
 // mistake a partial fMP4/remux/tag failure for a valid cached track. A completed
 // file held by another concurrent rip is left alone and can be reused safely.
@@ -2159,19 +2177,10 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(idx int) {
-			// Contain any unforeseen panic in a single track so it degrades to one
-			// failed track instead of crashing the whole process (and every other
-			// concurrent rip). Registered first so it runs after the resource defers.
-			defer func() {
-				if r := recover(); r != nil {
-					recordDownloadFailure(ctx, "%s: internal error: %v", station.Tracks[idx].Name, r)
-					ctr.Inc(&ctr.Error)
-				}
-			}()
 			defer wg.Done()
 			defer rs.trackDone()
 			defer func() { <-sem }()
-			ripTrack(&station.Tracks[idx], token, ctx)
+			runTrackAttemptWithRetry(&station.Tracks[idx], token, ctx)
 		}(trackIdx)
 	}
 	wg.Wait()
@@ -2534,7 +2543,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 		} else {
 			for i := range album.Tracks {
 				if urlArg_i == album.Tracks[i].ID {
-					ripTrack(&album.Tracks[i], token, ctx)
+					runTrackAttemptWithRetry(&album.Tracks[i], token, ctx)
 					return nil
 				}
 			}
@@ -2898,19 +2907,10 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(idx int) {
-			// Contain any unforeseen panic in a single track so it degrades to one
-			// failed track instead of crashing the whole process (and every other
-			// concurrent rip). Registered first so it runs after the resource defers.
-			defer func() {
-				if r := recover(); r != nil {
-					recordDownloadFailure(ctx, "%s: internal error: %v", playlist.Tracks[idx].Name, r)
-					ctr.Inc(&ctr.Error)
-				}
-			}()
 			defer wg.Done()
 			defer rs.trackDone()
 			defer func() { <-sem }()
-			ripTrack(&playlist.Tracks[idx], token, ctx)
+			runTrackAttemptWithRetry(&playlist.Tracks[idx], token, ctx)
 		}(trackIdx)
 	}
 	wg.Wait()
@@ -4213,6 +4213,6 @@ func ripAlbumSongFallback(album *task.Album, songID string, token string, storef
 		return err
 	}
 	fmt.Println("Song was not found in album track list, downloading by song metadata.")
-	ripTrack(track, token, ctx)
+	runTrackAttemptWithRetry(track, token, ctx)
 	return nil
 }
