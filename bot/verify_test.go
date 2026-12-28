@@ -103,3 +103,14 @@ func TestIsRetryableMVErr(t *testing.T) {
 		t.Fatal("expected incomplete MV download to retry")
 	}
 }
+
+func TestParseFFmpegProgressDurationSec(t *testing.T) {
+	out := "frame=0\nout_time_us=12500000\nout_time_us=N/A\nout_time_us=184250000\nprogress=end\n"
+	got := parseFFmpegProgressDurationSec(out)
+	if got != 184.25 {
+		t.Fatalf("got %.2f, want 184.25", got)
+	}
+	if got := parseFFmpegProgressDurationSec("out_time_us=N/A\n"); got != 0 {
+		t.Fatalf("expected 0 for N/A, got %.2f", got)
+	}
+}

@@ -483,11 +483,15 @@ func validateFragmentForTrack(frag *mp4.Fragment, trex *mp4.TrexBox, trackID uin
 		useInferred := false
 		if !trun.HasSampleSize() && len(traf.Truns)-ti != 1 && count > 0 {
 			if trun.HasDataOffset() && traf.Truns[ti+1].HasDataOffset() {
-				delta := traf.Truns[ti+1].DataOffset - trun.DataOffset
+				delta := int64(traf.Truns[ti+1].DataOffset) - int64(trun.DataOffset)
 				if delta < 0 {
 					return fmt.Errorf("segment %d (frag %d) track %d trun %d: non-monotonic trun data offsets", segIdx, fragIdx, trackID, ti)
 				}
-				inferredSize = uint32(delta / int32(count))
+				perSample := delta / int64(count)
+				if perSample > math.MaxUint32 {
+					return fmt.Errorf("segment %d (frag %d) track %d trun %d: inferred sample size %d overflows uint32", segIdx, fragIdx, trackID, ti, perSample)
+				}
+				inferredSize = uint32(perSample)
 				useInferred = true
 			}
 		}
@@ -900,6 +904,12 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 				frag.AddChild(box)
 				frags = append(frags, parsedSeg{frag, res.keyURI})
 				frag = mp4.NewFragment()
+			case "ftyp", "moov":
+				return nil, fmt.Errorf("segment %d: unexpected %s box in media segment", res.index, bt)
+			case "styp", "sidx", "free", "skip", "pdin", "uuid", "meta", "udta":
+				// Benign top-level container/metadata boxes allowed in fMP4 segments.
+			default:
+				fmt.Printf("  warning: seg[%d] ignoring unexpected top-level box %q\n", res.index, bt)
 			}
 		}
 		if frag.Moof != nil {

@@ -39,7 +39,9 @@ func Fetch(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	if req.Provider == "netease" {
-		neRes, neErr := fetchNetEase(ctx, req)
+		neRes, neErr := retryTransientLyrics(ctx, func() (*Result, error) {
+			return fetchNetEase(ctx, req)
+		})
 		if neErr == nil && neRes != nil && neRes.LRC != "" {
 			return neRes, nil
 		}
@@ -47,7 +49,9 @@ func Fetch(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	// Default: LRCLIB primary (sentence-by-sentence synced lyrics)
-	res, err := fetchLRCLIB(ctx, req)
+	res, err := retryTransientLyrics(ctx, func() (*Result, error) {
+		return fetchLRCLIB(ctx, req)
+	})
 	if err == nil && res != nil {
 		if res.Instrumental {
 			return res, nil
@@ -58,12 +62,46 @@ func Fetch(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	// Secondary fallback: NetEase Cloud Music
-	neRes, neErr := fetchNetEase(ctx, req)
+	neRes, neErr := retryTransientLyrics(ctx, func() (*Result, error) {
+		return fetchNetEase(ctx, req)
+	})
 	if neErr == nil && neRes != nil && neRes.LRC != "" {
 		return neRes, nil
 	}
 
 	return nil, fmt.Errorf("no lyrics found (lrclib: %v; netease: %v)", err, neErr)
+}
+
+
+func isTransientLyricsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "timeout") ||
+		strings.Contains(s, "connection reset") ||
+		strings.Contains(s, "eof") ||
+		strings.Contains(s, "429") ||
+		strings.Contains(s, "500") ||
+		strings.Contains(s, "502") ||
+		strings.Contains(s, "503") ||
+		strings.Contains(s, "504")
+}
+
+func retryTransientLyrics(ctx context.Context, fn func() (*Result, error)) (*Result, error) {
+	res, err := fn()
+	if err == nil || ctx.Err() != nil || !isTransientLyricsErr(err) {
+		return res, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(300 * time.Millisecond):
+	}
+	return fn()
 }
 
 func Get(storefront, songId, lrcType, language, lrcFormat, token, mediaUserToken string) (string, error) {

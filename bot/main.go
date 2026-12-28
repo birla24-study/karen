@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -374,6 +375,32 @@ func checkMuxedMVProbe(probe mediaProbeResult, expectedDurSec float64) error {
 	return nil
 }
 
+func parseFFmpegProgressDurationSec(progressOut string) float64 {
+	var maxUS int64
+	for _, line := range strings.Split(progressOut, "\n") {
+		line = strings.TrimSpace(line)
+		var raw string
+		if strings.HasPrefix(line, "out_time_us=") {
+			raw = strings.TrimPrefix(line, "out_time_us=")
+		} else if strings.HasPrefix(line, "out_time_ms=") {
+			// ffmpeg historically emits microseconds in out_time_ms too.
+			raw = strings.TrimPrefix(line, "out_time_ms=")
+		} else {
+			continue
+		}
+		if raw == "" || raw == "N/A" {
+			continue
+		}
+		if us, err := strconv.ParseInt(raw, 10, 64); err == nil && us > maxUS {
+			maxUS = us
+		}
+	}
+	if maxUS <= 0 {
+		return 0
+	}
+	return float64(maxUS) / 1e6
+}
+
 // verifyAudioFile validates a remuxed audio file via ffprobe stream/duration
 // checks and a full ffmpeg null decode pass (catching frame corruption that
 // stream-copy remuxing does not detect).
@@ -396,33 +423,51 @@ func verifyAudioFile(ctx context.Context, path string, expectedDurSec float64) e
 	if actualDur == 0 {
 		actualDur = probe.FormatDur
 	}
-	if expectedDurSec > 0 && actualDur > 0 {
-		tol := expectedDurSec * 0.02
-		if tol < 1.5 {
-			tol = 1.5
+	checkDuration := func(dur float64) error {
+		if expectedDurSec > 0 && dur > 0 {
+			tol := expectedDurSec * 0.02
+			if tol < 1.5 {
+				tol = 1.5
+			}
+			if dur < expectedDurSec-tol || dur > expectedDurSec+tol {
+				return fmt.Errorf("remuxed duration %.2fs mismatches expected %.2fs (tol %.2fs)", dur, expectedDurSec, tol)
+			}
 		}
-		if actualDur < expectedDurSec-tol || actualDur > expectedDurSec+tol {
-			return fmt.Errorf("remuxed duration %.2fs mismatches expected %.2fs (tol %.2fs)", actualDur, expectedDurSec, tol)
-		}
+		return nil
+	}
+	if err := checkDuration(actualDur); err != nil {
+		return err
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	decodeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	decOut, err := exec.CommandContext(decodeCtx, "ffmpeg",
+	var stdout, stderr bytes.Buffer
+	decCmd := exec.CommandContext(decodeCtx, "ffmpeg",
 		"-v", "error",
 		"-nostdin",
+		"-progress", "pipe:1",
 		"-i", path,
 		"-map", "0:a:0",
 		"-f", "null",
 		"-",
-	).CombinedOutput()
+	)
+	decCmd.Stdout = &stdout
+	decCmd.Stderr = &stderr
+	err = decCmd.Run()
 	if err != nil {
-		return fmt.Errorf("audio decode verification failed: %w: %s", err, strings.TrimSpace(string(decOut)))
+		return fmt.Errorf("audio decode verification failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	if msg := strings.TrimSpace(string(decOut)); msg != "" {
+	if msg := strings.TrimSpace(stderr.String()); msg != "" {
 		return fmt.Errorf("audio decode verification reported errors: %s", msg)
+	}
+	if actualDur == 0 && expectedDurSec > 0 {
+		if decodedDur := parseFFmpegProgressDurationSec(stdout.String()); decodedDur > 0 {
+			if err := checkDuration(decodedDur); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -1133,23 +1178,39 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 	var lastErr error
 	var lastStatus string
 	for _, targetURL := range candidates {
-		req, err := http.NewRequest("GET", targetURL, nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-		r, err := coverHTTPClient.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if r.StatusCode == http.StatusOK {
-			resp = r
+		const maxAttempts = 2
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			req, err := http.NewRequest("GET", targetURL, nil)
+			if err != nil {
+				lastErr = err
+				break
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+			r, err := coverHTTPClient.Do(req)
+			if err != nil {
+				lastErr = err
+				if attempt < maxAttempts {
+					time.Sleep(300 * time.Millisecond)
+					continue
+				}
+				break
+			}
+			if r.StatusCode == http.StatusOK {
+				resp = r
+				break
+			}
+			lastStatus = r.Status
+			statusCode := r.StatusCode
+			r.Body.Close()
+			if attempt < maxAttempts && (statusCode == http.StatusTooManyRequests || statusCode >= 500) {
+				time.Sleep(300 * time.Millisecond)
+				continue
+			}
 			break
 		}
-		lastStatus = r.Status
-		r.Body.Close()
+		if resp != nil {
+			break
+		}
 	}
 
 	if resp == nil {
@@ -1413,6 +1474,9 @@ func prepareTrackRetry(track *task.Track, cfg structs.ConfigSet) {
 	if !isInUse(trackPath) {
 		_ = os.Remove(trackPath)
 		_ = os.Remove(trackPath + ".remux.m4a")
+		_ = os.Remove(trackPath + ".dl.m4a")
+		_ = os.Remove(trackPath + ".wv.m4a")
+		_ = os.Remove(trackPath + ".rb.m4a")
 	}
 	if cfg.ConvertAfterDownload && cfg.ConvertFormat != "" && !strings.EqualFold(cfg.ConvertFormat, "copy") {
 		convertedPath := strings.TrimSuffix(trackPath, filepath.Ext(trackPath)) + "." + strings.ToLower(cfg.ConvertFormat)
@@ -1481,7 +1545,17 @@ func reconcileRelease(releaseID, releaseName string, tracks []task.Track, select
 	if ctx.Err() != nil {
 		return
 	}
-	completed = 0
+	reportReleaseGaps(releaseID, releaseName, tracks, selected, ctx)
+}
+
+// reportReleaseGaps checks completion in memory and records a single concise
+// release warning if any selected tracks remain missing after retries.
+func reportReleaseGaps(releaseID, releaseName string, tracks []task.Track, selected []int, ctx context.Context) {
+	if len(selected) == 0 || ctx.Err() != nil {
+		return
+	}
+	rs := ripStateFrom(ctx)
+	completed := 0
 	missing := make([]string, 0)
 	for _, taskNum := range selected {
 		if rs.isDone(releaseID, taskNum) {
@@ -1496,7 +1570,7 @@ func reconcileRelease(releaseID, releaseName string, tracks []task.Track, select
 		missing = append(missing, name)
 	}
 	if len(missing) == 0 {
-		fmt.Printf("Release check: %d/%d tracks complete after retry.\n", completed, len(selected))
+		fmt.Printf("Release check: %d/%d tracks complete.\n", completed, len(selected))
 		return
 	}
 
@@ -2340,6 +2414,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			}
 			rs.trackDone()
 		}
+		reportReleaseGaps(station.ID, station.SaveName, station.Tracks, selected, ctx)
 		rs.removeFlushedFiles([]string{covPath})
 		_ = os.Remove(playlistFolderPath)
 		return nil
@@ -2362,6 +2437,7 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 		}(trackIdx)
 	}
 	wg.Wait()
+	reportReleaseGaps(station.ID, station.SaveName, station.Tracks, selected, ctx)
 	return nil
 }
 
@@ -3058,6 +3134,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 			}
 			rs.trackDone()
 		}
+		reportReleaseGaps(playlistId, playlist.SaveName, playlist.Tracks, selected, ctx)
 		rs.removeFlushedFiles([]string{covPath})
 		_ = os.Remove(playlistFolderPath)
 		return nil
@@ -3092,6 +3169,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		}(trackIdx)
 	}
 	wg.Wait()
+	reportReleaseGaps(playlistId, playlist.SaveName, playlist.Tracks, selected, ctx)
 	return nil
 }
 
