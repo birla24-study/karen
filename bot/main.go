@@ -511,6 +511,24 @@ func remuxAndVerifyAudio(ctx context.Context, inputPath, outputPath string, expe
 		return fmt.Errorf("ffmpeg remux warning (%s): %s", marker, strings.TrimSpace(string(out)))
 	}
 	if err := verifyAudioFile(ctx, outputPath, expectedDurSec); err != nil {
+		if isALACSyntaxVerifyErr(err) {
+			repaired, repairErr := repairALACEscapeFramesInPlace(ctx, outputPath)
+			if repairErr == nil && repaired > 0 {
+				if recheckErr := verifyAudioFile(ctx, outputPath, expectedDurSec); recheckErr == nil {
+					fmt.Printf("[remux/repair] Patched %d malformed ALAC escape frame(s) in %s\n", repaired, filepath.Base(outputPath))
+					logEdgeEvent("alac_escape_repaired", map[string]any{
+						"file":             filepath.Base(outputPath),
+						"repaired_packets": repaired,
+						"initial_err":      err,
+					})
+					return nil
+				} else {
+					err = recheckErr
+				}
+			} else if repairErr != nil {
+				fmt.Printf("[remux/repair] ALAC escape repair failed for %s: %v\n", filepath.Base(outputPath), repairErr)
+			}
+		}
 		_ = os.Remove(outputPath)
 		return fmt.Errorf("post-remux verification failed: %w", err)
 	}
