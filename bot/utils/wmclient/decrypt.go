@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -80,13 +82,67 @@ func downloadBytesRange(ctx context.Context, url string, offset, limit int64) ([
 	return downloadBytesWithRetry(ctx, url, limit > 0, offset, limit)
 }
 
+// validateContentRange verifies an HTTP 206 Content-Range header matches the
+// requested byte range [offset, offset+limit).
+func validateContentRange(header string, offset, limit int64) error {
+	if offset < 0 || limit <= 0 || offset > math.MaxInt64-limit {
+		return fmt.Errorf("invalid requested range offset=%d limit=%d", offset, limit)
+	}
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return errors.New("missing Content-Range header on HTTP 206 response")
+	}
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "bytes") {
+		return fmt.Errorf("unexpected Content-Range header %q", header)
+	}
+	rangeAndTotal := strings.SplitN(parts[1], "/", 2)
+	if len(rangeAndTotal) != 2 {
+		return fmt.Errorf("malformed Content-Range header %q", header)
+	}
+	bounds := strings.SplitN(rangeAndTotal[0], "-", 2)
+	if len(bounds) != 2 {
+		return fmt.Errorf("malformed Content-Range bounds %q", header)
+	}
+	start, err := strconv.ParseInt(bounds[0], 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid Content-Range start in %q: %w", header, err)
+	}
+	end, err := strconv.ParseInt(bounds[1], 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid Content-Range end in %q: %w", header, err)
+	}
+	wantEnd := offset + limit - 1
+	if start != offset || end != wantEnd {
+		return fmt.Errorf("Content-Range mismatch: got bytes %d-%d, want %d-%d", start, end, offset, wantEnd)
+	}
+	if rangeAndTotal[1] != "*" {
+		total, err := strconv.ParseInt(rangeAndTotal[1], 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid Content-Range total in %q: %w", header, err)
+		}
+		if total <= end {
+			return fmt.Errorf("Content-Range total %d <= end %d in %q", total, end, header)
+		}
+	}
+	return nil
+}
+
 func downloadBytesWithRetry(ctx context.Context, rawURL string, useRange bool, offset, limit int64) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if useRange && (offset < 0 || limit <= 0 || offset > math.MaxInt64-limit) {
+		return nil, fmt.Errorf("invalid byte range [%d, +%d) for %s", offset, limit, rawURL)
+	}
 	const maxAttempts = 3
 	var lastErr error
-	const maxBodyBytes = 32 << 20
+	maxBodyBytes := int64(32 << 20)
+	if useRange {
+		// Allow larger bodies when a CDN ignores Range and returns HTTP 200 for a
+		// full-track byte-range asset (e.g., Hi-Res ALAC >32 MiB).
+		maxBodyBytes = 256 << 20
+	}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -107,22 +163,29 @@ func downloadBytesWithRetry(ctx context.Context, rawURL string, useRange bool, o
 			_ = resp.Body.Close()
 			if readErr != nil {
 				lastErr = readErr
-			} else if len(body) > maxBodyBytes {
+			} else if int64(len(body)) > maxBodyBytes {
 				return nil, fmt.Errorf("response exceeds %d MiB limit: %s", maxBodyBytes>>20, rawURL)
 			} else if resp.StatusCode == http.StatusOK || (useRange && resp.StatusCode == http.StatusPartialContent) {
 				if useRange {
 					if resp.StatusCode == http.StatusOK {
 						// Server ignored Range and returned the full resource — slice the requested range.
-						if offset < 0 || limit <= 0 || offset+limit > int64(len(body)) {
+						if offset+limit > int64(len(body)) {
 							return nil, fmt.Errorf("range [%d,%d) out of bounds for HTTP 200 body of %d bytes: %s", offset, offset+limit, len(body), rawURL)
 						}
-						return body[offset : offset+limit], nil
-					}
-					if int64(len(body)) != limit {
+						if resp.ContentLength > 0 && int64(len(body)) != resp.ContentLength {
+							lastErr = fmt.Errorf("incomplete HTTP 200 response: got %d bytes, want %d: %s", len(body), resp.ContentLength, rawURL)
+						} else {
+							return body[offset : offset+limit], nil
+						}
+					} else if crErr := validateContentRange(resp.Header.Get("Content-Range"), offset, limit); crErr != nil {
+						lastErr = fmt.Errorf("%w: %s", crErr, rawURL)
+					} else if int64(len(body)) != limit {
 						lastErr = fmt.Errorf("short range response: got %d bytes, want %d: %s", len(body), limit, rawURL)
 					} else {
 						return body, nil
 					}
+				} else if resp.ContentLength > 0 && int64(len(body)) != resp.ContentLength {
+					lastErr = fmt.Errorf("incomplete HTTP 200 response: got %d bytes, want %d: %s", len(body), resp.ContentLength, rawURL)
 				} else {
 					return body, nil
 				}
@@ -250,6 +313,294 @@ func resolveSegmentByteRanges(mediaBytes []byte, mediaParsed *url.URL, segments 
 	}
 }
 
+// checkPlaylistMapAndDiscontinuity rejects mid-stream discontinuities and init
+// segment changes that would otherwise be silently stitched under segment 0's moov.
+func checkPlaylistMapAndDiscontinuity(mediaBytes []byte, mediaParsed *url.URL, segments []*m3u8.MediaSegment) error {
+	for _, rawLine := range strings.Split(string(mediaBytes), "\n") {
+		if strings.TrimSpace(rawLine) == "#EXT-X-DISCONTINUITY" {
+			return errors.New("playlist contains #EXT-X-DISCONTINUITY; refusing to stitch across discontinuity")
+		}
+	}
+	if len(segments) == 0 || segments[0] == nil || segments[0].Map == nil || segments[0].Map.URI == "" {
+		return nil
+	}
+	resolveMapURI := func(raw string) (string, error) {
+		p, err := url.Parse(raw)
+		if err != nil {
+			return "", err
+		}
+		if mediaParsed == nil {
+			return p.String(), nil
+		}
+		return mediaParsed.ResolveReference(p).String(), nil
+	}
+	baseURI, err := resolveMapURI(segments[0].Map.URI)
+	if err != nil {
+		return fmt.Errorf("parse segment 0 init URI: %w", err)
+	}
+	baseOffset := segments[0].Map.Offset
+	baseLimit := segments[0].Map.Limit
+	for i := 1; i < len(segments); i++ {
+		seg := segments[i]
+		if seg == nil || seg.Map == nil || seg.Map.URI == "" {
+			continue
+		}
+		uri, err := resolveMapURI(seg.Map.URI)
+		if err != nil {
+			return fmt.Errorf("parse segment %d init URI: %w", i, err)
+		}
+		if uri != baseURI || seg.Map.Offset != baseOffset || seg.Map.Limit != baseLimit {
+			return fmt.Errorf(
+				"segment %d changes EXT-X-MAP from %s (%d@%d) to %s (%d@%d)",
+				i, baseURI, baseLimit, baseOffset, uri, seg.Map.Limit, seg.Map.Offset,
+			)
+		}
+	}
+	return nil
+}
+
+// parseInitSegment decodes an fMP4 initialization segment until EOF, tolerating
+// benign container boxes (free/skip/styp/sidx/pdin) while requiring exactly one
+// ftyp (or styp) and one moov containing at least one track.
+func parseInitSegment(initData []byte) (*mp4.InitSegment, error) {
+	if len(initData) == 0 {
+		return nil, errors.New("empty init segment")
+	}
+	initReader := bytes.NewReader(initData)
+	initSeg := mp4.NewMP4Init()
+	var offset uint64
+	var sawFtyp, sawMoov bool
+	for {
+		box, err := mp4.DecodeBox(offset, initReader)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode init box at offset %d: %w", offset, err)
+		}
+		boxSize := box.Size()
+		if boxSize == 0 {
+			return nil, fmt.Errorf("init box %q at offset %d has zero size", box.Type(), offset)
+		}
+		bt := box.Type()
+		switch bt {
+		case "ftyp":
+			if sawFtyp {
+				return nil, errors.New("duplicate ftyp box in init segment")
+			}
+			sawFtyp = true
+			initSeg.AddChild(box)
+		case "moov":
+			if sawMoov {
+				return nil, errors.New("duplicate moov box in init segment")
+			}
+			sawMoov = true
+			initSeg.AddChild(box)
+		case "styp":
+			sawFtyp = true
+			// Drop styp in output init segment; ftyp/moov are canonical.
+		case "free", "skip", "sidx", "pdin":
+			// Tolerate benign metadata/padding boxes between/after ftyp and moov.
+		default:
+			return nil, fmt.Errorf("unexpected init box type %q at offset %d", bt, offset)
+		}
+		offset += boxSize
+	}
+	if !sawFtyp {
+		return nil, errors.New("init segment missing ftyp box")
+	}
+	if !sawMoov || initSeg.Moov == nil {
+		return nil, errors.New("init segment missing moov box")
+	}
+	if len(initSeg.Moov.Traks) == 0 {
+		return nil, errors.New("init segment moov has no tracks")
+	}
+	return initSeg, nil
+}
+
+// validateFragmentForTrack checks box invariants and bounds-checks every sample
+// byte range against mdat before calling mp4ff's GetFullSamples (which slices
+// mdat.Data without bounds checks and falls back to the first traf if trex==nil).
+func validateFragmentForTrack(frag *mp4.Fragment, trex *mp4.TrexBox, trackID uint32, segIdx, fragIdx int) error {
+	if frag == nil || frag.Moof == nil || frag.Mdat == nil {
+		return fmt.Errorf("segment %d (frag %d): incomplete fragment (missing moof/mdat)", segIdx, fragIdx)
+	}
+	if trex == nil {
+		return fmt.Errorf("segment %d (frag %d): missing trex for track %d", segIdx, fragIdx, trackID)
+	}
+	var traf *mp4.TrafBox
+	for _, candidate := range frag.Moof.Trafs {
+		if candidate.Tfhd == nil {
+			return fmt.Errorf("segment %d (frag %d): traf missing tfhd", segIdx, fragIdx)
+		}
+		if candidate.Tfhd.TrackID == trackID {
+			traf = candidate
+			break
+		}
+	}
+	if traf == nil {
+		return nil
+	}
+	tfhd := traf.Tfhd
+	var defaultSampleSize uint32
+	if tfhd.HasDefaultSampleSize() {
+		defaultSampleSize = tfhd.DefaultSampleSize
+	} else {
+		defaultSampleSize = trex.DefaultSampleSize
+	}
+	mdatLen := uint64(len(frag.Mdat.Data))
+	mdatPayloadStart := frag.Mdat.PayloadAbsoluteOffset()
+	moofStartPos := frag.Moof.StartPos
+	for ti, trun := range traf.Truns {
+		count := trun.SampleCount()
+		if int(count) != len(trun.Samples) {
+			return fmt.Errorf("segment %d (frag %d) track %d trun %d: sample count mismatch (%d != %d)", segIdx, fragIdx, trackID, ti, count, len(trun.Samples))
+		}
+		baseOffset := moofStartPos
+		if tfhd.HasBaseDataOffset() {
+			baseOffset = tfhd.BaseDataOffset
+		} else if tfhd.DefaultBaseIfMoof() {
+			baseOffset = moofStartPos
+		}
+		if trun.HasDataOffset() {
+			signedBase := int64(baseOffset) + int64(trun.DataOffset)
+			if signedBase < 0 {
+				return fmt.Errorf("segment %d (frag %d) track %d trun %d: negative data offset %d", segIdx, fragIdx, trackID, ti, signedBase)
+			}
+			baseOffset = uint64(signedBase)
+		}
+		var offsetInMdat uint64
+		if baseOffset > 0 {
+			if baseOffset < mdatPayloadStart {
+				return fmt.Errorf("segment %d (frag %d) track %d trun %d: data offset %d before mdat payload %d", segIdx, fragIdx, trackID, ti, baseOffset, mdatPayloadStart)
+			}
+			offsetInMdat = baseOffset - mdatPayloadStart
+			if offsetInMdat > mdatLen {
+				return fmt.Errorf("segment %d (frag %d) track %d trun %d: offset %d exceeds mdat size %d", segIdx, fragIdx, trackID, ti, offsetInMdat, mdatLen)
+			}
+		}
+		inferredSize := defaultSampleSize
+		useInferred := false
+		if !trun.HasSampleSize() && len(traf.Truns)-ti != 1 && count > 0 {
+			if trun.HasDataOffset() && traf.Truns[ti+1].HasDataOffset() {
+				delta := traf.Truns[ti+1].DataOffset - trun.DataOffset
+				if delta < 0 {
+					return fmt.Errorf("segment %d (frag %d) track %d trun %d: non-monotonic trun data offsets", segIdx, fragIdx, trackID, ti)
+				}
+				inferredSize = uint32(delta / int32(count))
+				useInferred = true
+			}
+		}
+		for si, s := range trun.Samples {
+			sampleSize := uint64(s.Size)
+			if !trun.HasSampleSize() {
+				if useInferred {
+					sampleSize = uint64(inferredSize)
+				} else {
+					sampleSize = uint64(defaultSampleSize)
+				}
+			}
+			if sampleSize > mdatLen-offsetInMdat {
+				return fmt.Errorf(
+					"segment %d (frag %d) track %d trun %d sample %d: range [%d, +%d) exceeds mdat size %d",
+					segIdx, fragIdx, trackID, ti, si, offsetInMdat, sampleSize, mdatLen,
+				)
+			}
+			offsetInMdat += sampleSize
+		}
+	}
+	return nil
+}
+
+// verifySampleContinuity verifies internal decode-time monotonicity inside a
+// fragment and continuity against the expected decode time from the previous fragment.
+func verifySampleContinuity(trackID uint32, samples []mp4.FullSample, hasPrev bool, expectedDecodeTime uint64, timescale uint32, segIdx, fragIdx int) error {
+	if len(samples) == 0 {
+		return nil
+	}
+	for j := 1; j < len(samples); j++ {
+		want := samples[j-1].DecodeTime + uint64(samples[j-1].Dur)
+		if samples[j].DecodeTime != want {
+			return fmt.Errorf(
+				"segment %d (frag %d) track %d sample %d decode time discontinuity: got %d, want %d",
+				segIdx, fragIdx, trackID, j, samples[j].DecodeTime, want,
+			)
+		}
+	}
+	if !hasPrev {
+		return nil
+	}
+	got := samples[0].DecodeTime
+	if got == expectedDecodeTime {
+		return nil
+	}
+	var diff uint64
+	kind := "gap"
+	if got > expectedDecodeTime {
+		diff = got - expectedDecodeTime
+	} else {
+		diff = expectedDecodeTime - got
+		kind = "overlap"
+	}
+	// Allow up to 1 ms of tick rounding (minimum 1 tick) so legitimate encoder
+	// rounding passes while any dropped/duplicated audio frame fails loudly.
+	tol := uint64(1)
+	if timescale > 1000 {
+		tol = uint64(timescale / 1000)
+	}
+	if diff > tol {
+		return fmt.Errorf(
+			"segment %d (frag %d) track %d decode time %s: got %d, want %d (diff=%d ticks, tol=%d)",
+			segIdx, fragIdx, trackID, kind, got, expectedDecodeTime, diff, tol,
+		)
+	}
+	return nil
+}
+
+// verifyStitchedDurations verifies that every stitched track's total sample
+// duration matches the playlist's declared duration within a tight tolerance.
+func verifyStitchedDurations(trackOrder []uint32, timescaleByTrack map[uint32]uint32, totalDurByTrack map[uint32]uint64, playlistDuration float64) error {
+	if len(trackOrder) == 0 {
+		return errors.New("no audio track samples written")
+	}
+	if playlistDuration <= 0 {
+		return nil
+	}
+	tol := playlistDuration * 0.01
+	if tol < 0.5 {
+		tol = 0.5
+	}
+	for _, trackID := range trackOrder {
+		ts := timescaleByTrack[trackID]
+		dur := totalDurByTrack[trackID]
+		if ts == 0 {
+			return fmt.Errorf("track %d missing valid timescale", trackID)
+		}
+		if dur == 0 {
+			return fmt.Errorf("track %d has zero total sample duration", trackID)
+		}
+		actualDur := float64(dur) / float64(ts)
+		if actualDur < playlistDuration-tol {
+			return fmt.Errorf("incomplete audio track %d: got %.2fs, playlist declares %.2fs (tol %.2fs)", trackID, actualDur, playlistDuration, tol)
+		}
+		if actualDur > playlistDuration+tol {
+			return fmt.Errorf("oversized audio track %d: got %.2fs, playlist declares %.2fs (tol %.2fs)", trackID, actualDur, playlistDuration, tol)
+		}
+	}
+	return nil
+}
+
+func sbgpSampleCountExceeds(box *mp4.SbgpBox, sampleCount int) bool {
+	var total uint64
+	for _, e := range box.SampleCounts {
+		total += uint64(e)
+		if total > uint64(sampleCount) {
+			return true
+		}
+	}
+	return false
+}
+
 // firstVariantWithCodec returns the URI of the first master-playlist variant whose
 // CODECS attribute contains sub (case-insensitive), e.g. "ec-3" for Dolby Atmos or
 // "alac" for lossless. Apple's enhanced master lists each rendition as its own
@@ -298,8 +649,11 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 			}
 		}
 		if !strings.HasPrefix(mediaURL, "http") {
-			lastSlash := strings.LastIndex(playlistURL, "/")
-			if lastSlash >= 0 {
+			masterParsed, pErr := url.Parse(playlistURL)
+			mediaRef, rErr := url.Parse(mediaURL)
+			if pErr == nil && rErr == nil {
+				mediaURL = masterParsed.ResolveReference(mediaRef).String()
+			} else if lastSlash := strings.LastIndex(playlistURL, "/"); lastSlash >= 0 {
 				mediaURL = playlistURL[:lastSlash+1] + mediaURL
 			}
 		}
@@ -344,6 +698,9 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 		segmentKeyURIs = append(segmentKeyURIs, rawKeyURIs[i])
 	}
 	resolveSegmentByteRanges(mediaBytes, mediaParsed, activeSegments)
+	if err := checkPlaylistMapAndDiscontinuity(mediaBytes, mediaParsed, activeSegments); err != nil {
+		return err
+	}
 
 	totalSegments := len(activeSegments)
 	var playlistDuration float64
@@ -389,20 +746,9 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 		return fmt.Errorf("download init segment: %w", err)
 	}
 
-	initReader := bytes.NewReader(initData)
-	initSeg := mp4.NewMP4Init()
-	var offset uint64 = 0
-	for i := 0; i < 2; i++ {
-		box, err := mp4.DecodeBox(offset, initReader)
-		if err != nil {
-			return fmt.Errorf("decode init box %d: %w", i, err)
-		}
-		bt := box.Type()
-		if bt != "ftyp" && bt != "moov" {
-			return fmt.Errorf("unexpected init box type: %s", bt)
-		}
-		initSeg.AddChild(box)
-		offset += box.Size()
+	initSeg, err := parseInitSegment(initData)
+	if err != nil {
+		return err
 	}
 
 	tracks, err := mp4.DecryptInit(initSeg)
@@ -422,12 +768,21 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 		stbl.Children, _ = filterSbgpSgpd(stbl.Children)
 	}
 
-	ofh, err := os.Create(outfile)
+	tmpFile, err := os.CreateTemp(filepath.Dir(outfile), ".stitch-*.part")
 	if err != nil {
-		return fmt.Errorf("create output: %w", err)
+		return fmt.Errorf("create temp output: %w", err)
 	}
-	defer func() { _ = ofh.Close() }()
-	outBuf := bufio.NewWriter(ofh)
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	outBuf := bufio.NewWriter(tmpFile)
 
 	err = initSeg.Encode(outBuf)
 	if err != nil {
@@ -521,8 +876,12 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 			if err != nil {
 				return nil, fmt.Errorf("decode segment %d box: %w", res.index, err)
 			}
+			boxSize := box.Size()
+			if boxSize == 0 {
+				return nil, fmt.Errorf("segment %d: box %q at offset %d has zero size", res.index, box.Type(), soffset)
+			}
 			bt := box.Type()
-			soffset += box.Size()
+			soffset += boxSize
 			switch bt {
 			case "moof":
 				if frag.Moof != nil {
@@ -567,6 +926,7 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 	seenTrack := make(map[uint32]bool)
 
 	decryptAndWrite := func(frags []parsedSeg, segIdx int) error {
+		segDurByTrack := make(map[uint32]uint64)
 		for fragIdx, seg := range frags {
 			type trackSamples struct {
 				trackID     uint32
@@ -575,17 +935,24 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 			}
 			var allTracks []trackSamples
 			for _, traf := range seg.frag.Moof.Trafs {
+				if traf.Tfhd == nil {
+					return fmt.Errorf("segment %d (frag %d): traf missing tfhd", segIdx, fragIdx)
+				}
 				trackID := traf.Tfhd.TrackID
 				ti, ok := trackMap[trackID]
 				if !ok {
 					fmt.Printf("  seg[%d.%d] skipping unknown trackID=%d\n", segIdx, fragIdx, trackID)
 					continue
 				}
+				if err := validateFragmentForTrack(seg.frag, ti.Trex, trackID, segIdx, fragIdx); err != nil {
+					return err
+				}
 				samples, err := seg.frag.GetFullSamples(ti.Trex)
 				if err != nil {
 					return fmt.Errorf("get samples segment %d (frag %d): %w", segIdx, fragIdx, err)
 				}
 				if len(samples) == 0 {
+					fmt.Printf("  warning: seg[%d.%d] track %d has 0 samples\n", segIdx, fragIdx, trackID)
 					continue
 				}
 				// Preserve decode-time continuity if the fragment omitted tfdt.
@@ -594,6 +961,9 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 					for j := range samples {
 						samples[j].DecodeTime += baseTime
 					}
+				}
+				if err := verifySampleContinuity(trackID, samples, seenTrack[trackID], nextDecodeTime[trackID], timescaleByTrack[trackID], segIdx, fragIdx); err != nil {
+					return err
 				}
 				// Decrypt only encrypted tracks when the active HLS key is non-empty (not METHOD=NONE).
 				if ti.Sinf != nil && seg.keyForSample != "" {
@@ -605,12 +975,21 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 					if err != nil {
 						return fmt.Errorf("decrypt segment %d (frag %d): %w", segIdx, fragIdx, err)
 					}
+					if len(decrypted) != len(samples) {
+						return fmt.Errorf("decrypt segment %d (frag %d) track %d: sample count mismatch (got %d, want %d)", segIdx, fragIdx, trackID, len(decrypted), len(samples))
+					}
 					for j := range samples {
+						if len(decrypted[j]) != int(samples[j].Size) {
+							return fmt.Errorf("decrypt segment %d (frag %d) track %d sample %d: size mismatch (got %d, want %d)", segIdx, fragIdx, trackID, j, len(decrypted[j]), samples[j].Size)
+						}
 						samples[j].Data = decrypted[j]
 						totalDecrypted += int64(len(decrypted[j]))
 					}
 				} else {
 					for j := range samples {
+						if len(samples[j].Data) != int(samples[j].Size) {
+							return fmt.Errorf("segment %d (frag %d) track %d sample %d: size mismatch (got %d, want %d)", segIdx, fragIdx, trackID, j, len(samples[j].Data), samples[j].Size)
+						}
 						totalDecrypted += int64(len(samples[j].Data))
 					}
 				}
@@ -622,6 +1001,10 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 					switch box := ch.(type) {
 					case *mp4.SbgpBox:
 						if box.GroupingType != "seam" && box.GroupingType != "seig" {
+							if sbgpSampleCountExceeds(box, len(samples)) {
+								fmt.Printf("  warning: seg[%d.%d] track %d dropping sbgp(%s) exceeding %d samples\n", segIdx, fragIdx, trackID, box.GroupingType, len(samples))
+								continue
+							}
 							extraGroups = append(extraGroups, ch)
 						}
 					case *mp4.SgpdBox:
@@ -634,6 +1017,7 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 				nextDecodeTime[trackID] = last.DecodeTime + uint64(last.Dur)
 				for _, s := range samples {
 					totalDurByTrack[trackID] += uint64(s.Dur)
+					segDurByTrack[trackID] += uint64(s.Dur)
 				}
 				if !seenTrack[trackID] {
 					seenTrack[trackID] = true
@@ -654,10 +1038,31 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 					newFrag.AddFullSample(s)
 				}
 				for _, grp := range ts.extraGroups {
-					_ = newFrag.Moof.Traf.AddChild(grp)
+					if err := newFrag.Moof.Traf.AddChild(grp); err != nil {
+						return fmt.Errorf("attach group box seg %d (frag %d) track %d: %w", segIdx, fragIdx, ts.trackID, err)
+					}
 				}
 				if err := newFrag.Encode(outBuf); err != nil {
 					return fmt.Errorf("write segment %d (frag %d): %w", segIdx, fragIdx, err)
+				}
+			}
+		}
+		if declaredDur := activeSegments[segIdx].Duration; declaredDur > 0 {
+			tol := declaredDur * 0.05
+			if tol < 0.25 {
+				tol = 0.25
+			}
+			for trackID, segDur := range segDurByTrack {
+				ts := timescaleByTrack[trackID]
+				if ts == 0 {
+					continue
+				}
+				actualSegDur := float64(segDur) / float64(ts)
+				if actualSegDur < declaredDur-tol || actualSegDur > declaredDur+tol {
+					return fmt.Errorf(
+						"segment %d track %d duration mismatch: got %.3fs, EXTINF declares %.3fs (tol %.3fs)",
+						segIdx, trackID, actualSegDur, declaredDur, tol,
+					)
 				}
 			}
 		}
@@ -710,33 +1115,29 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 		}
 	}
 
+	if received != totalSegments || nextToDecrypt != totalSegments || len(readyMap) != 0 {
+		return fmt.Errorf("stitch invariant violated: received=%d next=%d buffered=%d total=%d", received, nextToDecrypt, len(readyMap), totalSegments)
+	}
+
 	if err := outBuf.Flush(); err != nil {
 		return fmt.Errorf("flush output: %w", err)
 	}
-
-	// Sanity-check total decrypted sample duration against the M3U8 playlist duration
-	// so truncated or skipped segments fail loudly instead of being cached/delivered.
-	if playlistDuration > 1.0 && len(trackOrder) > 0 {
-		for _, trackID := range trackOrder {
-			ts := timescaleByTrack[trackID]
-			dur := totalDurByTrack[trackID]
-			if ts == 0 || dur == 0 {
-				continue
-			}
-			actualDur := float64(dur) / float64(ts)
-			tol := playlistDuration * 0.05
-			if tol < 2.0 {
-				tol = 2.0
-			}
-			if actualDur < playlistDuration-tol {
-				return fmt.Errorf("incomplete audio track %d: got %.2fs, playlist declares %.2fs", trackID, actualDur, playlistDuration)
-			}
-			if actualDur > playlistDuration+tol {
-				fmt.Printf("  warning: track %d duration %.2fs exceeds playlist duration %.2fs\n", trackID, actualDur, playlistDuration)
-			}
-			break
-		}
+	if err := tmpFile.Close(); err != nil {
+		tmpFile = nil
+		return fmt.Errorf("close output: %w", err)
 	}
+	tmpFile = nil
+
+	// Verify total stitched sample duration across every track against the M3U8
+	// playlist duration before committing the output file atomically.
+	if err := verifyStitchedDurations(trackOrder, timescaleByTrack, totalDurByTrack, playlistDuration); err != nil {
+		return err
+	}
+
+	if err := os.Rename(tmpPath, outfile); err != nil {
+		return fmt.Errorf("commit stitched output: %w", err)
+	}
+	committed = true
 	return nil
 }
 

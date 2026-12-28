@@ -239,6 +239,151 @@ func probeAudioSpec(ctx context.Context, path string) (string, int, int) {
 	return codec, sampleRate, bitDepth
 }
 
+var remuxFatalMarkers = []string{
+	"non-monotonic dts",
+	"discarding",
+	"corrupt",
+	"invalid data",
+	"truncat",
+	"header missing",
+	"packet corrupt",
+	"error submitting packet",
+	"queue input is backward",
+	"out of order",
+	"overread",
+}
+
+func findRemuxWarning(output string) (string, bool) {
+	lower := strings.ToLower(output)
+	for _, marker := range remuxFatalMarkers {
+		if strings.Contains(lower, marker) {
+			return marker, true
+		}
+	}
+	return "", false
+}
+
+func probeMediaStreamsAndDuration(ctx context.Context, path string) (hasVideo, hasAudio bool, durationSec float64, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, "ffprobe",
+		"-v", "error",
+		"-show_entries", "stream=codec_type,duration:format=duration",
+		"-of", "default=nw=1",
+		path,
+	).Output()
+	if err != nil {
+		return false, false, 0, fmt.Errorf("ffprobe failed: %w", err)
+	}
+	var maxStreamDur, formatDur float64
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "codec_type=video":
+			hasVideo = true
+		case line == "codec_type=audio":
+			hasAudio = true
+		case strings.HasPrefix(line, "duration="):
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "duration="))
+			if raw != "" && raw != "N/A" {
+				if d, convErr := strconv.ParseFloat(raw, 64); convErr == nil && d > 0 {
+					if d > maxStreamDur {
+						maxStreamDur = d
+					}
+					formatDur = d
+				}
+			}
+		}
+	}
+	if maxStreamDur > 0 {
+		durationSec = maxStreamDur
+	} else {
+		durationSec = formatDur
+	}
+	return hasVideo, hasAudio, durationSec, nil
+}
+
+// verifyAudioFile validates a remuxed audio file via ffprobe stream/duration
+// checks and a full ffmpeg null decode pass (catching frame corruption that
+// stream-copy remuxing does not detect).
+func verifyAudioFile(ctx context.Context, path string, expectedDurSec float64) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat remuxed audio: %w", err)
+	}
+	if info.Size() == 0 {
+		return errors.New("remuxed audio file is empty")
+	}
+	_, hasAudio, actualDur, err := probeMediaStreamsAndDuration(ctx, path)
+	if err != nil {
+		return fmt.Errorf("probe remuxed audio: %w", err)
+	}
+	if !hasAudio {
+		return errors.New("remuxed file contains no audio stream")
+	}
+	if expectedDurSec > 0 && actualDur > 0 {
+		tol := expectedDurSec * 0.02
+		if tol < 1.5 {
+			tol = 1.5
+		}
+		if actualDur < expectedDurSec-tol || actualDur > expectedDurSec+tol {
+			return fmt.Errorf("remuxed duration %.2fs mismatches expected %.2fs (tol %.2fs)", actualDur, expectedDurSec, tol)
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	decodeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	decOut, err := exec.CommandContext(decodeCtx, "ffmpeg",
+		"-v", "error",
+		"-nostdin",
+		"-i", path,
+		"-map", "0:a:0",
+		"-f", "null",
+		"-",
+	).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("audio decode verification failed: %w: %s", err, strings.TrimSpace(string(decOut)))
+	}
+	if msg := strings.TrimSpace(string(decOut)); msg != "" {
+		return fmt.Errorf("audio decode verification reported errors: %s", msg)
+	}
+	return nil
+}
+
+// verifyMuxedMV validates that a muxed music video is non-empty, contains both
+// video and audio streams, and matches the expected catalog duration.
+func verifyMuxedMV(ctx context.Context, path string, expectedDurSec float64) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat muxed MV: %w", err)
+	}
+	if info.Size() == 0 {
+		return errors.New("muxed MV file is empty")
+	}
+	hasVideo, hasAudio, actualDur, err := probeMediaStreamsAndDuration(ctx, path)
+	if err != nil {
+		return fmt.Errorf("probe muxed MV: %w", err)
+	}
+	if !hasVideo || !hasAudio {
+		return fmt.Errorf("muxed MV missing required streams (video=%v, audio=%v)", hasVideo, hasAudio)
+	}
+	if expectedDurSec > 0 && actualDur > 0 {
+		tol := expectedDurSec * 0.03
+		if tol < 2.0 {
+			tol = 2.0
+		}
+		if actualDur < expectedDurSec-tol || actualDur > expectedDurSec+tol {
+			return fmt.Errorf("muxed MV duration %.2fs mismatches expected %.2fs (tol %.2fs)", actualDur, expectedDurSec, tol)
+		}
+	}
+	return nil
+}
+
 // resampleToRedBook converts a flat ALAC .m4a file in-place to 16-bit / 44.1 kHz
 // using ffmpeg's built-in swresample with triangular dither.
 func resampleToRedBook(ctx context.Context, trackPath string, progress apputils.ProgressFunc) error {
@@ -1641,11 +1786,11 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 
 	{
 		// Remux fMP4 → flat MP4 so go-mp4tag can tag it safely.
-		// ffmpeg stream-copy is significantly faster than MP4Box -add.
+		// Do not pass +genpts: stitched fragments already carry exact tfdt/trun
+		// timestamps, and +genpts would mask missing/corrupt timestamps.
 		remuxPath := dlPath + ".remux.m4a"
 		remuxCmd := exec.CommandContext(ctx, "ffmpeg",
 			"-y",
-			"-fflags", "+genpts",
 			"-i", dlPath,
 			"-map", "0:a:0",
 			"-c", "copy",
@@ -1660,8 +1805,20 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 			ctr.Inc(&ctr.Error)
 			return trackRetryableFailure
 		}
-		if outStr := string(out); strings.Contains(outStr, "Non-monotonic DTS") || strings.Contains(outStr, "discarding") || strings.Contains(outStr, "corrupt") {
-			fmt.Printf("[remux] Warnings for %s:\n%s\n", track.Name, strings.TrimSpace(outStr))
+		if marker, bad := findRemuxWarning(string(out)); bad {
+			_ = os.Remove(remuxPath)
+			fmt.Printf("[remux] Fatal warning (%s) for %s:\n%s\n", marker, track.Name, strings.TrimSpace(string(out)))
+			recordDownloadFailure(ctx, "%s: ffmpeg remux warning (%s): %s", track.Name, marker, strings.TrimSpace(string(out)))
+			ctr.Inc(&ctr.Error)
+			return trackRetryableFailure
+		}
+		expectedDurSec := float64(track.Resp.Attributes.DurationInMillis) / 1000.0
+		if err := verifyAudioFile(ctx, remuxPath, expectedDurSec); err != nil {
+			_ = os.Remove(remuxPath)
+			fmt.Printf("[verify] Failed for %s: %v\n", track.Name, err)
+			recordDownloadFailure(ctx, "%s: post-remux verification failed: %v", track.Name, err)
+			ctr.Inc(&ctr.Error)
+			return trackRetryableFailure
 		}
 		if err := os.Rename(remuxPath, dlPath); err != nil {
 			_ = os.Remove(remuxPath)
@@ -3311,7 +3468,14 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	muxCmd := exec.CommandContext(ctx, "MP4Box", "-itags", tagsString, "-quiet", "-add", vidPath, "-add", audPath, "-keep-utc", "-new", mvOutPath)
 	fmt.Printf("MV Remuxing...")
 	if err := muxCmd.Run(); err != nil {
+		_ = os.Remove(mvOutPath)
 		fmt.Printf("MV mux failed: %v\n", err)
+		return err
+	}
+	expectedMVDurSec := float64(MVInfo.Data[0].Attributes.DurationInMillis) / 1000.0
+	if err := verifyMuxedMV(ctx, mvOutPath, expectedMVDurSec); err != nil {
+		_ = os.Remove(mvOutPath)
+		fmt.Printf("MV verification failed: %v\n", err)
 		return err
 	}
 	fmt.Printf("\rMV Remuxed.   \n")

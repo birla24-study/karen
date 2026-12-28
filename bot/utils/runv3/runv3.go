@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -416,6 +417,8 @@ type Segment struct {
 	Data  []byte
 }
 
+const maxMVSegmentBytes int64 = 128 << 20
+
 func downloadSegment(ctx context.Context, url string, index int, wg *sync.WaitGroup, segmentsChan chan<- Segment, client *http.Client, limiter chan struct{}, failed *int32) {
 	// 函数退出时，从 limiter 中接收一个值，释放一个并发槽位
 	defer func() {
@@ -423,84 +426,136 @@ func downloadSegment(ctx context.Context, url string, index int, wg *sync.WaitGr
 		wg.Done()
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		fmt.Printf("错误(分段 %d): 创建请求失败: %v\n", index, err)
-		atomic.AddInt32(failed, 1)
-		return
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			atomic.AddInt32(failed, 1)
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			fmt.Printf("错误(分段 %d): 创建请求失败: %v\n", index, err)
+			atomic.AddInt32(failed, 1)
+			return
+		}
+		resp, err := client.Do(req)
+		var retryAfter time.Duration
+		if err != nil {
+			lastErr = err
+		} else {
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxMVSegmentBytes+1))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+					fmt.Printf("错误(分段 %d): 服务器返回状态码 %d\n", index, resp.StatusCode)
+					atomic.AddInt32(failed, 1)
+					return
+				}
+				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+					if secs, convErr := strconv.Atoi(ra); convErr == nil && secs > 0 {
+						retryAfter = time.Duration(secs) * time.Second
+						if retryAfter > 30*time.Second {
+							retryAfter = 30 * time.Second
+						}
+					}
+				}
+			} else if readErr != nil {
+				lastErr = readErr
+			} else if int64(len(data)) > maxMVSegmentBytes {
+				fmt.Printf("错误(分段 %d): 分段大小超过 %d MiB 上限\n", index, maxMVSegmentBytes>>20)
+				atomic.AddInt32(failed, 1)
+				return
+			} else if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+				lastErr = fmt.Errorf("incomplete segment: got %d of %d bytes", len(data), resp.ContentLength)
+			} else {
+				select {
+				case segmentsChan <- Segment{Index: index, Data: data}:
+				case <-ctx.Done():
+					atomic.AddInt32(failed, 1)
+				}
+				return
+			}
+		}
+		if attempt < maxAttempts {
+			backoff := time.Duration(attempt) * 300 * time.Millisecond
+			if retryAfter > backoff {
+				backoff = retryAfter
+			}
+			select {
+			case <-ctx.Done():
+				atomic.AddInt32(failed, 1)
+				return
+			case <-time.After(backoff):
+			}
+		}
 	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Printf("错误(分段 %d): 下载失败: %v\n", index, err)
-		atomic.AddInt32(failed, 1)
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		fmt.Printf("错误(分段 %d): 服务器返回状态码 %d\n", index, resp.StatusCode)
-		atomic.AddInt32(failed, 1)
-		return
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		fmt.Printf("错误(分段 %d): 读取数据失败: %v\n", index, err)
-		atomic.AddInt32(failed, 1)
-		return
-	}
-
-	// 将下载好的分段（包含序号和数据）发送到 Channel
-	segmentsChan <- Segment{Index: index, Data: data}
+	fmt.Printf("错误(分段 %d): 下载失败: %v\n", index, lastErr)
+	atomic.AddInt32(failed, 1)
 }
 
-// fileWriter 从 Channel 接收分段并按顺序写入文件
-func fileWriter(wg *sync.WaitGroup, segmentsChan <-chan Segment, outputFile io.Writer, totalSegments int) {
+// fileWriter 从 Channel 接收分段并按顺序写入文件；遇到索引越界、重复分段或写入错误时立即报告。
+func fileWriter(wg *sync.WaitGroup, segmentsChan <-chan Segment, outputFile io.Writer, totalSegments int, cancelDownloads context.CancelFunc) (int, error) {
 	defer wg.Done()
 
-	// 缓冲区，用于存放乱序到达的分段
-	// key 是分段序号，value 是分段数据
 	segmentBuffer := make(map[int][]byte)
-	nextIndex := 0 // 期望写入的下一个分段的序号
+	nextIndex := 0
+	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+			if cancelDownloads != nil {
+				cancelDownloads()
+			}
+		}
+	}
 
 	for segment := range segmentsChan {
-		// 检查收到的分段是否是当前期望的
+		if firstErr != nil {
+			continue
+		}
+		if segment.Index < 0 || segment.Index >= totalSegments {
+			recordErr(fmt.Errorf("segment index %d out of range [0, %d)", segment.Index, totalSegments))
+			continue
+		}
+		if segment.Index < nextIndex {
+			recordErr(fmt.Errorf("duplicate segment index %d (already wrote through %d)", segment.Index, nextIndex-1))
+			continue
+		}
+		if _, exists := segmentBuffer[segment.Index]; exists {
+			recordErr(fmt.Errorf("duplicate buffered segment index %d", segment.Index))
+			continue
+		}
+
 		if segment.Index == nextIndex {
-			//fmt.Printf("写入分段 %d\n", segment.Index)
-			_, err := outputFile.Write(segment.Data)
-			if err != nil {
-				fmt.Printf("错误(分段 %d): 写入文件失败: %v\n", segment.Index, err)
+			if _, err := outputFile.Write(segment.Data); err != nil {
+				recordErr(fmt.Errorf("write segment %d: %w", segment.Index, err))
+				continue
 			}
 			nextIndex++
 
-			// 检查缓冲区中是否有下一个连续的分段
 			for {
 				data, ok := segmentBuffer[nextIndex]
 				if !ok {
-					break // 缓冲区里没有下一个，跳出循环，等待下一个分段到达
+					break
 				}
-
-				//fmt.Printf("从缓冲区写入分段 %d\n", nextIndex)
-				_, err := outputFile.Write(data)
-				if err != nil {
-					fmt.Printf("错误(分段 %d): 从缓冲区写入文件失败: %v\n", nextIndex, err)
+				if _, err := outputFile.Write(data); err != nil {
+					recordErr(fmt.Errorf("write buffered segment %d: %w", nextIndex, err))
+					break
 				}
-				// 从缓冲区删除已写入的分段，释放内存
 				delete(segmentBuffer, nextIndex)
 				nextIndex++
 			}
 		} else {
-			// 如果不是期望的分段，先存入缓冲区
-			//fmt.Printf("缓冲分段 %d (等待 %d)\n", segment.Index, nextIndex)
 			segmentBuffer[segment.Index] = segment.Data
 		}
 	}
 
-	// 确保所有分段都已写入
-	if nextIndex != totalSegments {
-		fmt.Printf("警告: 写入完成，但似乎有分段丢失。期望 %d 个, 实际写入 %d 个。\n", totalSegments, nextIndex)
+	if firstErr == nil && (nextIndex != totalSegments || len(segmentBuffer) != 0) {
+		firstErr = fmt.Errorf("music video segment stitch incomplete: wrote %d of %d segment(s) (%d buffered)", nextIndex, totalSegments, len(segmentBuffer))
 	}
+	return nextIndex, firstErr
 }
 
 func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress ProgressFunc) error {
@@ -538,20 +593,29 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 	}
 
 	// 启动写入 Goroutine
+	downloadCtx, cancelDownloads := context.WithCancel(ctx)
+	defer cancelDownloads()
+	var writtenSegments int
+	var writeErr error
 	writerWg.Add(1)
-	go fileWriter(&writerWg, segmentsChan, barWriter, len(urls))
+	go func() {
+		writtenSegments, writeErr = fileWriter(&writerWg, segmentsChan, barWriter, len(urls), cancelDownloads)
+	}()
 
 	// 启动下载 Goroutines
 	for i, url := range urls {
-		// 在启动 Goroutine 前，向 limiter 发送一个值来“获取”一个槽位
-		// 如果 limiter 已满 (达到10个)，这里会阻塞，直到有其他任务完成并释放槽位
-		//fmt.Printf("请求启动任务 %d...\n", i)
-		limiter <- struct{}{}
-		//fmt.Printf("...任务 %d 已启动\n", i)
+		select {
+		case limiter <- struct{}{}:
+		case <-downloadCtx.Done():
+			break
+		}
+		if downloadCtx.Err() != nil {
+			break
+		}
 
 		downloadWg.Add(1)
 		// 将 limiter 传递给下载函数
-		go downloadSegment(ctx, url, i, &downloadWg, segmentsChan, client, limiter, &failed)
+		go downloadSegment(downloadCtx, url, i, &downloadWg, segmentsChan, client, limiter, &failed)
 	}
 
 	// 等待所有下载任务完成
@@ -562,14 +626,19 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 	// 等待写入 Goroutine 完成所有写入和缓冲处理
 	writerWg.Wait()
 
-	// Report cancellation as cancellation; otherwise, if any segment failed to
-	// download, the muxed file would be silently truncated — fail loudly instead of
-	// remuxing a corrupt video and reporting success.
+	// Report cancellation as cancellation; otherwise fail loudly on any download,
+	// write, duplicate, or missing-segment error instead of muxing a corrupt video.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if n := atomic.LoadInt32(&failed); n > 0 {
 		return fmt.Errorf("music video download incomplete: %d of %d segment(s) failed", n, len(urls))
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	if writtenSegments != len(urls) {
+		return fmt.Errorf("music video download incomplete: wrote %d of %d segment(s)", writtenSegments, len(urls))
 	}
 
 	// 显式关闭文件（defer会再次调用，但重复关闭是安全的）
@@ -586,12 +655,16 @@ func ExtMvData(ctx context.Context, keyAndUrls string, savePath string, progress
 	cmd1.Dir = filepath.Dir(savePath) //设置mp4decrypt的工作目录以解决中文路径错误
 	outlog, err := cmd1.CombinedOutput()
 	if err != nil {
+		_ = os.Remove(savePath)
 		fmt.Printf("Decrypt failed: %v\n", err)
 		fmt.Printf("Output:\n%s\n", outlog)
 		return err
-	} else {
-		fmt.Println("Decrypted.")
 	}
+	if info, statErr := os.Stat(savePath); statErr != nil || info.Size() == 0 {
+		_ = os.Remove(savePath)
+		return fmt.Errorf("mp4decrypt produced empty or missing output for %s", filepath.Base(savePath))
+	}
+	fmt.Println("Decrypted.")
 	if progress != nil {
 		progress("Decrypting", 1, 1)
 	}
