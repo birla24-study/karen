@@ -143,6 +143,13 @@ func AfterRequest(response *resty.Response) ([]byte, error) {
 }
 
 func GetWebplayback(adamId string, authtoken string, mutoken string, mvmode bool) (string, string, string, error) {
+	return GetWebplaybackWithContext(context.Background(), adamId, authtoken, mutoken, mvmode)
+}
+
+func GetWebplaybackWithContext(ctx context.Context, adamId string, authtoken string, mutoken string, mvmode bool) (string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	url := "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
 	postData := map[string]string{
 		"salableAdamId": adamId,
@@ -152,7 +159,7 @@ func GetWebplayback(adamId string, authtoken string, mutoken string, mvmode bool
 		fmt.Println("Error encoding JSON:", err)
 		return "", "", "", err
 	}
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer([]byte(jsonData)))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
 	if err != nil {
 		fmt.Println("Error creating request:", err)
 		return "", "", "", err
@@ -163,17 +170,15 @@ func GetWebplayback(adamId string, authtoken string, mutoken string, mvmode bool
 	req.Header.Set("Referer", "https://music.apple.com/")
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", authtoken))
 	req.Header.Set("x-apple-music-user-token", mutoken)
-	// 创建 HTTP 客户端
-	//client := &http.Client{}
 	resp, err := runv3HTTP.Do(req)
-	// 发送请求
-	//resp, err := client.Do(req)
 	if err != nil {
 		fmt.Println("Error sending request:", err)
 		return "", "", "", err
 	}
 	defer resp.Body.Close()
-	//fmt.Println("Response Status:", resp.Status)
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", fmt.Errorf("webPlayback HTTP %d", resp.StatusCode)
+	}
 	obj := new(Songlist)
 	err = json.NewDecoder(resp.Body).Decode(&obj)
 	if err != nil {
@@ -187,7 +192,7 @@ func GetWebplayback(adamId string, authtoken string, mutoken string, mvmode bool
 		// 遍历 Assets
 		for i := range obj.List[0].Assets {
 			if obj.List[0].Assets[i].Flavor == "28:ctrp256" {
-				kidBase64, fileurl, uriPrefix, err := extractKidBase64(obj.List[0].Assets[i].URL, false)
+				kidBase64, fileurl, uriPrefix, err := extractKidBase64WithContext(ctx, obj.List[0].Assets[i].URL, false)
 				if err != nil {
 					return "", "", "", err
 				}
@@ -211,18 +216,84 @@ type Songlist struct {
 	Status int `json:"status"`
 }
 
+const (
+	maxWidevinePlaylistBytes int64 = 4 << 20
+	maxWidevineAudioBytes    int64 = 128 << 20
+)
+
+func parseRetryAfter(header string) time.Duration {
+	ra := strings.TrimSpace(header)
+	if ra == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+		d := time.Duration(secs) * time.Second
+		if d > 30*time.Second {
+			return 30 * time.Second
+		}
+		return d
+	}
+	return 0
+}
+
 func extractKidBase64(b string, mvmode bool) (string, string, string, error) {
-	resp, err := runv3HTTP.Get(b)
-	if err != nil {
-		return "", "", "", err
+	return extractKidBase64WithContext(context.Background(), b, mvmode)
+}
+
+func extractKidBase64WithContext(ctx context.Context, b string, mvmode bool) (string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", "", "", errors.New(resp.Status)
+	const maxAttempts = 3
+	var body []byte
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return "", "", "", ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", b, nil)
+		if err != nil {
+			return "", "", "", err
+		}
+		resp, err := runv3HTTP.Do(req)
+		var retryAfter time.Duration
+		if err != nil {
+			lastErr = err
+		} else {
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxWidevinePlaylistBytes+1))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+					return "", "", "", lastErr
+				}
+				retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+			} else if readErr != nil {
+				lastErr = readErr
+			} else if int64(len(data)) > maxWidevinePlaylistBytes {
+				return "", "", "", fmt.Errorf("playlist exceeds %d MiB limit", maxWidevinePlaylistBytes>>20)
+			} else if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+				lastErr = fmt.Errorf("incomplete download: got %d of %d bytes", len(data), resp.ContentLength)
+			} else {
+				body = data
+				lastErr = nil
+				break
+			}
+		}
+		if attempt < maxAttempts {
+			backoff := time.Duration(attempt) * 300 * time.Millisecond
+			if retryAfter > backoff {
+				backoff = retryAfter
+			}
+			select {
+			case <-ctx.Done():
+				return "", "", "", ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
 	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", "", "", err
+	if lastErr != nil {
+		return "", "", "", lastErr
 	}
 	masterString := string(body)
 	from, listType, err := m3u8.DecodeFrom(strings.NewReader(masterString), true)
@@ -273,58 +344,94 @@ func extractKidBase64(b string, mvmode bool) (string, string, string, error) {
 	return kidbase64, urlBuilder.String(), uriPrefix, nil
 }
 func extsong(ctx context.Context, b string, progress ProgressFunc) (bytes.Buffer, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", b, nil)
-	if err != nil {
-		fmt.Printf("创建请求失败: %v\n", err)
-		return bytes.Buffer{}, err
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	resp, err := runv3HTTP.Do(req)
-	if err != nil {
-		fmt.Printf("下载文件失败: %v\n", err)
-		return bytes.Buffer{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		fmt.Printf("下载文件失败: HTTP %d\n", resp.StatusCode)
-		return bytes.Buffer{}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var buffer bytes.Buffer
-	var written int64
-	if progress != nil {
-		pw := &progressWriter{
-			cb:    progress,
-			phase: "Downloading",
-			total: resp.ContentLength,
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return bytes.Buffer{}, ctx.Err()
 		}
-		written, err = io.Copy(io.MultiWriter(&buffer, pw), resp.Body)
-	} else {
-		bar := progressbar.NewOptions64(
-			resp.ContentLength,
-			progressbar.OptionClearOnFinish(),
-			progressbar.OptionSetElapsedTime(false),
-			progressbar.OptionSetPredictTime(false),
-			progressbar.OptionShowElapsedTimeOnFinish(),
-			progressbar.OptionShowCount(),
-			progressbar.OptionEnableColorCodes(true),
-			progressbar.OptionShowBytes(true),
-			progressbar.OptionSetDescription("Downloading..."),
-			progressbar.OptionSetTheme(progressbar.Theme{
-				Saucer:        "",
-				SaucerHead:    "",
-				SaucerPadding: "",
-				BarStart:      "",
-				BarEnd:        "",
-			}),
-		)
-		written, err = io.Copy(io.MultiWriter(&buffer, bar), resp.Body)
+		req, err := http.NewRequestWithContext(ctx, "GET", b, nil)
+		if err != nil {
+			fmt.Printf("创建请求失败: %v\n", err)
+			return bytes.Buffer{}, err
+		}
+		resp, err := runv3HTTP.Do(req)
+		var retryAfter time.Duration
+		if err != nil {
+			lastErr = err
+		} else {
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+					fmt.Printf("下载文件失败: %v\n", lastErr)
+					return bytes.Buffer{}, lastErr
+				}
+				retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+			} else if resp.ContentLength > maxWidevineAudioBytes {
+				_ = resp.Body.Close()
+				return bytes.Buffer{}, fmt.Errorf("audio exceeds %d MiB limit (%d bytes)", maxWidevineAudioBytes>>20, resp.ContentLength)
+			} else {
+				var buffer bytes.Buffer
+				var written int64
+				limitedBody := io.LimitReader(resp.Body, maxWidevineAudioBytes+1)
+				if progress != nil {
+					pw := &progressWriter{
+						cb:    progress,
+						phase: "Downloading",
+						total: resp.ContentLength,
+					}
+					written, err = io.Copy(io.MultiWriter(&buffer, pw), limitedBody)
+				} else {
+					bar := progressbar.NewOptions64(
+						resp.ContentLength,
+						progressbar.OptionClearOnFinish(),
+						progressbar.OptionSetElapsedTime(false),
+						progressbar.OptionSetPredictTime(false),
+						progressbar.OptionShowElapsedTimeOnFinish(),
+						progressbar.OptionShowCount(),
+						progressbar.OptionEnableColorCodes(true),
+						progressbar.OptionShowBytes(true),
+						progressbar.OptionSetDescription("Downloading..."),
+						progressbar.OptionSetTheme(progressbar.Theme{
+							Saucer:        "",
+							SaucerHead:    "",
+							SaucerPadding: "",
+							BarStart:      "",
+							BarEnd:        "",
+						}),
+					)
+					written, err = io.Copy(io.MultiWriter(&buffer, bar), limitedBody)
+				}
+				_ = resp.Body.Close()
+				if err != nil {
+					lastErr = fmt.Errorf("download body failed: %w", err)
+				} else if written > maxWidevineAudioBytes {
+					return bytes.Buffer{}, fmt.Errorf("audio exceeds %d MiB limit", maxWidevineAudioBytes>>20)
+				} else if resp.ContentLength > 0 && written != resp.ContentLength {
+					lastErr = fmt.Errorf("incomplete download: got %d of %d bytes", written, resp.ContentLength)
+				} else {
+					return buffer, nil
+				}
+			}
+		}
+		if attempt < maxAttempts {
+			backoff := time.Duration(attempt) * 300 * time.Millisecond
+			if retryAfter > backoff {
+				backoff = retryAfter
+			}
+			select {
+			case <-ctx.Done():
+				return bytes.Buffer{}, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
 	}
-	if err != nil {
-		return bytes.Buffer{}, fmt.Errorf("download body failed: %w", err)
-	}
-	if resp.ContentLength > 0 && written != resp.ContentLength {
-		return bytes.Buffer{}, fmt.Errorf("incomplete download: got %d of %d bytes", written, resp.ContentLength)
-	}
-	return buffer, nil
+	fmt.Printf("下载文件失败: %v\n", lastErr)
+	return bytes.Buffer{}, lastErr
 }
 func Run(ctx context.Context, adamId string, trackpath string, authtoken string, mutoken string, mvmode bool, serverUrl string, progress ProgressFunc) (string, error) {
 	var keystr string //for mv key
@@ -333,12 +440,12 @@ func Run(ctx context.Context, adamId string, trackpath string, authtoken string,
 	var uriPrefix string
 	var err error
 	if mvmode {
-		kidBase64, fileurl, uriPrefix, err = extractKidBase64(trackpath, true)
+		kidBase64, fileurl, uriPrefix, err = extractKidBase64WithContext(ctx, trackpath, true)
 		if err != nil {
 			return "", err
 		}
 	} else {
-		fileurl, kidBase64, uriPrefix, err = GetWebplayback(adamId, authtoken, mutoken, false)
+		fileurl, kidBase64, uriPrefix, err = GetWebplaybackWithContext(ctx, adamId, authtoken, mutoken, false)
 		if err != nil {
 			return "", err
 		}
@@ -392,17 +499,25 @@ func Run(ctx context.Context, adamId string, trackpath string, authtoken string,
 	if progress != nil {
 		progress("Decrypting", 0, 0)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	// create output file
 	ofh, err := os.Create(trackpath)
 	if err != nil {
 		fmt.Printf("创建文件失败: %v\n", err)
 		return "", err
 	}
-	defer func() { _ = ofh.Close() }()
 	err = DecryptMP4(&body, keybt, ofh)
+	closeErr := ofh.Close()
 	if err != nil {
+		_ = os.Remove(trackpath)
 		fmt.Print("Decryption failed\n")
 		return "", err
+	}
+	if closeErr != nil {
+		_ = os.Remove(trackpath)
+		return "", closeErr
 	}
 	fmt.Print("Decrypted\n")
 	if progress != nil {

@@ -846,7 +846,10 @@ func DownloadAndDecrypt(ctx context.Context, wm *Client, adamID string, playlist
 				}
 				return
 			}
-			segChan <- segResult{i, data, segmentKeyURIs[i]}
+			select {
+			case segChan <- segResult{i, data, segmentKeyURIs[i]}:
+			case <-downloadCtx.Done():
+			}
 		}()
 	}
 
