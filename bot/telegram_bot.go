@@ -2686,11 +2686,10 @@ func (b *TelegramBot) sendSongCover(chatID int64, trackID string, entry CachedAu
 		albumName = strings.TrimSpace(data.Attributes.Name)
 	}
 	b.sendCollectionCover(chatID, &collectionMeta{
-		artworkURL:    artworkURL,
-		artist:        artist,
-		name:          albumName,
-		releaseDate:   strings.TrimSpace(data.Attributes.ReleaseDate),
-		contentRating: strings.TrimSpace(data.Attributes.ContentRating),
+		artworkURL:  artworkURL,
+		artist:      artist,
+		name:        albumName,
+		releaseDate: strings.TrimSpace(data.Attributes.ReleaseDate),
 	}, format, 1, replyToID)
 }
 
@@ -2710,13 +2709,12 @@ func (b *TelegramBot) tryEditInlineCachedTrack(inlineMessageID string, trackID s
 }
 
 type collectionMeta struct {
-	trackIDs      []string
-	artworkURL    string
-	artist        string
-	name          string
-	releaseDate   string
-	contentRating string
-	isPlaylist    bool
+	trackIDs    []string
+	artworkURL  string
+	artist      string
+	name        string
+	releaseDate string
+	isPlaylist  bool
 }
 
 type playlistCollectionKey struct{}
@@ -2800,13 +2798,6 @@ func buildCachedCoverCaption(m *collectionMeta, format string, totalTracks int) 
 	}
 	lines = append(lines, fmt.Sprintf("Total Tracks : %d", totalTracks))
 	lines = append(lines, fmt.Sprintf("Quality : %s", cachedQualityLabel(format)))
-	if !m.isPlaylist && m.contentRating != "" {
-		explicit := "False"
-		if m.contentRating == "explicit" {
-			explicit = "True"
-		}
-		lines = append(lines, fmt.Sprintf("Explicit : %s", explicit))
-	}
 	return strings.Join(lines, "\n")
 }
 
@@ -7146,7 +7137,6 @@ func buildCoverCaption(ctx context.Context, paths []string) string {
 	artist := ""
 	albumName := ""
 	releaseDate := ""
-	contentRating := ""
 	quality := ""
 	codec := ""
 	actualFormat := ""
@@ -7169,9 +7159,6 @@ func buildCoverCaption(ctx context.Context, paths []string) string {
 			if releaseDate == "" && meta.ReleaseDate != "" {
 				releaseDate = meta.ReleaseDate
 			}
-			if contentRating == "" && meta.ContentRating != "" {
-				contentRating = meta.ContentRating
-			}
 			if quality == "" && meta.Quality != "" {
 				quality = meta.Quality
 			}
@@ -7190,11 +7177,6 @@ func buildCoverCaption(ctx context.Context, paths []string) string {
 
 	qualityDisplay := formatQualityDisplay(quality, codec, actualFormat)
 
-	explicit := "False"
-	if contentRating == "explicit" {
-		explicit = "True"
-	}
-
 	lines := []string{}
 	// Skip the Artist line entirely when unknown rather than printing a blank field.
 	if artist != "" {
@@ -7212,7 +7194,6 @@ func buildCoverCaption(ctx context.Context, paths []string) string {
 	lines = append(lines,
 		fmt.Sprintf("Total Tracks : %d", totalTracks),
 		fmt.Sprintf("Quality : %s", qualityDisplay),
-		fmt.Sprintf("Explicit : %s", explicit),
 	)
 	return strings.Join(lines, "\n")
 }
