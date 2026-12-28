@@ -23,6 +23,11 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     command: ["--bot"]
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     # MTProto uploads to DC5 (Singapore, ~176ms RTT) drop/resume because
     # uploadThreads=16 (~8MB in flight) saturates the single TCP send buffer,
     # starving gotd's keepalive ping write() -> i/o timeout -> engine torn down.

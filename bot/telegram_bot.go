@@ -1739,6 +1739,8 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 		b.handleResumeCommand(chatID, replyToID)
 	case "sys":
 		go b.handleSysStatus(chatID, replyToID)
+	case "logs":
+		go b.handleLogsCommand(chatID, args, replyToID)
 	case "stopall":
 		b.cancelAllTasks(chatID, replyToID)
 	case "restart":
@@ -7397,7 +7399,92 @@ func (b *TelegramBot) adminRestart(chatID int64, replyToID int) {
 	}
 
 	fmt.Println("Admin /restart: exiting for Docker to restart the container.")
+	flushAndClosePersistentLogs()
 	os.Exit(0)
+}
+
+func (b *TelegramBot) handleLogsCommand(chatID int64, args []string, replyToID int) {
+	mode := "events"
+	tailArgs := args
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "events", "event", "anomalies":
+			mode = "events"
+			tailArgs = args[1:]
+		case "bot", "full", "all":
+			mode = "bot"
+			tailArgs = args[1:]
+		case "tail":
+			mode = "tail"
+			tailArgs = args[1:]
+		case "status", "summary", "info":
+			mode = "status"
+		}
+	}
+
+	summary := persistentLogsSummary()
+	if mode == "status" {
+		_ = b.sendMessageWithReply(chatID, summary, nil, replyToID)
+		return
+	}
+
+	logsDir := persistentLogsDir()
+	if mode == "tail" {
+		n := parseTailCount(tailArgs)
+		target := filepath.Join(logsDir, botLogFileName)
+		lines, err := tailLogFileLines(target, n, 256*1024)
+		if err != nil {
+			_ = b.sendMessageWithReply(chatID, fmt.Sprintf("%s\n\nCouldn't read %s: %v", summary, botLogFileName, err), nil, replyToID)
+			return
+		}
+		if len(lines) == 0 {
+			_ = b.sendMessageWithReply(chatID, summary+"\n\n(bot.log is empty)", nil, replyToID)
+			return
+		}
+		body := strings.Join(lines, "\n")
+		if len(body) > maxTelegramTextChars {
+			body = "…(truncated)…\n" + body[len(body)-maxTelegramTextChars:]
+		}
+		_ = b.sendMessageWithReply(chatID, body, nil, replyToID)
+		return
+	}
+
+	srcName := eventsLogFileName
+	displayName := "karen-events.jsonl"
+	if mode == "bot" {
+		srcName = botLogFileName
+		displayName = "karen-bot.log"
+	}
+	srcPath := filepath.Join(logsDir, srcName)
+	maxBytes := b.maxFileBytes
+	if maxBytes <= 0 {
+		maxBytes = 50 * 1024 * 1024
+	}
+	// Leave headroom below Bot API's upload cap for multipart overhead.
+	if maxBytes > 45*1024*1024 {
+		maxBytes = 45 * 1024 * 1024
+	}
+	tmpPath, truncated, err := copyTailToTempFile(srcPath, maxBytes, "karen-log")
+	if err != nil {
+		if os.IsNotExist(err) {
+			if mode == "events" {
+				_ = b.sendMessageWithReply(chatID, summary+"\n\nNo edge-case events recorded yet.", nil, replyToID)
+			} else {
+				_ = b.sendMessageWithReply(chatID, summary+"\n\nNo bot log data recorded yet.", nil, replyToID)
+			}
+			return
+		}
+		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("%s\n\nFailed to snapshot %s: %v", summary, srcName, err), nil, replyToID)
+		return
+	}
+	defer os.Remove(tmpPath)
+	if truncated {
+		summary += fmt.Sprintf("\n(Sending latest %s of %s)", formatBytes(maxBytes), srcName)
+	}
+	_ = b.sendMessageWithReply(chatID, summary, nil, replyToID)
+	if err := b.sendDocumentFile(chatID, tmpPath, displayName, replyToID, nil, ""); err != nil {
+		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Failed to send %s: %v", displayName, err), nil, replyToID)
+	}
 }
 
 // =============================================================================

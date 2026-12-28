@@ -1408,6 +1408,12 @@ func withWrapperRetry(ctx context.Context, op string, fn func(wm *wmclient.Clien
 			break
 		}
 		fmt.Printf("%s attempt %d/%d failed (%v); waiting for wrapper-manager...\n", op, attempt, maxAttempts, err)
+		logEdgeEvent("wrapper_retry", map[string]any{
+			"op":           op,
+			"attempt":      attempt,
+			"max_attempts": maxAttempts,
+			"err":          err,
+		})
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
@@ -1438,6 +1444,11 @@ func runTrackAttempt(track *task.Track, token string, ctx context.Context) (outc
 	defer func() {
 		if r := recover(); r != nil {
 			recordDownloadFailure(ctx, "%s: internal error: %v", track.Name, r)
+			logEdgeEvent("track_panic", map[string]any{
+				"track":    track.Name,
+				"track_id": track.ID,
+				"panic":    fmt.Sprint(r),
+			})
 			ctr := ripStateFrom(ctx).ctr()
 			ctr.Inc(&ctr.Error)
 		}
@@ -1454,6 +1465,11 @@ func runTrackAttemptWithRetry(track *task.Track, token string, ctx context.Conte
 	}
 	rs := ripStateFrom(ctx)
 	fmt.Printf("Track failed (%s); retrying once.\n", track.Name)
+	logEdgeEvent("track_retry", map[string]any{
+		"scope":    "single_or_batch",
+		"track":    track.Name,
+		"track_id": track.ID,
+	})
 	prepareTrackRetry(track, rs.ripConfig())
 	next := runTrackAttempt(track, token, ctx)
 	if next != trackCancelled {
@@ -1517,6 +1533,13 @@ func reconcileRelease(releaseID, releaseName string, tracks []task.Track, select
 
 	if len(retryIndexes) > 0 && !rs.hasTrackHandler() {
 		fmt.Printf("Release check: %d/%d tracks complete; retrying %d failed track(s).\n", completed, len(selected), len(retryIndexes))
+		logEdgeEvent("release_retry_pass", map[string]any{
+			"release_id":  releaseID,
+			"release":     releaseName,
+			"completed":   completed,
+			"selected":    len(selected),
+			"retry_count": len(retryIndexes),
+		})
 		cfg := rs.ripConfig()
 		for _, idx := range retryIndexes {
 			prepareTrackRetry(&tracks[idx], cfg)
@@ -1587,6 +1610,13 @@ func reportReleaseGaps(releaseID, releaseName string, tracks []task.Track, selec
 	}
 	warning := fmt.Sprintf("%s: %d/%d track(s) missing after release check (%s)", releaseName, len(missing), len(selected), detail)
 	fmt.Println("Release incomplete:", warning)
+	logEdgeEvent("release_incomplete", map[string]any{
+		"release_id": releaseID,
+		"release":    releaseName,
+		"missing":    len(missing),
+		"selected":   len(selected),
+		"warning":    warning,
+	})
 	rs.recordReleaseWarning(warning)
 }
 
@@ -1980,6 +2010,10 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		// stream. runv3 talks to Apple with the local CDM and never touches the
 		// wrapper manager, so this can't affect concurrent rips.
 		fmt.Println("No FairPlay key; trying Widevine (runv3) fallback:", track.Name)
+		logEdgeEvent("widevine_fallback_attempt", map[string]any{
+			"track":    track.Name,
+			"track_id": track.ID,
+		})
 		// Bound the fallback. runv3 has unbounded internal HTTP clients (GetWebplayback
 		// uses http.DefaultClient with no timeout and no ctx), so a stalled webplayback/
 		// license/segment fetch could hang this track forever — which blocks the
@@ -2017,7 +2051,14 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 			}
 			fmt.Println("Widevine fallback failed:", werr)
 			recordDownloadFailure(ctx, "%s: no FairPlay key; Widevine fallback failed: %v", track.Name, werr)
-			if isRetryableWidevineErr(werr) {
+			retryable := isRetryableWidevineErr(werr)
+			logEdgeEvent("widevine_fallback_failed", map[string]any{
+				"track":     track.Name,
+				"track_id":  track.ID,
+				"err":       werr,
+				"retryable": retryable,
+			})
+			if retryable {
 				ctr.Inc(&ctr.Error)
 				return trackRetryableFailure
 			}
@@ -2029,7 +2070,14 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 	if err != nil {
 		fmt.Println("Failed to download/decrypt:", err)
 		recordDownloadFailure(ctx, "%s: download/decrypt failed: %v", track.Name, err)
-		if strings.Contains(err.Error(), "wrapper HTTP") && strings.Contains(err.Error(), "Unavailable") {
+		unavailable := strings.Contains(err.Error(), "wrapper HTTP") && strings.Contains(err.Error(), "Unavailable")
+		logEdgeEvent("download_decrypt_failed", map[string]any{
+			"track":       track.Name,
+			"track_id":    track.ID,
+			"err":         err,
+			"unavailable": unavailable,
+		})
+		if unavailable {
 			ctr.Inc(&ctr.Unavailable)
 			return trackUnavailable
 		}
@@ -2046,6 +2094,12 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		if err := remuxAndVerifyAudio(ctx, dlPath, remuxPath, expectedDurSec); err != nil {
 			fmt.Printf("[remux/verify] Failed for %s: %v\n", track.Name, err)
 			recordDownloadFailure(ctx, "%s: %v", track.Name, err)
+			logEdgeEvent("remux_verify_failed", map[string]any{
+				"track":            track.Name,
+				"track_id":         track.ID,
+				"expected_dur_sec": expectedDurSec,
+				"err":              err,
+			})
 			ctr.Inc(&ctr.Error)
 			return trackRetryableFailure
 		}
@@ -2068,6 +2122,13 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 			if err := resampleToRedBook(ctx, dlPath, expectedDurSec, trackProgress); err != nil {
 				fmt.Println("Red Book resample failed:", err)
 				recordDownloadFailure(ctx, "%s: %v", track.Name, err)
+				logEdgeEvent("resample_verify_failed", map[string]any{
+					"track":           track.Name,
+					"track_id":        track.ID,
+					"src_bit_depth":   bd,
+					"src_sample_rate": sr,
+					"err":             err,
+				})
 				ctr.Inc(&ctr.Error)
 				return trackRetryableFailure
 			}
@@ -2330,12 +2391,23 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			}
 			if attempt == 1 && ctx.Err() == nil && !errors.Is(streamErr, wmclient.ErrNoFairPlayKey) {
 				fmt.Printf("Station stream failed (%v); retrying once.\n", streamErr)
+				logEdgeEvent("station_stream_retry", map[string]any{
+					"station_id": station.ID,
+					"station":    station.Name,
+					"attempt":    attempt,
+					"err":        streamErr,
+				})
 				continue
 			}
 			break
 		}
 		if streamErr != nil {
 			fmt.Println("Failed to download station stream.", streamErr)
+			logEdgeEvent("station_stream_failed", map[string]any{
+				"station_id": station.ID,
+				"station":    station.Name,
+				"err":        streamErr,
+			})
 			ctr.Error++
 			return streamErr
 		}
@@ -2405,6 +2477,11 @@ func ripStation(albumId string, token string, storefront string, ctx context.Con
 			trackIdx := i - 1
 			outcome := runTrackAttempt(&station.Tracks[trackIdx], token, ctx)
 			if outcome == trackRetryableFailure && ctx.Err() == nil {
+				logEdgeEvent("track_retry", map[string]any{
+					"scope":    "station_stream",
+					"track":    station.Tracks[trackIdx].Name,
+					"track_id": station.Tracks[trackIdx].ID,
+				})
 				rs.ctr().ReconcileErrorRetry()
 				prepareTrackRetry(&station.Tracks[trackIdx], cfg)
 				outcome = runTrackAttempt(&station.Tracks[trackIdx], token, ctx)
@@ -2845,6 +2922,11 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 			trackIdx := i - 1
 			outcomes[trackIdx] = runTrackAttempt(&album.Tracks[trackIdx], token, ctx)
 			if outcomes[trackIdx] == trackRetryableFailure && ctx.Err() == nil {
+				logEdgeEvent("track_retry", map[string]any{
+					"scope":    "album_stream",
+					"track":    album.Tracks[trackIdx].Name,
+					"track_id": album.Tracks[trackIdx].ID,
+				})
 				ctr.ReconcileErrorRetry()
 				prepareTrackRetry(&album.Tracks[trackIdx], cfg)
 				outcomes[trackIdx] = runTrackAttempt(&album.Tracks[trackIdx], token, ctx)
@@ -3125,6 +3207,11 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 			trackIdx := i - 1
 			outcome := runTrackAttempt(&playlist.Tracks[trackIdx], token, ctx)
 			if outcome == trackRetryableFailure && ctx.Err() == nil {
+				logEdgeEvent("track_retry", map[string]any{
+					"scope":    "playlist_stream",
+					"track":    playlist.Tracks[trackIdx].Name,
+					"track_id": playlist.Tracks[trackIdx].ID,
+				})
 				ctr.ReconcileErrorRetry()
 				prepareTrackRetry(&playlist.Tracks[trackIdx], cfg)
 				outcome = runTrackAttempt(&playlist.Tracks[trackIdx], token, ctx)
@@ -3331,6 +3418,10 @@ func main() {
 		Config.ConvertFormat = "flac"
 		Config.ConvertKeepOriginal = false
 		Config.ConvertSkipLossyToLossless = false
+	}
+	if bot_mode {
+		closeLogs := setupPersistentLogs()
+		defer closeLogs()
 	}
 
 	var initErr error
@@ -3567,6 +3658,10 @@ func mvDownloaderWithRetry(ctx context.Context, adamID string, saveDir string, t
 		return err
 	}
 	fmt.Printf("MV download failed (%v); retrying once.\n", err)
+	logEdgeEvent("mv_retry", map[string]any{
+		"adam_id": adamID,
+		"err":     err,
+	})
 	return mvDownloader(ctx, adamID, saveDir, token, storefront, track, progress)
 }
 
@@ -3638,6 +3733,12 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 		if probe, perr := probeMediaStreamsAndDuration(ctx, mvOutPath); perr != nil || !probe.HasVideo || !probe.HasAudio {
 			if !isInUse(mvOutPath) {
 				fmt.Println("Cached MV is missing required streams or unreadable; re-ripping fresh.")
+				logEdgeEvent("mv_probe_corrupt_cache", map[string]any{
+					"adam_id":   adamID,
+					"has_video": probe.HasVideo,
+					"has_audio": probe.HasAudio,
+					"err":       perr,
+				})
 				_ = os.Remove(mvOutPath)
 				exists = false
 			}
@@ -3766,12 +3867,23 @@ func mvDownloader(ctx context.Context, adamID string, saveDir string, token stri
 	if err := muxCmd.Run(); err != nil {
 		_ = os.Remove(mvOutPath)
 		fmt.Printf("MV mux failed: %v\n", err)
+		logEdgeEvent("mv_mux_failed", map[string]any{
+			"adam_id": adamID,
+			"name":    MVInfo.Data[0].Attributes.Name,
+			"err":     err,
+		})
 		return err
 	}
 	expectedMVDurSec := float64(MVInfo.Data[0].Attributes.DurationInMillis) / 1000.0
 	if err := verifyMuxedMV(ctx, mvOutPath, expectedMVDurSec); err != nil {
 		_ = os.Remove(mvOutPath)
 		fmt.Printf("MV verification failed: %v\n", err)
+		logEdgeEvent("mv_verify_failed", map[string]any{
+			"adam_id":          adamID,
+			"name":             MVInfo.Data[0].Attributes.Name,
+			"expected_dur_sec": expectedMVDurSec,
+			"err":              err,
+		})
 		return err
 	}
 	fmt.Printf("\rMV Remuxed.   \n")

@@ -74,6 +74,36 @@ cp .env.example .env
 - **Restore is automatic.** On boot, if `telegram-state.json` is missing/empty but one or more `karen-state-*.json` backups sit in the state dir, `loadState` → `restoreFromBackupLocked` loads the newest (dates sort lexically) and promotes it to `telegram-state.json`. So a migration is just: drop the backup file in `bot/state/` before first boot. (Manual restore — renaming the backup to `telegram-state.json` yourself — still works and is equivalent.)
 - Legacy orphans: old `bot/telegram-cache.json` / `bot/telegram-state.json` host files (pre-dir-mount) are unused; harmless, can be `rm`'d on the VPS.
 
+## Persistent logs & edge-case analysis (`bot/state/logs/`)
+- **Where logs live:** `./bot/state/logs/` on the host (`/app/state/logs/` inside `karen-bot`), inside the same bind-mounted `state/` directory so logs **survive container rebuilds, restarts, and deploys**. Implemented in `bot/logging.go` (enabled in `--bot` mode only; CLI mode is untouched).
+  - `bot.log` (plus `bot.log.1`–`.5`, `10 MiB × 6` ≈ 60 MiB max) — full stream of `stdout`/`stderr` (`fmt.Print*`, `log.*`, and `gotd` `zap` logs) with ISO8601 UTC timestamps and `[stdout]`/`[stderr]` tags. Carriage-return (`\r`) progress overwrites are collapsed; unterminated lines are capped at 64 KiB.
+  - `events.jsonl` (plus `events.jsonl.1`–`.3`, `5 MiB × 4` ≈ 20 MiB max) — compact JSON Lines log containing **only** retries, fallbacks, verification failures, panics, and warnings so rare edge cases don't get rotated out by verbose segment logs.
+- **Permissions & redaction:** files are `0644` (host-readable without `sudo`, matching `karen.db` and `telegram-state.json`). Bot tokens, `Bearer` tokens, `media-user-token`, API hash, and `GH_STOP_TOKEN` are redacted before writing.
+- **Container logs:** `docker-compose.yml` caps Docker's `json-file` driver on `bot` at `max-size: "10m"`, `max-file: "5"`. Container recreation still wipes Docker's own log store, so prefer `bot/state/logs/` for post-mortems. `karen-wrapper-manager` logs are only in `docker logs karen-wrapper-manager` (not persisted to `bot/state/logs/`).
+- **Telegram command:** `/logs` (or `/logs events`), `/logs bot`, `/logs tail [N]`, `/logs status`. Uploads snapshot files (capped below 45 MiB on a line boundary) so sending never races rotation.
+- **Structured `events.jsonl` event names:**
+  - Explicit (`logEdgeEvent` in `bot/main.go`): `wrapper_retry`, `track_panic`, `track_retry` (`scope`: `single_or_batch` | `album_stream` | `playlist_stream` | `station_stream`), `release_retry_pass`, `release_incomplete`, `widevine_fallback_attempt`, `widevine_fallback_failed`, `download_decrypt_failed`, `remux_verify_failed`, `resample_verify_failed`, `station_stream_retry`, `station_stream_failed`, `mv_retry`, `mv_probe_corrupt_cache`, `mv_mux_failed`, `mv_verify_failed`.
+  - Auto-mirrored (`console_anomaly` in `bot/logging.go`): unmatched warnings/errors from lower-level packages (`wmclient`, `runv3`, `convert`, `lyrics`, `gotd` `\twarn\tgotd`/`\terror\tgotd`/`\tdpanic\tgotd`/`\tpanic\tgotd`, `FLOOD_WAIT`, `forcibly closed`, `pong missed`, corrupt state/cache loads, SQLite open failures).
+- **How to analyze:**
+  ```bash
+  # Summary of event counts across all rotated events logs
+  jq -r '.event' bot/state/logs/events.jsonl* 2>/dev/null | sort | uniq -c | sort -rn
+
+  # Recent 20 edge-case events (pretty-printed)
+  tail -n 20 bot/state/logs/events.jsonl | jq .
+
+  # Filter by event type or track ID
+  jq 'select(.event=="remux_verify_failed" or .event=="widevine_fallback_failed")' bot/state/logs/events.jsonl*
+  jq 'select(.track_id=="123456789")' bot/state/logs/events.jsonl*
+
+  # Correlate a timestamp window in the full bot log
+  grep -C 5 "2026-12-28T16:22:" bot/state/logs/bot.log
+
+  # Inspect raw wrapper-manager logs around a failure (live container only)
+  docker logs --since 1h karen-wrapper-manager
+  ```
+- **Shutdown flushing:** `defer closeLogs()` in `main()` and `flushAndClosePersistentLogs()` in `adminRestart` restore `stdout`/`stderr`, close pipes, and flush trailing lines (2s cap) before exit.
+
 ## Docker services
 - `docker-compose.yml` (tracked) defines the bot. `docker-compose.override.yml` (generated, gitignored) adds `karen-wrapper-manager`, port `127.0.0.1:8080`, and the fresh `wm-data-v3` volume.
 - The old `wm-data-N` volumes are intentionally not deleted during migration and can be retained for rollback.
