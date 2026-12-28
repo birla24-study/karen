@@ -425,8 +425,8 @@ func validateFragmentForTrack(frag *mp4.Fragment, trex *mp4.TrexBox, trackID uin
 	if frag == nil || frag.Moof == nil || frag.Mdat == nil {
 		return fmt.Errorf("segment %d (frag %d): incomplete fragment (missing moof/mdat)", segIdx, fragIdx)
 	}
-	if trex == nil {
-		return fmt.Errorf("segment %d (frag %d): missing trex for track %d", segIdx, fragIdx, trackID)
+	if trex == nil && len(frag.Moof.Trafs) > 1 {
+		return fmt.Errorf("segment %d (frag %d): missing trex for track %d in multi-track fragment", segIdx, fragIdx, trackID)
 	}
 	var traf *mp4.TrafBox
 	for _, candidate := range frag.Moof.Trafs {
@@ -445,7 +445,7 @@ func validateFragmentForTrack(frag *mp4.Fragment, trex *mp4.TrexBox, trackID uin
 	var defaultSampleSize uint32
 	if tfhd.HasDefaultSampleSize() {
 		defaultSampleSize = tfhd.DefaultSampleSize
-	} else {
+	} else if trex != nil {
 		defaultSampleSize = trex.DefaultSampleSize
 	}
 	mdatLen := uint64(len(frag.Mdat.Data))

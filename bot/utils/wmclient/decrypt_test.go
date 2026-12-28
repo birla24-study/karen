@@ -227,9 +227,16 @@ func TestValidateFragmentForTrack(t *testing.T) {
 	if err := validateFragmentForTrack(f, trex, 1, 0, 0); err != nil {
 		t.Fatalf("unexpected error for valid fragment: %v", err)
 	}
-	if err := validateFragmentForTrack(f, nil, 1, 0, 0); err == nil {
-		t.Fatal("expected error when trex is nil")
+	// Single-track fragment without trex is valid (Apple ALAC often omits mvex/trex).
+	if err := validateFragmentForTrack(f, nil, 1, 0, 0); err != nil {
+		t.Fatalf("unexpected error for single-track fragment without trex: %v", err)
 	}
+	// Multi-track fragment without trex must fail so mp4ff cannot read the wrong traf.
+	f.Moof.Trafs = append(f.Moof.Trafs, &mp4.TrafBox{Tfhd: mp4.CreateTfhd(2)})
+	if err := validateFragmentForTrack(f, nil, 2, 0, 0); err == nil {
+		t.Fatal("expected error when trex is nil on multi-track fragment")
+	}
+	f.Moof.Trafs = f.Moof.Trafs[:1]
 	// Truncate mdat payload to verify bounds check catches it before GetFullSamples panics.
 	f.Mdat.Data = f.Mdat.Data[:4]
 	if err := validateFragmentForTrack(f, trex, 1, 0, 0); err == nil {
