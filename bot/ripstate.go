@@ -111,6 +111,15 @@ type RipState struct {
 	streamedMetas   []AudioMeta
 	collectionTitle string
 	releasesDone    atomic.Int64
+
+	// --- resume / checkpoint state ---
+	TransferID     string
+	skipMu         sync.RWMutex
+	skipTrackIDs   map[string]bool
+	skipAlbumIDs   map[string]bool
+	skippedTracks  atomic.Int64
+	onAlbumDone    func(albumID string)
+	onTotalPlanned func(total int)
 }
 
 type probedAudioSpec struct {
@@ -547,7 +556,8 @@ func (rs *RipState) planTracks(n int) {
 	if rs == nil || n <= 0 || rs.plannedTracksFixed.Load() {
 		return
 	}
-	rs.totalTracks.Add(int64(n))
+	total := int(rs.totalTracks.Add(int64(n)))
+	rs.notifyTotalPlanned(total)
 }
 
 // setPlannedTracks fixes the rip's total planned track count up front (e.g. a
@@ -559,6 +569,89 @@ func (rs *RipState) setPlannedTracks(n int) {
 	}
 	rs.totalTracks.Store(int64(n))
 	rs.plannedTracksFixed.Store(true)
+	rs.notifyTotalPlanned(n)
+}
+
+func (rs *RipState) setSkipIDs(trackIDs, albumIDs map[string]bool) {
+	if rs == nil {
+		return
+	}
+	rs.skipMu.Lock()
+	rs.skipTrackIDs = trackIDs
+	rs.skipAlbumIDs = albumIDs
+	rs.skipMu.Unlock()
+}
+
+func (rs *RipState) shouldSkipTrack(trackID string) bool {
+	if rs == nil || trackID == "" {
+		return false
+	}
+	rs.skipMu.RLock()
+	skip := rs.skipTrackIDs[trackID]
+	rs.skipMu.RUnlock()
+	if skip {
+		rs.skippedTracks.Add(1)
+	}
+	return skip
+}
+
+func (rs *RipState) skippedCount() int {
+	if rs == nil {
+		return 0
+	}
+	return int(rs.skippedTracks.Load())
+}
+
+func (rs *RipState) shouldSkipAlbum(albumID string) bool {
+	if rs == nil || albumID == "" {
+		return false
+	}
+	rs.skipMu.RLock()
+	skip := rs.skipAlbumIDs[albumID]
+	rs.skipMu.RUnlock()
+	return skip
+}
+
+func (rs *RipState) setAlbumDoneHook(fn func(albumID string)) {
+	if rs == nil {
+		return
+	}
+	rs.skipMu.Lock()
+	rs.onAlbumDone = fn
+	rs.skipMu.Unlock()
+}
+
+func (rs *RipState) notifyAlbumDone(albumID string) {
+	if rs == nil || albumID == "" {
+		return
+	}
+	rs.skipMu.RLock()
+	fn := rs.onAlbumDone
+	rs.skipMu.RUnlock()
+	if fn != nil {
+		fn(albumID)
+	}
+}
+
+func (rs *RipState) setTotalPlannedHook(fn func(total int)) {
+	if rs == nil {
+		return
+	}
+	rs.skipMu.Lock()
+	rs.onTotalPlanned = fn
+	rs.skipMu.Unlock()
+}
+
+func (rs *RipState) notifyTotalPlanned(total int) {
+	if rs == nil || total <= 0 {
+		return
+	}
+	rs.skipMu.RLock()
+	fn := rs.onTotalPlanned
+	rs.skipMu.RUnlock()
+	if fn != nil {
+		fn(total)
+	}
 }
 
 func (rs *RipState) setCollectionTitle(title string) {

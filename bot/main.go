@@ -2409,7 +2409,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 	if rs.hasTrackHandler() {
 		for i := range album.Tracks {
 			i++
-			if rs.isDone(albumId, i) {
+			if rs.isDone(albumId, i) || rs.shouldSkipTrack(album.Tracks[i-1].ID) {
 				ctr.Inc(&ctr.Total)
 				ctr.Inc(&ctr.Success)
 				outcomes[i-1] = trackSucceeded
@@ -2443,7 +2443,7 @@ func ripAlbum(albumId string, token string, storefront string, urlArg_i string, 
 	var wg sync.WaitGroup
 	for i := range album.Tracks {
 		i++
-		if rs.isDone(albumId, i) {
+		if rs.isDone(albumId, i) || rs.shouldSkipTrack(album.Tracks[i-1].ID) {
 			ctr.Inc(&ctr.Total)
 			ctr.Inc(&ctr.Success)
 			outcomes[i-1] = trackSucceeded
@@ -2690,7 +2690,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 		rs.planTracks(len(selected))
 		for i := range playlist.Tracks {
 			i++
-			if rs.isDone(playlistId, i) {
+			if rs.isDone(playlistId, i) || rs.shouldSkipTrack(playlist.Tracks[i-1].ID) {
 				ctr.Inc(&ctr.Total)
 				ctr.Inc(&ctr.Success)
 				rs.trackDone()
@@ -2728,7 +2728,7 @@ func ripPlaylist(playlistId string, token string, storefront string, forceAAC bo
 	var wg sync.WaitGroup
 	for i := range playlist.Tracks {
 		i++
-		if rs.isDone(playlistId, i) {
+		if rs.isDone(playlistId, i) || rs.shouldSkipTrack(playlist.Tracks[i-1].ID) {
 			ctr.Inc(&ctr.Total)
 			ctr.Inc(&ctr.Success)
 			rs.trackDone()

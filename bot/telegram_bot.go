@@ -195,6 +195,8 @@ type dlFlags struct {
 
 type downloadRequest struct {
 	taskID          string
+	transferID      string
+	transfer        *transferSpec
 	chatID          int64
 	replyToID       int
 	single          bool
@@ -591,6 +593,7 @@ func newTelegramBot(token, appleToken string) *TelegramBot {
 	}
 	bot.loadCache()
 	bot.loadState()
+	bot.initResumeTracking()
 	bot.startDownloadWorker()
 	bot.startPurgeRoutine()
 	return bot
@@ -1404,6 +1407,8 @@ func (b *TelegramBot) handleCallback(cb *CallbackQuery) {
 		alert = b.handleCodespaceCallback(cb, strings.TrimPrefix(data, "cs:"))
 	} else if strings.HasPrefix(data, "purge:") {
 		alert = b.handlePurgeCallback(cb, strings.TrimPrefix(data, "purge:"))
+	} else if strings.HasPrefix(data, "resume:") {
+		alert = b.handleResumeCallback(cb, strings.TrimPrefix(data, "resume:"))
 	}
 	if alert != "" {
 		_ = b.answerCallbackAlert(cb.ID, alert)
@@ -1730,6 +1735,8 @@ func (b *TelegramBot) handleCommand(chatID int64, cmd string, args []string, rep
 		b.promptSearchType(chatID, query, replyToID)
 	case "purge", "clean", "delete":
 		b.sendPurgeMenu(chatID, replyToID)
+	case "resume":
+		b.handleResumeCommand(chatID, replyToID)
 	case "sys":
 		go b.handleSysStatus(chatID, replyToID)
 	case "stopall":
@@ -2077,14 +2084,25 @@ func (b *TelegramBot) queueDownloadSongWithReply(chatID int64, storefront string
 	if !noCache && b.trySendCachedTrack(chatID, replyToID, songID, format, tier) {
 		return
 	}
-	b.enqueueDownload(chatID, replyToID, 0, true, format, transferModeTelegramIndividual, "", noCache, func(ctx context.Context) error {
+	spec := &transferSpec{
+		kind:     "song",
+		sourceID: songID,
+		params: TransferParams{
+			Storefront: storefront,
+			ForceAAC:   forceAAC,
+			ForceAtmos: forceAtmos,
+			ForceFlac:  forceFlac,
+			NoCache:    noCache,
+			Single:     true,
+		},
+	}
+	b.enqueueDownloadWithTransfer(chatID, replyToID, 0, true, format, transferModeTelegramIndividual, "", noCache, spec, func(rs *RipState) {
 		if forceAtmos {
-			if rs := ripStateFrom(ctx); rs != nil {
-				rs.Atmos = true
-			}
+			rs.Atmos = true
 		}
+	}, func(ctx context.Context) error {
 		return ripSong(songID, b.appleToken, storefront, forceAAC, ctx)
-	})
+	}, nil)
 }
 
 func (b *TelegramBot) queueInlineSongDownload(chatID int64, songID string, inlineMessageID string) {
@@ -2148,9 +2166,18 @@ func (b *TelegramBot) enqueueMvDownload(chatID int64, storefront string, mvID st
 	if saveDir == "" {
 		saveDir = "."
 	}
-	b.enqueueDownload(chatID, replyToID, statusMessageID, true, "", transferMode, "", noCache, func(ctx context.Context) error {
+	spec := &transferSpec{
+		kind:     "mv",
+		sourceID: mvID,
+		params: TransferParams{
+			Storefront: storefront,
+			NoCache:    noCache,
+			Single:     true,
+		},
+	}
+	b.enqueueDownloadWithTransfer(chatID, replyToID, statusMessageID, true, "", transferMode, "", noCache, spec, nil, func(ctx context.Context) error {
 		return mvDownloader(ctx, mvID, saveDir, b.appleToken, storefront, nil, nil)
-	})
+	}, nil)
 }
 
 func (b *TelegramBot) enqueueBulkItem(item bulkItem, fl dlFlags, chatID int64, replyToID int) {
@@ -2424,13 +2451,24 @@ func (b *TelegramBot) enqueueAlbumDownload(chatID int64, storefront string, albu
 	}
 	storefront = resolveStorefront(storefront)
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
-	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, albumID, noCache, func(ctx context.Context) error {
-		rs := ripStateFrom(ctx)
-		if forceAtmos && rs != nil {
+	spec := &transferSpec{
+		kind:     "album",
+		sourceID: albumID,
+		params: TransferParams{
+			Storefront: storefront,
+			ForceAAC:   forceAAC,
+			ForceAtmos: forceAtmos,
+			ForceFlac:  forceFlac,
+			NoCache:    noCache,
+		},
+	}
+	b.enqueueDownloadWithTransfer(chatID, replyToID, statusMessageID, false, format, transferMode, albumID, noCache, spec, func(rs *RipState) {
+		if forceAtmos {
 			rs.Atmos = true
 		}
+	}, func(ctx context.Context) error {
 		return ripAlbum(albumID, b.appleToken, storefront, "", forceAAC, ctx)
-	})
+	}, nil)
 }
 
 func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, storefront string, playlistID string, replyToID int, statusMessageID int, transferMode string, forceAAC bool, forceAtmos bool, forceFlac bool, noCache bool) {
@@ -2440,13 +2478,24 @@ func (b *TelegramBot) enqueuePlaylistDownload(chatID int64, storefront string, p
 	}
 	storefront = resolveStorefront(storefront)
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
-	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, playlistID, noCache, func(ctx context.Context) error {
-		rs := ripStateFrom(ctx)
-		if forceAtmos && rs != nil {
+	spec := &transferSpec{
+		kind:     "playlist",
+		sourceID: playlistID,
+		params: TransferParams{
+			Storefront: storefront,
+			ForceAAC:   forceAAC,
+			ForceAtmos: forceAtmos,
+			ForceFlac:  forceFlac,
+			NoCache:    noCache,
+		},
+	}
+	b.enqueueDownloadWithTransfer(chatID, replyToID, statusMessageID, false, format, transferMode, playlistID, noCache, spec, func(rs *RipState) {
+		if forceAtmos {
 			rs.Atmos = true
 		}
+	}, func(ctx context.Context) error {
 		return ripPlaylist(playlistID, b.appleToken, storefront, forceAAC, ctx)
-	})
+	}, nil)
 }
 
 // enqueueStationDownload queues an Apple Music radio/station rip.
@@ -2457,17 +2506,27 @@ func (b *TelegramBot) enqueueStationDownload(chatID int64, storefront string, st
 	}
 	storefront = resolveStorefront(storefront)
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
-	b.enqueueDownload(chatID, replyToID, statusMessageID, false, format, transferMode, "", noCache, func(ctx context.Context) error {
-		if rs := ripStateFrom(ctx); rs != nil {
-			if forceAtmos {
-				rs.Atmos = true
-			}
-			if forceAAC {
-				rs.AAC = true
-			}
+	spec := &transferSpec{
+		kind:     "station",
+		sourceID: stationID,
+		params: TransferParams{
+			Storefront: storefront,
+			ForceAAC:   forceAAC,
+			ForceAtmos: forceAtmos,
+			ForceFlac:  forceFlac,
+			NoCache:    noCache,
+		},
+	}
+	b.enqueueDownloadWithTransfer(chatID, replyToID, statusMessageID, false, format, transferMode, "", noCache, spec, func(rs *RipState) {
+		if forceAtmos {
+			rs.Atmos = true
 		}
+		if forceAAC {
+			rs.AAC = true
+		}
+	}, func(ctx context.Context) error {
 		return ripStation(stationID, b.appleToken, storefront, ctx)
-	})
+	}, nil)
 }
 
 func (b *TelegramBot) queueDownloadArtwork(chatID int64, link string, replyToID int) {
@@ -2492,7 +2551,14 @@ func (b *TelegramBot) enqueueDownloadWithAfter(chatID int64, replyToID int, stat
 }
 
 func (b *TelegramBot) enqueueDownloadConfigured(chatID int64, replyToID int, statusMessageID int, single bool, format string, transferMode string, albumID string, noCache bool, setupRip func(*RipState), fn func(ctx context.Context) error, after func()) bool {
+	return b.enqueueDownloadWithTransfer(chatID, replyToID, statusMessageID, single, format, transferMode, albumID, noCache, nil, setupRip, fn, after)
+}
+
+func (b *TelegramBot) enqueueDownloadWithTransfer(chatID int64, replyToID int, statusMessageID int, single bool, format string, transferMode string, albumID string, noCache bool, spec *transferSpec, setupRip func(*RipState), fn func(ctx context.Context) error, after func()) bool {
 	taskID := generateTaskID()
+	if spec != nil && spec.reuseID != "" {
+		taskID = spec.reuseID
+	}
 	ctx, cancelFn := context.WithCancel(context.Background())
 	var prefsCopy *UserPrefs
 	if b != nil && b.hasGlobalPrefs() {
@@ -2501,6 +2567,7 @@ func (b *TelegramBot) enqueueDownloadConfigured(chatID int64, replyToID int, sta
 	}
 	req := &downloadRequest{
 		taskID:          taskID,
+		transfer:        spec,
 		chatID:          chatID,
 		replyToID:       replyToID,
 		single:          single,
@@ -2516,6 +2583,13 @@ func (b *TelegramBot) enqueueDownloadConfigured(chatID int64, replyToID int, sta
 		cancel:          cancelFn,
 		statusMessageID: statusMessageID,
 	}
+	var preCreatedID string
+	if spec != nil {
+		req.transferID = b.recordTransferQueued(spec, taskID, chatID, replyToID, format, transferMode)
+		if spec.reuseID == "" {
+			preCreatedID = req.transferID
+		}
+	}
 	b.queueMu.Lock()
 	inProgress := b.inProgress
 	queueLen := len(b.queuedReqs)
@@ -2529,6 +2603,9 @@ func (b *TelegramBot) enqueueDownloadConfigured(chatID int64, replyToID int, sta
 	}
 	if queueLen >= queueCap {
 		b.queueMu.Unlock()
+		if preCreatedID != "" && b.db != nil {
+			_ = b.db.DeleteTransfer(preCreatedID)
+		}
 		if cancelFn != nil {
 			cancelFn()
 		}
@@ -2847,10 +2924,12 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	transferMode := req.transferMode
 
 	if req.ctx != nil && req.ctx.Err() != nil {
+		b.setTransferStatus(req.transferID, transferStatusCancelled, "")
 		return
 	}
 
 	if err := ensureDiskSpace(Config.AlacSaveFolder, 512<<20); err != nil {
+		b.setTransferStatus(req.transferID, transferStatusFailed, err.Error())
 		_ = b.sendMessageWithReply(chatID, "Cannot start download: "+err.Error(), nil, replyToID)
 		return
 	}
@@ -2868,6 +2947,20 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 		rs.NoCache = req.noCache
 		rs.Song = single
 		rs.Prefs = req.prefs
+	}
+	if req.transferID != "" {
+		rs.TransferID = req.transferID
+		if req.transfer != nil && (len(req.transfer.skipTrackIDs) > 0 || len(req.transfer.skipAlbumIDs) > 0) {
+			rs.setSkipIDs(req.transfer.skipTrackIDs, req.transfer.skipAlbumIDs)
+		}
+		tid := req.transferID
+		rs.setAlbumDoneHook(func(albumID string) {
+			b.recordTransferAlbumDone(tid, albumID)
+		})
+		rs.setTotalPlannedHook(func(total int) {
+			b.setTransferTotal(tid, total)
+		})
+		b.setTransferStatus(tid, transferStatusRunning, "")
 	}
 	if req.setupRip != nil {
 		req.setupRip(rs)
@@ -2969,9 +3062,17 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 				}
 			}
 			if isVideoFile(path) {
-				return b.deliverStreamedVideo(chatID, path, replyToID, status, tctx)
+				ok := b.deliverStreamedVideo(chatID, path, replyToID, status, tctx)
+				if ok && rs.TransferID != "" && meta.TrackID != "" {
+					b.recordTransferTrackDone(rs.TransferID, meta.TrackID, chatID, 0)
+				}
+				return ok
 			}
-			return b.deliverStreamedAudioTrack(chatID, path, format, meta, hasMeta, status, rs, tctx)
+			ok, msgID := b.deliverStreamedAudioTrack(chatID, path, format, meta, hasMeta, status, rs, tctx)
+			if ok && rs.TransferID != "" && meta.TrackID != "" {
+				b.recordTransferTrackDone(rs.TransferID, meta.TrackID, chatID, msgID)
+			}
+			return ok
 		})
 	}
 
@@ -2980,6 +3081,14 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 	if err != nil {
 		fmt.Printf("rip failed (chat %d, task %s): %v\n", chatID, req.taskID, err)
 		status.UpdateSync(friendlyTaskError("Download failed", err), 0, 0)
+		if errors.Is(err, context.Canceled) || rctx.Err() != nil {
+			b.setTransferStatus(req.transferID, transferStatusCancelled, "")
+		} else if isAppleRateLimitErr(err) {
+			// Leave rate-limited transfers resumable instead of failed.
+			b.setTransferStatus(req.transferID, transferStatusInterrupted, err.Error())
+		} else {
+			b.setTransferStatus(req.transferID, transferStatusFailed, err.Error())
+		}
 		if isAppleRateLimitErr(err) {
 			b.sendAppleRateLimitNotice(chatID, replyToID)
 		}
@@ -3000,6 +3109,7 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 		for _, p := range paths {
 			if rctx.Err() != nil {
 				status.UpdateSync("Cancelled", 0, 0)
+				b.setTransferStatus(req.transferID, transferStatusCancelled, "")
 				return
 			}
 			if isAnimatedArtwork(p) {
@@ -3013,44 +3123,88 @@ func (b *TelegramBot) runDownload(req *downloadRequest) {
 			}
 			if isVideoFile(p) {
 				if b.deliverStreamedVideo(chatID, p, replyToID, status, rctx) {
+					if meta, ok := getDownloadedMeta(rctx, p); ok && rs.TransferID != "" && meta.TrackID != "" {
+						b.recordTransferTrackDone(rs.TransferID, meta.TrackID, chatID, 0)
+					}
 					rs.removeFlushedFiles([]string{p})
 				}
 				continue
 			}
 			meta, hasMeta := getDownloadedMeta(rctx, p)
-			if b.deliverStreamedAudioTrack(chatID, p, format, meta, hasMeta, status, rs, rctx) {
+			if ok, msgID := b.deliverStreamedAudioTrack(chatID, p, format, meta, hasMeta, status, rs, rctx); ok {
+				if rs.TransferID != "" && meta.TrackID != "" {
+					b.recordTransferTrackDone(rs.TransferID, meta.TrackID, chatID, msgID)
+				}
 				rs.removeFlushedFiles([]string{p})
 			}
 		}
 		status.Stop()
 		b.sendDeliverySummaryFromMetas(rctx, chatID, rs.streamedMetaList(), format, replyToID)
+		if rctx.Err() != nil {
+			b.setTransferStatus(req.transferID, transferStatusCancelled, "")
+		} else {
+			b.setTransferStatus(req.transferID, transferStatusDone, "")
+		}
 		return
 	}
 	ctr := rs.ctr()
 	if len(paths) == 0 {
+		if rctx.Err() != nil {
+			status.UpdateSync("Cancelled", 0, 0)
+			b.setTransferStatus(req.transferID, transferStatusCancelled, "")
+			return
+		}
+		if (rs.skippedCount() > 0 || rs.releasesDone.Load() > 0) && ctr.Error == 0 && ctr.Unavailable == 0 {
+			status.UpdateSync("✅ All tracks were already sent before shutdown.", 0, 0)
+			b.setTransferStatus(req.transferID, transferStatusDone, "")
+			return
+		}
 		if rs.hasRateLimitFailure() {
 			status.UpdateSync("No files were downloaded: Apple rate limit (429 Too Many Requests) — please stop sending requests and wait a few minutes.", 0, 0)
+			b.setTransferStatus(req.transferID, transferStatusInterrupted, "Apple rate limit (429)")
 			return
 		}
 		if summary := rs.failureSummary(); summary != "" {
 			status.UpdateSync("No files were downloaded: "+summary, 0, 0)
+			b.setTransferStatus(req.transferID, transferStatusFailed, summary)
 			return
 		}
 		if ctr.Error > 0 || ctr.Unavailable > 0 {
-			status.UpdateSync(fmt.Sprintf("No files were downloaded. Errors: %d, unavailable: %d.", ctr.Error, ctr.Unavailable), 0, 0)
+			msg := fmt.Sprintf("No files were downloaded. Errors: %d, unavailable: %d.", ctr.Error, ctr.Unavailable)
+			status.UpdateSync(msg, 0, 0)
+			b.setTransferStatus(req.transferID, transferStatusFailed, msg)
 			return
 		}
 		status.UpdateSync("No files were downloaded.", 0, 0)
+		b.setTransferStatus(req.transferID, transferStatusFailed, "no files were downloaded")
 		return
 	}
 
 	switch transferMode {
 	case transferModeMv:
-		b.deliverMusicVideo(chatID, paths[0], replyToID, status, rctx)
+		if b.deliverMusicVideo(chatID, paths[0], replyToID, status, rctx) {
+			if req.transferID != "" && req.transfer != nil && req.transfer.sourceID != "" {
+				b.recordTransferTrackDone(req.transferID, req.transfer.sourceID, chatID, 0)
+			}
+			b.setTransferStatus(req.transferID, transferStatusDone, "")
+		} else if rctx.Err() != nil {
+			b.setTransferStatus(req.transferID, transferStatusCancelled, "")
+		} else {
+			b.setTransferStatus(req.transferID, transferStatusFailed, "music video delivery failed")
+		}
 	case transferModeArt:
 		b.deliverArtwork(chatID, paths, replyToID, status, rctx)
 	default:
-		b.deliverTelegramIndividual(chatID, paths, replyToID, format, status, rctx)
+		if b.deliverTelegramIndividual(chatID, paths, replyToID, format, status, rctx) {
+			if req.transferID != "" && single && req.transfer != nil && req.transfer.sourceID != "" {
+				b.recordTransferTrackDone(req.transferID, req.transfer.sourceID, chatID, 0)
+			}
+			b.setTransferStatus(req.transferID, transferStatusDone, "")
+		} else if rctx.Err() != nil {
+			b.setTransferStatus(req.transferID, transferStatusCancelled, "")
+		} else {
+			b.setTransferStatus(req.transferID, transferStatusFailed, "delivery failed")
+		}
 	}
 }
 
@@ -3066,37 +3220,37 @@ func (b *TelegramBot) deliverStreamedVideo(chatID int64, path string, replyToID 
 	return false
 }
 
-func (b *TelegramBot) deliverStreamedAudioTrack(chatID int64, path, format string, meta AudioMeta, hasMeta bool, status *DownloadStatus, rs *RipState, ctx context.Context) bool {
+func (b *TelegramBot) deliverStreamedAudioTrack(chatID int64, path, format string, meta AudioMeta, hasMeta bool, status *DownloadStatus, rs *RipState, ctx context.Context) (bool, int) {
 	if ctx != nil && ctx.Err() != nil {
-		return false
+		return false, 0
 	}
 	phase := "Uploading"
 	if total := rs.plannedTrackTotal(); total > 1 {
 		phase = fmt.Sprintf("Uploading %d/%d", rs.streamedTracks()+1, total)
 	}
 	if b.mtproto != nil && b.mtproto.IsReady() {
-		ok, _ := b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx)
-		return ok
+		ok, msgID, _ := b.deliverSingleTrackWithPhaseMsgID(chatID, path, 0, format, meta, hasMeta, phase, status, ctx)
+		return ok, msgID
 	}
 	if info, err := os.Stat(path); err == nil && info.Size() <= b.maxFileBytes {
 		if err := b.sendAudioFile(ctx, chatID, path, 0, status, format); err == nil {
-			return true
+			return true, 0
 		}
 	}
-	return false
+	return false, 0
 }
 
 // deliverTelegramIndividual uploads tracks one at a time as standalone audio
 // messages via MTProto with cover art (ungrouped, never batched into a media group).
-func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, replyToID int, format string, status *DownloadStatus, ctx context.Context) {
+func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, replyToID int, format string, status *DownloadStatus, ctx context.Context) bool {
 	if ctx != nil && ctx.Err() != nil {
 		status.UpdateSync("Cancelled", 0, 0)
-		return
+		return false
 	}
 	if b.mtproto == nil || !b.mtproto.IsReady() {
 		// Fallback: try Bot API sendAudioFile for small files.
 		b.deliverTelegramIndividualFallback(chatID, paths, replyToID, format, status, ctx)
-		return
+		return ctx == nil || ctx.Err() == nil
 	}
 
 	sentAny := false
@@ -3137,12 +3291,12 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 		}
 		if ctx != nil && ctx.Err() != nil {
 			status.UpdateSync("Cancelled", 0, 0)
-			return
+			return false
 		}
 		if err := b.sendVideoFileMTProto(chatID, p, replyToID, status, ctx); err != nil {
 			if errors.Is(err, context.Canceled) {
 				status.UpdateSync("Cancelled", 0, 0)
-				return
+				return false
 			}
 			lastErr = err
 			fmt.Printf("MV delivery failed for %s: %v\n", filepath.Base(p), err)
@@ -3155,18 +3309,21 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 	for i, path := range audioPaths {
 		if ctx != nil && ctx.Err() != nil {
 			status.UpdateSync("Cancelled", 0, 0)
-			return
+			return false
 		}
 		meta, hasMeta := getDownloadedMeta(ctx, path)
 		phase := "Uploading"
 		if len(audioPaths) > 1 {
 			phase = fmt.Sprintf("Uploading %d/%d", i+1, len(audioPaths))
 		}
-		if ok, err := b.deliverSingleTrackWithPhase(chatID, path, 0, format, meta, hasMeta, phase, status, ctx); ok {
+		if ok, msgID, err := b.deliverSingleTrackWithPhaseMsgID(chatID, path, 0, format, meta, hasMeta, phase, status, ctx); ok {
 			sentAny = true
+			if rs := ripStateFrom(ctx); rs != nil && rs.TransferID != "" && meta.TrackID != "" {
+				b.recordTransferTrackDone(rs.TransferID, meta.TrackID, chatID, msgID)
+			}
 		} else if ctx != nil && ctx.Err() != nil {
 			status.UpdateSync("Cancelled", 0, 0)
-			return
+			return false
 		} else if err != nil {
 			lastErr = err
 		}
@@ -3175,16 +3332,22 @@ func (b *TelegramBot) deliverTelegramIndividual(chatID int64, paths []string, re
 	if sentAny {
 		status.Stop()
 		b.sendDeliverySummary(ctx, chatID, paths, format, replyToID)
-		return
+		return true
 	}
 	b.reportDeliveryFailure(chatID, replyToID, status, lastErr)
+	return false
 }
 
 // deliverSingleTrackWithPhase sends one track directly to the user via the main
 // MTProto client (using phase for the status board).
 func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, replyToID int, format string, meta AudioMeta, hasMeta bool, phase string, status *DownloadStatus, ctx context.Context) (bool, error) {
+	ok, _, err := b.deliverSingleTrackWithPhaseMsgID(chatID, path, replyToID, format, meta, hasMeta, phase, status, ctx)
+	return ok, err
+}
+
+func (b *TelegramBot) deliverSingleTrackWithPhaseMsgID(chatID int64, path string, replyToID int, format string, meta AudioMeta, hasMeta bool, phase string, status *DownloadStatus, ctx context.Context) (bool, int, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return false, ctx.Err()
+		return false, 0, ctx.Err()
 	}
 	title := filepath.Base(path)
 	performer := ""
@@ -3239,15 +3402,15 @@ func (b *TelegramBot) deliverSingleTrackWithPhase(chatID int64, path string, rep
 					ISRC:           meta.ISRC,
 				})
 			}
-			return true, nil
+			return true, sent.MessageID, nil
 		} else if ctx != nil && ctx.Err() != nil {
-			return false, ctx.Err()
+			return false, 0, ctx.Err()
 		} else {
 			fmt.Printf("direct MTProto upload failed for %s: %v\n", filepath.Base(path), err)
-			return false, err
+			return false, 0, err
 		}
 	}
-	return false, errors.New("MTProto client not ready")
+	return false, 0, errors.New("MTProto client not ready")
 }
 
 // deliverTelegramIndividualFallback sends tracks via Bot API (limited to maxFileBytes).
@@ -3451,10 +3614,10 @@ func mvBoardTitle(ctx context.Context, path string) string {
 // deliverMusicVideo sends a downloaded music video as a native Telegram video (inline
 // player + thumbnail), falling back to a document. The status board is
 // always resolved to a terminal state.
-func (b *TelegramBot) deliverMusicVideo(chatID int64, path string, replyToID int, status *DownloadStatus, ctx context.Context) {
+func (b *TelegramBot) deliverMusicVideo(chatID int64, path string, replyToID int, status *DownloadStatus, ctx context.Context) bool {
 	if ctx != nil && ctx.Err() != nil {
 		status.UpdateSync("Cancelled", 0, 0)
-		return
+		return false
 	}
 
 	// Give the board a real heading; MV progress flows through status.Update, which
@@ -3472,16 +3635,17 @@ func (b *TelegramBot) deliverMusicVideo(chatID int64, path string, replyToID int
 		err := b.sendVideoFileMTProto(chatID, path, replyToID, status, ctx)
 		if err == nil {
 			status.Stop()
-			return
+			return true
 		}
 		if errors.Is(err, context.Canceled) || (ctx != nil && ctx.Err() != nil) {
 			status.UpdateSync("Cancelled", 0, 0)
-			return
+			return false
 		}
 		b.reportDeliveryFailure(chatID, replyToID, status, err)
-		return
+		return false
 	}
 	b.reportDeliveryFailure(chatID, replyToID, status, fmt.Errorf("MV exceeds Telegram limit or MTProto is unavailable"))
+	return false
 }
 
 // deliverArtwork sends extracted artwork to Telegram: image files as photos and the
@@ -7141,11 +7305,13 @@ func (b *TelegramBot) cancelTask(chatID int64, taskID string, replyToID int) {
 	}
 	// Check queued tasks
 	found := false
+	var cancelledTransferID string
 	for i, req := range b.queuedReqs {
 		if req.taskID == taskID {
 			if req.cancel != nil {
 				req.cancel()
 			}
+			cancelledTransferID = req.transferID
 			b.queuedReqs = append(b.queuedReqs[:i], b.queuedReqs[i+1:]...)
 			found = true
 			break
@@ -7153,6 +7319,7 @@ func (b *TelegramBot) cancelTask(chatID int64, taskID string, replyToID int) {
 	}
 	b.queueMu.Unlock()
 	if found {
+		b.setTransferStatus(cancelledTransferID, transferStatusCancelled, "")
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("⛔ Queued task %s stopped.", taskID), nil, replyToID)
 	} else {
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("Task %s not found.", taskID), nil, replyToID)
@@ -7160,10 +7327,12 @@ func (b *TelegramBot) cancelTask(chatID int64, taskID string, replyToID int) {
 }
 
 // cancelAllTasksLocked cancels every in-flight unit of work — the active task
-// and everything queued — and returns how many it stopped. It assumes b.queueMu
-// is already held.
-func (b *TelegramBot) cancelAllTasksLocked() int {
+// and everything queued — and returns how many it stopped along with the
+// transfer IDs of removed queued jobs so callers can mark them cancelled after
+// releasing queueMu. It assumes b.queueMu is already held.
+func (b *TelegramBot) cancelAllTasksLocked() (int, []string) {
 	n := 0
+	var queuedTransferIDs []string
 	if b.activeReq != nil {
 		if b.activeReq.cancel != nil {
 			b.activeReq.cancel()
@@ -7174,18 +7343,24 @@ func (b *TelegramBot) cancelAllTasksLocked() int {
 		if req.cancel != nil {
 			req.cancel()
 		}
+		if req.transferID != "" {
+			queuedTransferIDs = append(queuedTransferIDs, req.transferID)
+		}
 		n++
 	}
 	b.queuedReqs = nil
-	return n
+	return n, queuedTransferIDs
 }
 
 // cancelAllTasks is the /stopall handler: admin-only blanket cancel of all running
 // and queued tasks, with a single summary reply.
 func (b *TelegramBot) cancelAllTasks(chatID int64, replyToID int) {
 	b.queueMu.Lock()
-	n := b.cancelAllTasksLocked()
+	n, queuedTransferIDs := b.cancelAllTasksLocked()
 	b.queueMu.Unlock()
+	for _, id := range queuedTransferIDs {
+		b.setTransferStatus(id, transferStatusCancelled, "")
+	}
 	if n == 0 {
 		_ = b.sendMessageWithReply(chatID, "No active or queued tasks to stop.", nil, replyToID)
 		return
@@ -7210,8 +7385,11 @@ func (b *TelegramBot) adminRestart(chatID int64, replyToID int) {
 	// self-skips on its busy / anyInUse() guards) and no rip is mid-decrypt on a
 	// wrapper we're about to cycle.
 	b.queueMu.Lock()
-	b.cancelAllTasksLocked()
+	_, queuedTransferIDs := b.cancelAllTasksLocked()
 	b.queueMu.Unlock()
+	for _, id := range queuedTransferIDs {
+		b.setTransferStatus(id, transferStatusCancelled, "")
+	}
 
 	// Give just-cancelled downloads a brief window to unwind and release in-use
 	// refs so the purge below can actually reclaim disk before exit.
@@ -7300,6 +7478,7 @@ func helpRich(panel string) string {
 | ` + "`/search <query>`" + ` | Search Apple Music (or type a name directly in DM) |
 | ` + "`/check <link>`" + ` | Inspect a link: track count + metadata, or an artist breakdown |
 | ` + "`/status`" + ` · ` + "`/queue`" + ` | Show the active task and queue |
+| ` + "`/resume`" + ` | Resume downloads interrupted by a stop/restart |
 | ` + "`/settings`" + ` | Configure global rip settings (all buttons) |
 | ` + "`/stop_<id>`" + ` | Cancel a running or queued download |
 | ` + "`/help`" + ` | Show this card |
@@ -7366,6 +7545,7 @@ Commands:
 /search <query>      search Apple Music (or type a name directly in DM)
 /check <link>        inspect a link: track count + metadata, or artist breakdown
 /status or /queue    show the active task and queue
+/resume              resume downloads interrupted by a stop/restart
 /settings            configure global rip settings (buttons)
 /stop_<id>           cancel a running or queued download
 /help                show this message
@@ -7410,7 +7590,7 @@ Rips lossless ALAC, Dolby Atmos, and AAC from Apple Music straight to your chat.
 
 Quick start: paste an Apple Music link directly or send /dl <apple-music-link>.
 
-Commands: /dl, /check, /status, /settings, /stop_<id>, /help
+Commands: /dl, /check, /status, /resume, /settings, /stop_<id>, /help
 Set your defaults in /settings.
 `)
 	}

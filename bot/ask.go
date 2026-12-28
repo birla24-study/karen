@@ -514,25 +514,47 @@ func (b *TelegramBot) handleAskCallback(cb *CallbackQuery, choice string) string
 		rs.UseWebPlayback = target.UseWebPlayback
 	}
 
+	baseParams := TransferParams{
+		Storefront:     p.storefront,
+		Label:          p.title,
+		ForceAAC:       target.AAC,
+		ForceAtmos:     target.Atmos,
+		ForceFlac:      target.Flac,
+		NoCache:        p.noCache,
+		TargetAudio:    target.TargetAudio,
+		ForceRedBook:   target.RedBook,
+		UseWebPlayback: target.UseWebPlayback,
+	}
+
 	switch p.kind {
 	case "song":
-		b.enqueueDownloadConfigured(chatID, p.replyToID, 0, true, format, transferModeTelegramIndividual, "", p.noCache, setup, func(ctx context.Context) error {
+		baseParams.Single = true
+		spec := &transferSpec{kind: "song", sourceID: p.id, params: baseParams}
+		b.enqueueDownloadWithTransfer(chatID, p.replyToID, 0, true, format, transferModeTelegramIndividual, "", p.noCache, spec, setup, func(ctx context.Context) error {
 			return ripSong(p.id, b.appleToken, p.storefront, target.AAC, ctx)
 		}, nil)
 	case "album":
-		b.enqueueDownloadConfigured(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, p.id, p.noCache, setup, func(ctx context.Context) error {
+		spec := &transferSpec{kind: "album", sourceID: p.id, params: baseParams}
+		b.enqueueDownloadWithTransfer(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, p.id, p.noCache, spec, setup, func(ctx context.Context) error {
 			return ripAlbum(p.id, b.appleToken, p.storefront, "", target.AAC, ctx)
 		}, nil)
 	case "playlist":
-		b.enqueueDownloadConfigured(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, p.id, p.noCache, setup, func(ctx context.Context) error {
+		spec := &transferSpec{kind: "playlist", sourceID: p.id, params: baseParams}
+		b.enqueueDownloadWithTransfer(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, p.id, p.noCache, spec, setup, func(ctx context.Context) error {
 			return ripPlaylist(p.id, b.appleToken, p.storefront, target.AAC, ctx)
 		}, nil)
 	case "station":
-		b.enqueueDownloadConfigured(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, "", p.noCache, setup, func(ctx context.Context) error {
+		spec := &transferSpec{kind: "station", sourceID: p.id, params: baseParams}
+		b.enqueueDownloadWithTransfer(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, "", p.noCache, spec, setup, func(ctx context.Context) error {
 			return ripStation(p.id, b.appleToken, p.storefront, ctx)
 		}, nil)
 	case "artist":
-		b.enqueueDownloadConfigured(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+p.id, p.noCache, setup, func(ctx context.Context) error {
+		prefs := b.getGlobalPrefs()
+		baseParams.Section = p.artistSection
+		baseParams.Label = p.artistLabel
+		baseParams.SkipDeluxe = prefs.ArtistSkipDeluxe != nil && *prefs.ArtistSkipDeluxe
+		spec := &transferSpec{kind: "artist", sourceID: p.id, params: baseParams}
+		b.enqueueDownloadWithTransfer(chatID, p.replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+p.id, p.noCache, spec, setup, func(ctx context.Context) error {
 			return b.executeArtistRip(ctx, p.artistAlbums, p.storefront, target.AAC, p.artistLabel)
 		}, nil)
 		_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → Telegram).", p.artistLabel, len(p.artistAlbums)), nil, p.replyToID)

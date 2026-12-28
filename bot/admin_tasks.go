@@ -924,6 +924,13 @@ func (b *TelegramBot) executeArtistRip(ctx context.Context, albums []ampapi.Arti
 		if alb.ID == "" {
 			continue
 		}
+		if rs.shouldSkipAlbum(alb.ID) {
+			rs.markReleaseDelivered()
+			for j := 0; j < alb.TrackCount; j++ {
+				rs.trackDone()
+			}
+			continue
+		}
 		if err := ripAlbum(alb.ID, b.appleToken, storefront, "", forceAAC, ctx); err != nil {
 			name := strings.TrimSpace(alb.Name)
 			if name == "" {
@@ -936,6 +943,9 @@ func (b *TelegramBot) executeArtistRip(ctx context.Context, albums []ampapi.Arti
 			rs.recordReleaseWarning(fmt.Sprintf("%s: %v", name, err))
 		} else {
 			rs.markReleaseDelivered()
+			if ctx.Err() == nil {
+				rs.notifyAlbumDone(alb.ID)
+			}
 		}
 	}
 	return nil
@@ -945,13 +955,29 @@ func (b *TelegramBot) executeArtistRip(ctx context.Context, albums []ampapi.Arti
 // delivering each track 1-by-1 directly to Telegram and freeing disk as it goes.
 func (b *TelegramBot) runArtistRip(chatID int64, storefront, artistID, section string, albums []ampapi.ArtistSectionItem, replyToID int, forceAAC, forceAtmos, forceFlac, noCache bool, label string) {
 	format := b.resolveFormat(forceAAC, forceAtmos, forceFlac)
-	b.enqueueDownload(chatID, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, noCache, func(ctx context.Context) error {
-		rs := ripStateFrom(ctx)
-		if forceAtmos && rs != nil {
+	prefs := b.getGlobalPrefs()
+	skipDeluxe := prefs.ArtistSkipDeluxe != nil && *prefs.ArtistSkipDeluxe
+	spec := &transferSpec{
+		kind:     "artist",
+		sourceID: artistID,
+		params: TransferParams{
+			Storefront: storefront,
+			Section:    section,
+			Label:      label,
+			ForceAAC:   forceAAC,
+			ForceAtmos: forceAtmos,
+			ForceFlac:  forceFlac,
+			NoCache:    noCache,
+			SkipDeluxe: skipDeluxe,
+		},
+	}
+	b.enqueueDownloadWithTransfer(chatID, replyToID, 0, false, format, transferModeTelegramIndividual, "artist:"+artistID, noCache, spec, func(rs *RipState) {
+		if forceAtmos {
 			rs.Atmos = true
 		}
+	}, func(ctx context.Context) error {
 		return b.executeArtistRip(ctx, albums, storefront, forceAAC, label)
-	})
+	}, nil)
 	_ = b.sendMessageWithReply(chatID, fmt.Sprintf("📀 Queued %s (%d releases → Telegram).", label, len(albums)), nil, replyToID)
 }
 
