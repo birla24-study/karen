@@ -593,18 +593,123 @@ func parseReleaseDate(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// sortAndDedupeArtistReleases removes duplicate release IDs and sorts releases
-// chronologically (oldest first). Undated entries sort last, with deterministic
-// tie-breaking on name and ID.
+func artistReleaseKey(artistName, name string) string {
+	normName := strings.Join(strings.Fields(strings.ToLower(name)), " ")
+	if normName == "" {
+		return ""
+	}
+	normArtist := strings.Join(strings.Fields(strings.ToLower(artistName)), " ")
+	return normArtist + "\x00" + normName
+}
+
+func contentRatingRank(rating string) int {
+	switch strings.ToLower(strings.TrimSpace(rating)) {
+	case "explicit":
+		return 2
+	case "clean":
+		return 0
+	default:
+		return 1
+	}
+}
+
+func audioTraitsRank(traits []string) int {
+	hasHiRes := false
+	hasLossless := false
+	hasAtmos := false
+	hasLossy := false
+	for _, t := range traits {
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "hi-res-lossless":
+			hasHiRes = true
+		case "lossless":
+			hasLossless = true
+		case "atmos", "spatial":
+			hasAtmos = true
+		case "lossy-stereo":
+			hasLossy = true
+		}
+	}
+	switch {
+	case hasHiRes:
+		if hasAtmos {
+			return 41
+		}
+		return 40
+	case hasLossless:
+		if hasAtmos {
+			return 31
+		}
+		return 30
+	case hasAtmos:
+		return 20
+	case hasLossy:
+		return 10
+	default:
+		return 0
+	}
+}
+
+// isBetterArtistRelease reports whether candidate should replace current when
+// two catalog entries represent the same (artistName, name) release.
+// Order: explicit > unrated > clean, audioTraits quality, trackCount,
+// artwork pixel area, newest releaseDate, then lexicographically smaller ID.
+func isBetterArtistRelease(candidate, current ampapi.ArtistSectionItem) bool {
+	if cr, cur := contentRatingRank(candidate.ContentRating), contentRatingRank(current.ContentRating); cr != cur {
+		return cr > cur
+	}
+	if ar, cur := audioTraitsRank(candidate.AudioTraits), audioTraitsRank(current.AudioTraits); ar != cur {
+		return ar > cur
+	}
+	if candidate.TrackCount != current.TrackCount {
+		return candidate.TrackCount > current.TrackCount
+	}
+	candArea := int64(candidate.ArtworkWidth) * int64(candidate.ArtworkHeight)
+	curArea := int64(current.ArtworkWidth) * int64(current.ArtworkHeight)
+	if candArea != curArea {
+		return candArea > curArea
+	}
+	ti, oki := parseReleaseDate(candidate.ReleaseDate)
+	tj, okj := parseReleaseDate(current.ReleaseDate)
+	if oki != okj {
+		return oki // dated beats undated
+	}
+	if oki && !ti.Equal(tj) {
+		return ti.After(tj) // newest beats oldest
+	}
+	return candidate.ID < current.ID
+}
+
+// sortAndDedupeArtistReleases removes duplicate release IDs, collapses
+// duplicate (artistName, name) catalog entries using isBetterArtistRelease, and
+// sorts surviving releases chronologically (oldest first). Undated entries sort
+// last, with deterministic tie-breaking on name and ID.
 func sortAndDedupeArtistReleases(items []ampapi.ArtistSectionItem) []ampapi.ArtistSectionItem {
-	seen := make(map[string]bool, len(items))
+	seenID := make(map[string]bool, len(items))
+	bestByKey := make(map[string]int, len(items))
 	out := make([]ampapi.ArtistSectionItem, 0, len(items))
 	for _, it := range items {
 		if it.ID != "" {
-			if seen[it.ID] {
+			if seenID[it.ID] {
 				continue
 			}
-			seen[it.ID] = true
+			seenID[it.ID] = true
+		}
+		key := artistReleaseKey(it.ArtistName, it.Name)
+		if key != "" {
+			if idx, exists := bestByKey[key]; exists {
+				prev := out[idx]
+				if isBetterArtistRelease(it, prev) {
+					fmt.Printf("Artist dedupe: dropped %q (%s, tracks=%d, rating=%q, traits=%v, art=%dx%d, date=%s) in favor of %s\n",
+						prev.Name, prev.ID, prev.TrackCount, prev.ContentRating, prev.AudioTraits, prev.ArtworkWidth, prev.ArtworkHeight, prev.ReleaseDate, it.ID)
+					out[idx] = it
+				} else {
+					fmt.Printf("Artist dedupe: dropped %q (%s, tracks=%d, rating=%q, traits=%v, art=%dx%d, date=%s) in favor of %s\n",
+						it.Name, it.ID, it.TrackCount, it.ContentRating, it.AudioTraits, it.ArtworkWidth, it.ArtworkHeight, it.ReleaseDate, prev.ID)
+				}
+				continue
+			}
+			bestByKey[key] = len(out)
 		}
 		out = append(out, it)
 	}

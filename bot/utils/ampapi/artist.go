@@ -184,11 +184,15 @@ func GetArtistAlbums(storefront, artistID, language, token string) ([]ArtistAlbu
 type ArtistSectionItem struct {
 	ID            string
 	Name          string
+	ArtistName    string
 	ReleaseDate   string
 	TrackCount    int
 	IsSingle      bool
 	IsCompilation bool
 	ContentRating string
+	AudioTraits   []string
+	ArtworkWidth  int
+	ArtworkHeight int
 }
 
 // ListArtistSection paginates any artist relationship or view (e.g. "albums",
@@ -230,12 +234,18 @@ func ListArtistSection(storefront, artistID, apiPath, language, token string) ([
 			Data []struct {
 				ID         string `json:"id"`
 				Attributes struct {
-					Name          string `json:"name"`
-					ReleaseDate   string `json:"releaseDate"`
-					TrackCount    int    `json:"trackCount"`
-					IsSingle      bool   `json:"isSingle"`
-					IsCompilation bool   `json:"isCompilation"`
-					ContentRating string `json:"contentRating"`
+					Name          string   `json:"name"`
+					ArtistName    string   `json:"artistName"`
+					ReleaseDate   string   `json:"releaseDate"`
+					TrackCount    int      `json:"trackCount"`
+					IsSingle      bool     `json:"isSingle"`
+					IsCompilation bool     `json:"isCompilation"`
+					ContentRating string   `json:"contentRating"`
+					AudioTraits   []string `json:"audioTraits"`
+					Artwork       struct {
+						Width  int `json:"width"`
+						Height int `json:"height"`
+					} `json:"artwork"`
 				} `json:"attributes"`
 			} `json:"data"`
 		})
@@ -249,11 +259,15 @@ func ListArtistSection(storefront, artistID, apiPath, language, token string) ([
 			items = append(items, ArtistSectionItem{
 				ID:            d.ID,
 				Name:          d.Attributes.Name,
+				ArtistName:    d.Attributes.ArtistName,
 				ReleaseDate:   d.Attributes.ReleaseDate,
 				TrackCount:    d.Attributes.TrackCount,
 				IsSingle:      d.Attributes.IsSingle,
 				IsCompilation: d.Attributes.IsCompilation,
 				ContentRating: d.Attributes.ContentRating,
+				AudioTraits:   d.Attributes.AudioTraits,
+				ArtworkWidth:  d.Attributes.Artwork.Width,
+				ArtworkHeight: d.Attributes.Artwork.Height,
 			})
 		}
 		nextURL = artistNextURL(page.Next, language)
