@@ -4391,6 +4391,7 @@ type chatBoard struct {
 	editMu     sync.Mutex // serializes Telegram send/edit/delete HTTP calls
 	mu         sync.Mutex
 	messageID  int
+	pinned     bool
 	started    bool
 	members    []*DownloadStatus
 	lastText   string
@@ -4544,12 +4545,26 @@ func (g *chatBoard) relocate(replyToID int) {
 	}
 	g.mu.Lock()
 	oldID := g.messageID
+	oldPinned := g.pinned
 	g.messageID = newID
+	g.pinned = false
 	g.lastText = plain
 	g.lastUpdate = time.Now()
 	g.mu.Unlock()
 	if oldID != 0 && oldID != newID {
+		if oldPinned {
+			_ = g.bot.unpinChatMessage(g.chatID, oldID)
+		}
 		_ = g.bot.deleteMessage(g.chatID, oldID)
+	}
+	if err := g.bot.pinChatMessage(g.chatID, newID, true); err != nil {
+		fmt.Printf("pinChatMessage failed (chat=%d msg=%d): %v\n", g.chatID, newID, err)
+	} else {
+		g.mu.Lock()
+		if g.messageID == newID {
+			g.pinned = true
+		}
+		g.mu.Unlock()
 	}
 }
 
@@ -4582,6 +4597,15 @@ func (g *chatBoard) ensureStarted(replyToID int) (alreadyStarted bool, err error
 	g.messageID = msgID
 	g.started = true
 	g.mu.Unlock()
+	if err := g.bot.pinChatMessage(g.chatID, msgID, true); err != nil {
+		fmt.Printf("pinChatMessage failed (chat=%d msg=%d): %v\n", g.chatID, msgID, err)
+	} else {
+		g.mu.Lock()
+		if g.messageID == msgID {
+			g.pinned = true
+		}
+		g.mu.Unlock()
+	}
 	go g.loop()
 	return false, nil
 }
@@ -4692,10 +4716,15 @@ func (b *TelegramBot) retireBoard(s *DownloadStatus) {
 	defer grp.editMu.Unlock()
 	grp.mu.Lock()
 	msgID := grp.messageID
+	wasPinned := grp.pinned
 	grp.messageID = 0
+	grp.pinned = false
 	grp.mu.Unlock()
 	if msgID == 0 {
 		return
+	}
+	if wasPinned {
+		_ = b.unpinChatMessage(s.chatID, msgID)
 	}
 	if s.finishedAsFailure() {
 		plain := s.RenderSnapshotBare() + b.queueBoardSuffix()
@@ -6513,6 +6542,89 @@ func (b *TelegramBot) editMessageText(chatID int64, messageID int, text string, 
 			return nil
 		}
 		return fmt.Errorf("telegram editMessageText error: %s", b.sanitizeTelegramText(apiResp.Description))
+	}
+	return nil
+}
+
+func (b *TelegramBot) pinChatMessage(chatID int64, messageID int, disableNotification bool) error {
+	if messageID == 0 {
+		return nil
+	}
+	payload := map[string]any{
+		"chat_id":              chatID,
+		"message_id":           messageID,
+		"disable_notification": disableNotification,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("POST", b.apiURL("pinChatMessage"), bytes.NewReader(body))
+	if err != nil {
+		return b.sanitizeTelegramError(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.apiClient.Do(req)
+	if err != nil {
+		return b.sanitizeTelegramError(err)
+	}
+	defer resp.Body.Close()
+	var apiResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("telegram pinChatMessage failed: %s", resp.Status)
+		}
+		return err
+	}
+	if !apiResp.OK {
+		return fmt.Errorf("telegram pinChatMessage error: %s", b.sanitizeTelegramText(apiResp.Description))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("telegram pinChatMessage failed: %s", resp.Status)
+	}
+	return nil
+}
+
+func (b *TelegramBot) unpinChatMessage(chatID int64, messageID int) error {
+	if messageID == 0 {
+		return nil
+	}
+	payload := map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("POST", b.apiURL("unpinChatMessage"), bytes.NewReader(body))
+	if err != nil {
+		return b.sanitizeTelegramError(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.apiClient.Do(req)
+	if err != nil {
+		return b.sanitizeTelegramError(err)
+	}
+	defer resp.Body.Close()
+	var apiResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("telegram unpinChatMessage failed: %s", resp.Status)
+		}
+		return err
+	}
+	if !apiResp.OK {
+		return fmt.Errorf("telegram unpinChatMessage error: %s", b.sanitizeTelegramText(apiResp.Description))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("telegram unpinChatMessage failed: %s", resp.Status)
 	}
 	return nil
 }
