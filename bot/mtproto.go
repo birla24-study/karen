@@ -265,31 +265,31 @@ func (f FloodWaitMiddleware) Handle(next tg.Invoker) telegram.InvokeFunc {
 			if err == nil {
 				return nil
 			}
-			remaining := maxFloodWaitTotal - slept
-			if remaining <= 0 {
-				fmt.Printf("FLOOD_WAIT exceeded cap (%s slept) on %T; aborting RPC so caller can fall back.\n", slept.Truncate(time.Second), input)
+			d, ok := tgerr.AsFloodWait(err)
+			if !ok {
 				return err
 			}
-			waitCtx, cancel := context.WithTimeout(ctx, remaining)
-			before := time.Now()
-			waited, waitErr := tgerr.FloodWait(waitCtx, err)
-			cancel()
-			if waited {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				slept += time.Since(before)
-				if waitErr != nil || slept >= maxFloodWaitTotal {
-					fmt.Printf("FLOOD_WAIT exceeded cap (%s slept) on %T; aborting RPC so caller can fall back.\n", slept.Truncate(time.Second), input)
-					return err
-				}
-				// Name the throttled RPC (%T → e.g. *tg.UploadSaveBigFilePartRequest
-				// vs *tg.MessagesSendMediaRequest) so we can tell upload-part floods
-				// from per-track delivery-send floods instead of guessing the fix.
-				fmt.Printf("FLOOD_WAIT on %T (≈%s slept so far); slept and retrying...\n", input, slept.Truncate(time.Second))
-				continue
+			// tgerr.FloodWait sleeps d+1s and returns (true, originalErr), so checking
+			// waitErr != nil previously aborted every FLOOD_WAIT without retrying.
+			// Handle the wait directly so we retry after sleeping and fail fast when
+			// a single wait would exceed maxFloodWaitTotal.
+			wait := d + time.Second
+			if slept+wait > maxFloodWaitTotal {
+				fmt.Printf("FLOOD_WAIT (%s requested, %s slept) exceeds cap (%s) on %T; aborting RPC so caller can fall back.\n", wait.Truncate(time.Second), slept.Truncate(time.Second), maxFloodWaitTotal, input)
+				return err
 			}
-			return err
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+			slept += wait
+			// Name the throttled RPC (%T → e.g. *tg.UploadSaveBigFilePartRequest
+			// vs *tg.MessagesSendMediaRequest) so we can tell upload-part floods
+			// from per-track delivery-send floods instead of guessing the fix.
+			fmt.Printf("FLOOD_WAIT on %T (slept %s, ≈%s total); retrying...\n", input, wait.Truncate(time.Second), slept.Truncate(time.Second))
 		}
 	}
 }

@@ -71,7 +71,16 @@ func keepFairPlayKeysOnly(playlist []byte) ([]byte, error) {
 }
 
 var segmentHTTPClient = &http.Client{
-	Timeout: 30 * time.Second,
+	Timeout: 60 * time.Second,
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+	},
 }
 
 func downloadBytes(ctx context.Context, url string) ([]byte, error) {
@@ -151,6 +160,10 @@ func downloadBytesWithRetry(ctx context.Context, rawURL string, useRange bool, o
 		if err != nil {
 			return nil, err
 		}
+		if attempt > 1 {
+			// Force a fresh connection on retry so a stalled CDN socket is not reused.
+			req.Close = true
+		}
 		if useRange {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+limit-1))
 		}
@@ -206,7 +219,7 @@ func downloadBytesWithRetry(ctx context.Context, rawURL string, useRange bool, o
 			}
 		}
 		if attempt < maxAttempts {
-			backoff := time.Duration(attempt) * 300 * time.Millisecond
+			backoff := time.Duration(attempt) * time.Second
 			if retryAfter > backoff {
 				backoff = retryAfter
 			}

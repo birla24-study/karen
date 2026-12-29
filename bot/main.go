@@ -1699,6 +1699,7 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 			ctr.Inc(&ctr.Error)
 			return trackRetryableFailure
 		}
+		rs.markDone(track.PreID, track.TaskNum)
 		ctr.Inc(&ctr.Success)
 		return trackSucceeded
 	}
