@@ -512,21 +512,23 @@ func remuxAndVerifyAudio(ctx context.Context, inputPath, outputPath string, expe
 	}
 	if err := verifyAudioFile(ctx, outputPath, expectedDurSec); err != nil {
 		if isALACSyntaxVerifyErr(err) {
+			initialErr := err
 			repaired, repairErr := repairALACEscapeFramesInPlace(ctx, outputPath)
 			if repairErr == nil && repaired > 0 {
 				if recheckErr := verifyAudioFile(ctx, outputPath, expectedDurSec); recheckErr == nil {
-					fmt.Printf("[remux/repair] Patched %d malformed ALAC escape frame(s) in %s\n", repaired, filepath.Base(outputPath))
+					fmt.Printf("[remux/repair] Patched %d malformed ALAC frame(s) in %s\n", repaired, filepath.Base(outputPath))
 					logEdgeEvent("alac_escape_repaired", map[string]any{
 						"file":             filepath.Base(outputPath),
 						"repaired_packets": repaired,
-						"initial_err":      err,
+						"initial_err":      initialErr,
 					})
 					return nil
 				} else {
-					err = recheckErr
+					fmt.Printf("[remux/repair] Patched %d malformed ALAC frame(s) in %s, but verification still failed: %v\n", repaired, filepath.Base(outputPath), recheckErr)
+					err = fmt.Errorf("%w (after repairing %d ALAC frame(s))", recheckErr, repaired)
 				}
 			} else if repairErr != nil {
-				fmt.Printf("[remux/repair] ALAC escape repair failed for %s: %v\n", filepath.Base(outputPath), repairErr)
+				fmt.Printf("[remux/repair] ALAC frame repair failed for %s: %v\n", filepath.Base(outputPath), repairErr)
 			}
 		}
 		_ = os.Remove(outputPath)
@@ -1865,14 +1867,34 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 						}
 					} else {
 						lrc := fetchLyrics(lrcFilename)
-						if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil && ctx.Err() != nil {
-							return true, false, trackCancelled
+						if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil {
+							if ctx.Err() != nil {
+								return true, false, trackCancelled
+							}
+							recordDownloadFailure(ctx, "%s: conversion failed: %v", track.Name, cerr)
+							logEdgeEvent("convert_verify_failed", map[string]any{
+								"track":    track.Name,
+								"track_id": track.ID,
+								"err":      cerr,
+							})
+							ctr.Inc(&ctr.Error)
+							return true, false, trackRetryableFailure
 						}
 					}
 				} else {
 					lrc := fetchLyrics(lrcFilename)
-					if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil && ctx.Err() != nil {
-						return true, false, trackCancelled
+					if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil {
+						if ctx.Err() != nil {
+							return true, false, trackCancelled
+						}
+						recordDownloadFailure(ctx, "%s: conversion failed: %v", track.Name, cerr)
+						logEdgeEvent("convert_verify_failed", map[string]any{
+							"track":    track.Name,
+							"track_id": track.ID,
+							"err":      cerr,
+						})
+						ctr.Inc(&ctr.Error)
+						return true, false, trackRetryableFailure
 					}
 				}
 			}
@@ -2111,6 +2133,10 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		remuxPath := dlPath + ".remux.m4a"
 		expectedDurSec := float64(track.Resp.Attributes.DurationInMillis) / 1000.0
 		if err := remuxAndVerifyAudio(ctx, dlPath, remuxPath, expectedDurSec); err != nil {
+			// Remove the unverified raw fMP4 so a subsequent run cannot treat it
+			// as a valid cached track and skip download/remux verification.
+			_ = os.Remove(dlPath)
+			rs.invalidateProbedSpec(dlPath)
 			fmt.Printf("[remux/verify] Failed for %s: %v\n", track.Name, err)
 			recordDownloadFailure(ctx, "%s: %v", track.Name, err)
 			logEdgeEvent("remux_verify_failed", map[string]any{
@@ -2188,8 +2214,18 @@ func ripTrack(track *task.Track, token string, ctx context.Context) trackOutcome
 		track.SavePath = trackPath
 	}
 
-	if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil && ctx.Err() != nil {
-		return trackCancelled
+	if cerr := convertIfNeeded(ctx, &cfg, track, lrc, trackProgress); cerr != nil {
+		if ctx.Err() != nil {
+			return trackCancelled
+		}
+		recordDownloadFailure(ctx, "%s: conversion failed: %v", track.Name, cerr)
+		logEdgeEvent("convert_verify_failed", map[string]any{
+			"track":    track.Name,
+			"track_id": track.ID,
+			"err":      cerr,
+		})
+		ctr.Inc(&ctr.Error)
+		return trackRetryableFailure
 	}
 
 	// Clean up per-track cover written above (not the shared album cover).

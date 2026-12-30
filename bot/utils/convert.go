@@ -254,6 +254,84 @@ func buildFFmpegArgs(ffmpegPath, inPath, outPath, targetFmt, extraArgs string, c
 	return args, nil
 }
 
+// findConvertDecodeError inspects ffmpeg conversion output for audio decode
+// errors that can leave ffmpeg exiting 0 while silently dropping corrupted
+// frames from the output stream.
+func findConvertDecodeError(output string) (string, bool) {
+	lower := strings.ToLower(output)
+	for _, marker := range []string{
+		"error submitting packet to decoder",
+		"invalid element channel count",
+		"invalid data found when processing input",
+		"error while decoding stream",
+		"not yet implemented in ffmpeg",
+		"corrupt input packet",
+		"corrupt decoded frame",
+	} {
+		if strings.Contains(lower, marker) {
+			return marker, true
+		}
+	}
+	return "", false
+}
+
+func probeAudioStreamDurationSec(parentCtx context.Context, path string) float64 {
+	if path == "" {
+		return 0
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "stream=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		path,
+	).Output()
+	if err == nil {
+		if s := strings.TrimSpace(string(out)); s != "" && s != "N/A" {
+			if dur, convErr := strconv.ParseFloat(s, 64); convErr == nil && dur > 0 {
+				return dur
+			}
+		}
+	}
+	out, err = exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		path,
+	).Output()
+	if err != nil {
+		return 0
+	}
+	s := strings.TrimSpace(string(out))
+	if s == "" || s == "N/A" {
+		return 0
+	}
+	dur, convErr := strconv.ParseFloat(s, 64)
+	if convErr != nil || dur <= 0 {
+		return 0
+	}
+	return dur
+}
+
+func checkConvertedDuration(srcDurSec, outDurSec float64) error {
+	if srcDurSec <= 0 || outDurSec <= 0 {
+		return nil
+	}
+	tol := srcDurSec * 0.01
+	if tol < 0.5 {
+		tol = 0.5
+	}
+	if outDurSec < srcDurSec-tol || outDurSec > srcDurSec+tol {
+		return fmt.Errorf("converted duration %.3fs mismatches source %.3fs (tol %.3fs)", outDurSec, srcDurSec, tol)
+	}
+	return nil
+}
+
 // ConvertIfNeeded performs post-download conversion when enabled.
 func ConvertIfNeeded(track *task.Track, lrc string, cfg *structs.ConfigSet, coverPath string, progress ProgressFunc) {
 	_ = ConvertIfNeededWithContext(context.Background(), track, lrc, cfg, coverPath, progress)
@@ -350,6 +428,18 @@ func ConvertIfNeededWithContext(parentCtx context.Context, track *task.Track, lr
 		fmt.Printf("Conversion failed: %v\n%s\n", err, strings.TrimSpace(string(out)))
 		// leave original
 		return err
+	}
+	if marker, bad := findConvertDecodeError(string(out)); bad {
+		_ = os.Remove(outPath)
+		fmt.Printf("Conversion rejected due to decode error (%s): %s\n", marker, filepath.Base(outPath))
+		return fmt.Errorf("conversion reported decode error (%s): %s", marker, strings.TrimSpace(string(out)))
+	}
+	srcDur := probeAudioStreamDurationSec(ctx, srcPath)
+	outDur := probeAudioStreamDurationSec(ctx, outPath)
+	if durErr := checkConvertedDuration(srcDur, outDur); durErr != nil {
+		_ = os.Remove(outPath)
+		fmt.Printf("Conversion rejected due to duration mismatch: %v\n", durErr)
+		return durErr
 	}
 	fmt.Printf("Conversion completed in %s: %s\n", time.Since(start).Truncate(time.Millisecond), filepath.Base(outPath))
 
