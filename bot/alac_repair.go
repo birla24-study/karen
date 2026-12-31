@@ -1,13 +1,14 @@
 package main
 
 import (
-	"context"
+	"bytes"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"math/bits"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -16,12 +17,25 @@ import (
 const (
 	alacHeaderBits         = 23
 	alacEndTagBits         = 3
+	alacTypeSCE            = 0
 	alacTypeCPE            = 1
 	alacTypeEnd            = 7
 	alacMaxRepairFrameSize = 4096 * 4
 	alacDefaultRiceMult    = 40
 	alacDefaultRiceInit    = 10
 	alacDefaultRiceLimit   = 14
+	alacMacEpochOffsetSec  = 2_082_844_800 // 1904-01-01T00:00:00Z -> 1970-01-01T00:00:00Z
+	alacMaxMoovBytes       = 64 << 20
+	alacMaxSampleCount     = 10_000_000
+	alacAtomToo            = "\xa9too"
+)
+
+type alacTailStatus uint8
+
+const (
+	alacTailClean alacTailStatus = iota
+	alacTailMissingEnd
+	alacTailDirtyPadding
 )
 
 type alacRiceParams struct {
@@ -38,21 +52,103 @@ func defaultALACRiceParams() alacRiceParams {
 	}
 }
 
-type alacProbeData struct {
-	Packets []struct {
-		Duration int    `json:"duration"`
-		Size     string `json:"size"`
-		Pos      string `json:"pos"`
-	} `json:"packets"`
-	Streams []struct {
-		CodecName        string `json:"codec_name"`
-		SampleRate       string `json:"sample_rate"`
-		TimeBase         string `json:"time_base"`
-		Channels         int    `json:"channels"`
-		BitsPerRawSample string `json:"bits_per_raw_sample"`
-		SampleFmt        string `json:"sample_fmt"`
-		Extradata        string `json:"extradata"`
-	} `json:"streams"`
+type alacMP4Box struct {
+	typ   string
+	start int
+	end   int
+}
+
+type alacInitInfo struct {
+	PackDate   time.Time
+	Software   string
+	Timescale  int
+	SampleRate int
+	MaxBlock   int
+	BitDepth   int
+	Channels   int
+	Rice       alacRiceParams
+}
+
+type alacSampleEntry struct {
+	offset   int64
+	size     int
+	duration int
+}
+
+// alacIntegrityReport summarizes a pure-Go ALAC frame integrity scan and any
+// in-place repairs applied to the file.
+type alacIntegrityReport struct {
+	IsALAC             bool
+	PackDate           string // UTC YYYY-MM-DD from mvhd creation_time, if available
+	Software           string // udta/swre or udta/meta/ilst/©too, if available
+	Bits               int
+	SampleRate         int
+	Channels           int
+	TotalFrames        int
+	EscapeFrames       int
+	MissingEndFrames   int
+	DirtyPaddingFrames int
+	RepairedEscape     int
+	RepairedCompressed int
+}
+
+func (r alacIntegrityReport) RepairedTotal() int {
+	return r.RepairedEscape + r.RepairedCompressed
+}
+
+func (r alacIntegrityReport) HasDefects() bool {
+	return r.MissingEndFrames > 0 || r.DirtyPaddingFrames > 0
+}
+
+func (r *alacIntegrityReport) mergeFrom(other alacIntegrityReport) {
+	if !r.IsALAC && other.IsALAC {
+		r.IsALAC = true
+		r.Bits = other.Bits
+		r.SampleRate = other.SampleRate
+		r.Channels = other.Channels
+		r.TotalFrames = other.TotalFrames
+		r.EscapeFrames = other.EscapeFrames
+	}
+	if r.PackDate == "" {
+		r.PackDate = other.PackDate
+	}
+	if r.Software == "" {
+		r.Software = other.Software
+	}
+	if other.EscapeFrames > r.EscapeFrames {
+		r.EscapeFrames = other.EscapeFrames
+	}
+	r.MissingEndFrames += other.MissingEndFrames
+	r.DirtyPaddingFrames += other.DirtyPaddingFrames
+	r.RepairedEscape += other.RepairedEscape
+	r.RepairedCompressed += other.RepairedCompressed
+}
+
+func (r alacIntegrityReport) eventFields(fileName, mode string, initialErr error) map[string]any {
+	fields := map[string]any{
+		"file":                 fileName,
+		"mode":                 mode,
+		"bits":                 r.Bits,
+		"sample_rate":          r.SampleRate,
+		"channels":             r.Channels,
+		"total_frames":         r.TotalFrames,
+		"escape_frames":        r.EscapeFrames,
+		"missing_end_frames":   r.MissingEndFrames,
+		"dirty_padding_frames": r.DirtyPaddingFrames,
+		"repaired_packets":     r.RepairedTotal(),
+		"repaired_escape":      r.RepairedEscape,
+		"repaired_compressed":  r.RepairedCompressed,
+	}
+	if r.PackDate != "" {
+		fields["pack_date"] = r.PackDate
+	}
+	if r.Software != "" {
+		fields["software"] = r.Software
+	}
+	if initialErr != nil {
+		fields["initial_err"] = initialErr
+	}
+	return fields
 }
 
 // isALACSyntaxVerifyErr reports whether verifyAudioFile failed with FFmpeg's
@@ -72,11 +168,22 @@ func isALACSyntaxVerifyErr(err error) bool {
 		(strings.Contains(s, "syntax element") && strings.Contains(s, "is not implemented"))
 }
 
+func alacExpectedElementTag(channels int) (uint32, bool) {
+	switch channels {
+	case 1:
+		return alacTypeSCE, true
+	case 2:
+		return alacTypeCPE, true
+	default:
+		return 0, false
+	}
+}
+
 func alacExpectedUncompressedPacketSize(frameSamples, channels, bitDepth int) (size int, endBitOffset int, ok bool) {
 	if frameSamples <= 0 || frameSamples > alacMaxRepairFrameSize {
 		return 0, 0, false
 	}
-	if channels != 2 {
+	if channels != 1 && channels != 2 {
 		return 0, 0, false
 	}
 	switch bitDepth {
@@ -106,6 +213,63 @@ func writeBitFieldBE(buf []byte, bitOffset, width int, val uint32) {
 		bit := byte((val >> uint(width-1-i)) & 1)
 		buf[idx/8] = (buf[idx/8] &^ (1 << shift)) | (bit << shift)
 	}
+}
+
+// inspectALACTail checks the 3-bit TYPE_END (0b111) marker and verifies that
+// every remaining byte-alignment padding bit in buf after TYPE_END is zero.
+func inspectALACTail(buf []byte, endBitOffset int) alacTailStatus {
+	if readBitFieldBE(buf, endBitOffset, alacEndTagBits) != alacTypeEnd {
+		return alacTailMissingEnd
+	}
+	totalBits := len(buf) * 8
+	for bit := endBitOffset + alacEndTagBits; bit < totalBits; bit++ {
+		shift := uint(7 - (bit % 8))
+		if (buf[bit/8]>>shift)&1 != 0 {
+			return alacTailDirtyPadding
+		}
+	}
+	return alacTailClean
+}
+
+// repairALACTail inspects and repairs the 3-bit TYPE_END (0b111) marker and
+// clears any dirty trailing byte-alignment padding bits.
+func repairALACTail(buf []byte, endBitOffset int) (alacTailStatus, bool) {
+	status := inspectALACTail(buf, endBitOffset)
+	if status == alacTailClean {
+		return alacTailClean, false
+	}
+	writeBitFieldBE(buf, endBitOffset, alacEndTagBits, alacTypeEnd)
+	totalBits := len(buf) * 8
+	for bit := endBitOffset + alacEndTagBits; bit < totalBits; bit++ {
+		shift := uint(7 - (bit % 8))
+		buf[bit/8] &^= 1 << shift
+	}
+	return status, true
+}
+
+// isALACUncompressedEscapeHeader validates the 23-bit ALAC element header for
+// mono (TYPE_SCE) or stereo (TYPE_CPE) uncompressed escape frames:
+//   [0..2]   tag = TYPE_SCE (0) or TYPE_CPE (1)
+//   [3..6]   element_instance_tag = 0
+//   [7..18]  unused = 0
+//   [19]     has_size = 0
+//   [20..21] unused_bytes = 0
+//   [22]     is_not_compressed = 1
+func isALACUncompressedEscapeHeader(hdr []byte, channels int) bool {
+	if len(hdr) < 3 {
+		return false
+	}
+	wantTag, ok := alacExpectedElementTag(channels)
+	if !ok {
+		return false
+	}
+	tag := readBitFieldBE(hdr, 0, 3)
+	elemInst := readBitFieldBE(hdr, 3, 4)
+	unused := readBitFieldBE(hdr, 7, 12)
+	hasSize := readBitFieldBE(hdr, 19, 1)
+	unusedBytes := readBitFieldBE(hdr, 20, 2)
+	isUncompressed := readBitFieldBE(hdr, 22, 1)
+	return tag == wantTag && elemInst == 0 && unused == 0 && hasSize == 0 && unusedBytes == 0 && isUncompressed == 1
 }
 
 // parseALACRiceParams extracts pb/mb/kb (historyMult/initialHistory/limit) from
@@ -144,6 +308,14 @@ func parseALACRiceParams(extradataDump string) alacRiceParams {
 	if len(cookie) < 24 {
 		return defaults
 	}
+	return riceParamsFromCookie(cookie)
+}
+
+func riceParamsFromCookie(cookie []byte) alacRiceParams {
+	defaults := defaultALACRiceParams()
+	if len(cookie) < 24 {
+		return defaults
+	}
 	pb, mb, kb := int(cookie[6]), int(cookie[7]), int(cookie[8])
 	if pb <= 0 || kb <= 0 || kb > 31 {
 		return defaults
@@ -155,41 +327,44 @@ func parseALACRiceParams(extradataDump string) alacRiceParams {
 	}
 }
 
-// patchALACUncompressedEscapePacket inspects a single raw ALAC packet and, if
-// it is a stereo uncompressed escape frame whose 3-bit TYPE_END (0b111) marker
-// is missing or corrupted, restores TYPE_END and zeroes trailing pad bits.
-// It returns true only when buf was modified.
-func patchALACUncompressedEscapePacket(buf []byte, frameSamples, channels, bitDepth int) bool {
+// inspectAndRepairALACUncompressedEscapePacket inspects a single raw ALAC
+// packet and, if it is a mono/stereo uncompressed escape frame whose 3-bit
+// TYPE_END (0b111) marker is missing/corrupted OR whose trailing alignment
+// padding bits are non-zero, repairs it in place.
+func inspectAndRepairALACUncompressedEscapePacket(buf []byte, frameSamples, channels, bitDepth int) (isEscape bool, status alacTailStatus, patched bool) {
 	expectedSize, endBitOffset, ok := alacExpectedUncompressedPacketSize(frameSamples, channels, bitDepth)
 	if !ok || len(buf) != expectedSize || len(buf) < 4 {
-		return false
+		return false, alacTailClean, false
 	}
-	// ALAC CPE header (23 bits):
-	//   [0..2]   tag = 1 (TYPE_CPE)
-	//   [3..6]   element_instance_tag = 0
-	//   [7..18]  unused = 0
-	//   [19]     has_size = 0
-	//   [20..21] unused_bytes = 0
-	//   [22]     is_not_compressed = 1
-	tag := readBitFieldBE(buf, 0, 3)
-	elemInst := readBitFieldBE(buf, 3, 4)
-	unused := readBitFieldBE(buf, 7, 12)
-	hasSize := readBitFieldBE(buf, 19, 1)
-	unusedBytes := readBitFieldBE(buf, 20, 2)
-	isUncompressed := readBitFieldBE(buf, 22, 1)
-	if tag != alacTypeCPE || elemInst != 0 || unused != 0 || hasSize != 0 || unusedBytes != 0 || isUncompressed != 1 {
-		return false
+	if !isALACUncompressedEscapeHeader(buf[:3], channels) {
+		return false, alacTailClean, false
 	}
-	if readBitFieldBE(buf, endBitOffset, alacEndTagBits) == alacTypeEnd {
-		return false
+	status, patched = repairALACTail(buf, endBitOffset)
+	return true, status, patched
+}
+
+// inspectAndRepairALACUncompressedEscapeTail checks and repairs only the
+// trailing bytes of an uncompressed escape frame whose 23-bit header has
+// already been validated via isALACUncompressedEscapeHeader.
+func inspectAndRepairALACUncompressedEscapeTail(tail []byte, expectedSize, endBitOffset int) (alacTailStatus, bool) {
+	if len(tail) == 0 || len(tail) > expectedSize {
+		return alacTailClean, false
 	}
-	writeBitFieldBE(buf, endBitOffset, alacEndTagBits, alacTypeEnd)
-	// Clear remaining byte-alignment padding bits after TYPE_END.
-	for bit := endBitOffset + alacEndTagBits; bit < len(buf)*8; bit++ {
-		shift := uint(7 - (bit % 8))
-		buf[bit/8] &^= 1 << shift
+	tailStartBit := (expectedSize - len(tail)) * 8
+	relEndBit := endBitOffset - tailStartBit
+	if relEndBit < 0 || relEndBit+alacEndTagBits > len(tail)*8 {
+		return alacTailClean, false
 	}
-	return true
+	return repairALACTail(tail, relEndBit)
+}
+
+// patchALACUncompressedEscapePacket inspects a single raw ALAC packet and, if
+// it is a mono or stereo uncompressed escape frame whose 3-bit TYPE_END (0b111)
+// marker is missing/corrupted or whose trailing pad bits are dirty, repairs it
+// and returns true.
+func patchALACUncompressedEscapePacket(buf []byte, frameSamples, channels, bitDepth int) bool {
+	_, _, patched := inspectAndRepairALACUncompressedEscapePacket(buf, frameSamples, channels, bitDepth)
+	return patched
 }
 
 type alacBitReader struct {
@@ -326,10 +501,15 @@ func (br *alacBitReader) walkALACRiceChannel(nbSamples, bps int, params alacRice
 	return true
 }
 
-// findALACCompressedCPEEndBit walks a single compressed stereo TYPE_CPE ALAC
-// packet and returns the exact bit offset of its trailing 3-bit element tag.
-func findALACCompressedCPEEndBit(buf []byte, frameSamples, bitDepth int, params alacRiceParams) (int, bool) {
+// findALACCompressedEndBit walks a single compressed mono (TYPE_SCE) or stereo
+// (TYPE_CPE) ALAC packet and returns the exact bit offset of its trailing 3-bit
+// element tag.
+func findALACCompressedEndBit(buf []byte, frameSamples, channels, bitDepth int, params alacRiceParams) (int, bool) {
 	if len(buf) < 4 || frameSamples <= 0 || frameSamples > alacMaxRepairFrameSize {
+		return 0, false
+	}
+	wantTag, ok := alacExpectedElementTag(channels)
+	if !ok {
 		return 0, false
 	}
 	switch bitDepth {
@@ -339,7 +519,7 @@ func findALACCompressedCPEEndBit(buf []byte, frameSamples, bitDepth int, params 
 	}
 	br := alacBitReader{buf: buf, n: len(buf) * 8}
 	tag, ok := br.read(3)
-	if !ok || tag != alacTypeCPE {
+	if !ok || tag != wantTag {
 		return 0, false
 	}
 	elemInst, ok := br.read(4)
@@ -374,12 +554,12 @@ func findALACCompressedCPEEndBit(buf []byte, frameSamples, bitDepth int, params 
 	if extraBits >= bitDepth {
 		return 0, false
 	}
-	// mix_bits (8) + mix_res (8)
+	// decorr_shift (8) + decorr_left_weight (8) — always present in both SCE and CPE.
 	if _, ok := br.read(16); !ok {
 		return 0, false
 	}
 	var pbFactors [2]int
-	for ch := 0; ch < 2; ch++ {
+	for ch := 0; ch < channels; ch++ {
 		// mode (4), quant (4), pb_factor (3), num_pred (5)
 		if _, ok := br.read(8); !ok {
 			return 0, false
@@ -399,13 +579,17 @@ func findALACCompressedCPEEndBit(buf []byte, frameSamples, bitDepth int, params 
 		}
 	}
 	if extraBits > 0 {
-		br.pos += outSamples * 2 * extraBits
+		br.pos += outSamples * channels * extraBits
 		if br.pos > br.n {
 			return 0, false
 		}
 	}
-	readBps := bitDepth - extraBits + 1
-	for ch := 0; ch < 2; ch++ {
+	// Matches FFmpeg libavcodec/alac.c: bps = sample_size - extra_bits + channels - 1.
+	readBps := bitDepth - extraBits + channels - 1
+	if readBps <= 0 || readBps > 32 {
+		return 0, false
+	}
+	for ch := 0; ch < channels; ch++ {
 		hm := (pbFactors[ch] * params.historyMult) >> 2
 		if !br.walkALACRiceChannel(outSamples, readBps, params, hm) {
 			return 0, false
@@ -414,32 +598,470 @@ func findALACCompressedCPEEndBit(buf []byte, frameSamples, bitDepth int, params 
 	return br.pos, true
 }
 
-// patchALACCompressedCPEPacket inspects a compressed stereo TYPE_CPE ALAC
+func findALACCompressedCPEEndBit(buf []byte, frameSamples, bitDepth int, params alacRiceParams) (int, bool) {
+	return findALACCompressedEndBit(buf, frameSamples, 2, bitDepth, params)
+}
+
+// inspectAndRepairALACCompressedPacket inspects a compressed mono/stereo ALAC
 // packet and, if its exact end-of-frame bit position lands in the final byte
-// boundary with a corrupted 3-bit TYPE_END marker, restores TYPE_END (0b111)
-// and zeroes trailing alignment bits.
-func patchALACCompressedCPEPacket(buf []byte, frameSamples, channels, bitDepth int, params alacRiceParams) bool {
-	if channels != 2 || len(buf) < 4 {
-		return false
+// boundary with a missing/corrupted TYPE_END marker or dirty trailing padding
+// bits, restores TYPE_END (0b111) and zeroes trailing alignment bits.
+func inspectAndRepairALACCompressedPacket(buf []byte, frameSamples, channels, bitDepth int, params alacRiceParams) (alacTailStatus, bool) {
+	if len(buf) < 4 {
+		return alacTailClean, false
 	}
-	endBit, ok := findALACCompressedCPEEndBit(buf, frameSamples, bitDepth, params)
+	endBit, ok := findALACCompressedEndBit(buf, frameSamples, channels, bitDepth, params)
 	if !ok {
-		return false
+		return alacTailClean, false
 	}
 	remBits := len(buf)*8 - endBit
 	// TYPE_END is 3 bits followed by 0..7 byte-alignment padding bits.
 	if remBits < alacEndTagBits || remBits > alacEndTagBits+7 {
+		return alacTailClean, false
+	}
+	return repairALACTail(buf, endBit)
+}
+
+func patchALACCompressedCPEPacket(buf []byte, frameSamples, channels, bitDepth int, params alacRiceParams) bool {
+	if channels != 2 {
 		return false
 	}
-	if readBitFieldBE(buf, endBit, alacEndTagBits) == alacTypeEnd {
-		return false
+	_, patched := inspectAndRepairALACCompressedPacket(buf, frameSamples, channels, bitDepth, params)
+	return patched
+}
+
+// --- Pure-Go MP4 box parser (zero ffprobe dependency, never reads mdat) ---
+
+func mp4Children(b []byte, from, to int) []alacMP4Box {
+	if from < 0 || to > len(b) || from >= to {
+		return nil
 	}
-	writeBitFieldBE(buf, endBit, alacEndTagBits, alacTypeEnd)
-	for bit := endBit + alacEndTagBits; bit < len(buf)*8; bit++ {
-		shift := uint(7 - (bit % 8))
-		buf[bit/8] &^= 1 << shift
+	var out []alacMP4Box
+	at := from
+	for at+8 <= to {
+		sz := uint64(binary.BigEndian.Uint32(b[at : at+4]))
+		hdr := 8
+		if sz == 1 {
+			if at+16 > to {
+				break
+			}
+			sz = binary.BigEndian.Uint64(b[at+8 : at+16])
+			hdr = 16
+		} else if sz == 0 {
+			sz = uint64(to - at)
+		}
+		if sz < uint64(hdr) || sz > uint64(to-at) {
+			break
+		}
+		typ := string(b[at+4 : at+8])
+		end := at + int(sz)
+		out = append(out, alacMP4Box{typ: typ, start: at + hdr, end: end})
+		at = end
 	}
-	return true
+	return out
+}
+
+func mp4Find(b []byte, from, to int, path ...string) (alacMP4Box, bool) {
+	lo, hi := from, to
+	var hit alacMP4Box
+	for _, name := range path {
+		found := false
+		for _, child := range mp4Children(b, lo, hi) {
+			if child.typ == name {
+				hit = child
+				lo, hi = child.start, child.end
+				found = true
+				break
+			}
+		}
+		if !found {
+			return alacMP4Box{}, false
+		}
+	}
+	return hit, true
+}
+
+func mp4ReadMoov(r io.ReaderAt, fileSize int64) ([]byte, error) {
+	if fileSize < 16 {
+		return nil, nil
+	}
+	var hdr [16]byte
+	var pos int64
+	for pos+8 <= fileSize {
+		if _, err := r.ReadAt(hdr[:8], pos); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, err
+		}
+		sz := uint64(binary.BigEndian.Uint32(hdr[:4]))
+		boxHdr := int64(8)
+		if sz == 1 {
+			if pos+16 > fileSize {
+				break
+			}
+			if _, err := r.ReadAt(hdr[8:16], pos+8); err != nil {
+				return nil, err
+			}
+			sz = binary.BigEndian.Uint64(hdr[8:16])
+			boxHdr = 16
+		} else if sz == 0 {
+			sz = uint64(fileSize - pos)
+		}
+		if sz < uint64(boxHdr) || sz > uint64(fileSize-pos) {
+			break
+		}
+		typ := string(hdr[4:8])
+		if typ == "moov" {
+			if sz > alacMaxMoovBytes {
+				return nil, fmt.Errorf("moov box too large (%d bytes)", sz)
+			}
+			buf := make([]byte, int(sz))
+			if _, err := r.ReadAt(buf, pos); err != nil {
+				return nil, err
+			}
+			return buf, nil
+		}
+		pos += int64(sz)
+	}
+	return nil, nil
+}
+
+func parseMP4PackDate(b []byte, moov alacMP4Box) time.Time {
+	mvhd, ok := mp4Find(b, moov.start, moov.end, "mvhd")
+	if !ok || mvhd.start+8 > mvhd.end {
+		return time.Time{}
+	}
+	ver := b[mvhd.start]
+	var sec uint64
+	switch ver {
+	case 0:
+		sec = uint64(binary.BigEndian.Uint32(b[mvhd.start+4 : mvhd.start+8]))
+	case 1:
+		if mvhd.start+12 > mvhd.end {
+			return time.Time{}
+		}
+		sec = binary.BigEndian.Uint64(b[mvhd.start+4 : mvhd.start+12])
+	default:
+		return time.Time{}
+	}
+	if sec <= alacMacEpochOffsetSec {
+		return time.Time{}
+	}
+	unixSec := sec - alacMacEpochOffsetSec
+	if unixSec > math.MaxInt64 {
+		return time.Time{}
+	}
+	return time.Unix(int64(unixSec), 0).UTC()
+}
+
+func parseMP4Software(b []byte, moov alacMP4Box) string {
+	udta, ok := mp4Find(b, moov.start, moov.end, "udta")
+	if !ok {
+		return ""
+	}
+	// Apple packager software tag: moov/udta/swre (4-byte FullBox header + 2-byte lang/reserved).
+	if swre, ok := mp4Find(b, udta.start, udta.end, "swre"); ok && swre.start+6 <= swre.end {
+		raw := b[swre.start+6 : swre.end]
+		if nul := bytes.IndexByte(raw, 0); nul >= 0 {
+			raw = raw[:nul]
+		}
+		if s := strings.TrimSpace(string(raw)); s != "" {
+			return s
+		}
+	}
+	// iTunes/FFmpeg encoder tag: moov/udta/meta(FullBox)/ilst/©too/data(8-byte header).
+	if meta, ok := mp4Find(b, udta.start, udta.end, "meta"); ok && meta.start+4 <= meta.end {
+		if data, ok := mp4Find(b, meta.start+4, meta.end, "ilst", alacAtomToo, "data"); ok && data.start+8 <= data.end {
+			raw := b[data.start+8 : data.end]
+			if nul := bytes.IndexByte(raw, 0); nul >= 0 {
+				raw = raw[:nul]
+			}
+			if s := strings.TrimSpace(string(raw)); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func parseALACMoov(moov []byte) (*alacInitInfo, alacMP4Box, bool) {
+	if len(moov) < 8 {
+		return nil, alacMP4Box{}, false
+	}
+	moovBox, ok := mp4Find(moov, 0, len(moov), "moov")
+	if !ok {
+		return nil, alacMP4Box{}, false
+	}
+	var audioMdia, audioStbl alacMP4Box
+	foundAudio := false
+	for _, trak := range mp4Children(moov, moovBox.start, moovBox.end) {
+		if trak.typ != "trak" {
+			continue
+		}
+		mdia, ok := mp4Find(moov, trak.start, trak.end, "mdia")
+		if !ok {
+			continue
+		}
+		// Filter strictly by sound media header (smhd) so we never pick a video/cover/text track.
+		if _, ok := mp4Find(moov, mdia.start, mdia.end, "minf", "smhd"); !ok {
+			continue
+		}
+		stbl, ok := mp4Find(moov, mdia.start, mdia.end, "minf", "stbl")
+		if !ok {
+			continue
+		}
+		audioMdia = mdia
+		audioStbl = stbl
+		foundAudio = true
+		break
+	}
+	if !foundAudio {
+		return nil, alacMP4Box{}, false
+	}
+
+	mdhd, ok := mp4Find(moov, audioMdia.start, audioMdia.end, "mdhd")
+	if !ok || mdhd.start+16 > mdhd.end {
+		return nil, alacMP4Box{}, false
+	}
+	mdhdVer := moov[mdhd.start]
+	tsOff := mdhd.start + 12
+	if mdhdVer == 1 {
+		tsOff = mdhd.start + 20
+	}
+	if tsOff+4 > mdhd.end {
+		return nil, alacMP4Box{}, false
+	}
+	timescale := int(binary.BigEndian.Uint32(moov[tsOff : tsOff+4]))
+
+	stsd, ok := mp4Find(moov, audioStbl.start, audioStbl.end, "stsd")
+	if !ok || stsd.start+8 > stsd.end {
+		return nil, alacMP4Box{}, false
+	}
+	var cookie []byte
+	for _, entry := range mp4Children(moov, stsd.start+8, stsd.end) {
+		if entry.start+28 > entry.end {
+			continue
+		}
+		// AudioSampleEntry base header is 28 bytes; QuickTime v1 adds 16 bytes, v2 adds 36 bytes.
+		childStart := entry.start + 28
+		switch binary.BigEndian.Uint16(moov[entry.start+8 : entry.start+10]) {
+		case 1:
+			childStart = entry.start + 44
+		case 2:
+			childStart = entry.start + 64
+		}
+		if childStart > entry.end {
+			continue
+		}
+		if alacBox, ok := mp4Find(moov, childStart, entry.end, "alac"); ok {
+			// FullBox version/flags (4 bytes) + 24-byte ALACSpecificConfig.
+			off := alacBox.start + 4
+			if off+24 <= alacBox.end {
+				cookie = moov[off : off+24]
+				break
+			}
+		}
+	}
+	if len(cookie) < 24 {
+		return nil, alacMP4Box{}, false
+	}
+
+	maxBlock := int(binary.BigEndian.Uint32(cookie[0:4]))
+	bitDepth := int(cookie[5])
+	channels := int(cookie[9])
+	sampleRate := int(binary.BigEndian.Uint32(cookie[20:24]))
+	if maxBlock <= 0 || maxBlock > alacMaxRepairFrameSize || (channels != 1 && channels != 2) {
+		return nil, alacMP4Box{}, false
+	}
+	switch bitDepth {
+	case 16, 20, 24, 32:
+	default:
+		return nil, alacMP4Box{}, false
+	}
+	info := &alacInitInfo{
+		PackDate:   parseMP4PackDate(moov, moovBox),
+		Software:   parseMP4Software(moov, moovBox),
+		Timescale:  timescale,
+		SampleRate: sampleRate,
+		MaxBlock:   maxBlock,
+		BitDepth:   bitDepth,
+		Channels:   channels,
+		Rice:       riceParamsFromCookie(cookie),
+	}
+	return info, audioStbl, true
+}
+
+func parseALACSampleTable(moov []byte, stbl alacMP4Box) ([]alacSampleEntry, error) {
+	stsz, ok := mp4Find(moov, stbl.start, stbl.end, "stsz")
+	if !ok || stsz.start+12 > stsz.end {
+		return nil, fmt.Errorf("missing or truncated stsz box")
+	}
+	fixedSize := binary.BigEndian.Uint32(moov[stsz.start+4 : stsz.start+8])
+	sampleCountU32 := binary.BigEndian.Uint32(moov[stsz.start+8 : stsz.start+12])
+	if sampleCountU32 == 0 {
+		return nil, nil
+	}
+	if sampleCountU32 > alacMaxSampleCount {
+		return nil, fmt.Errorf("sample count %d exceeds limit", sampleCountU32)
+	}
+	sampleCount := int(sampleCountU32)
+	if fixedSize == 0 && stsz.start+12+sampleCount*4 > stsz.end {
+		return nil, fmt.Errorf("truncated stsz size table")
+	}
+
+	var chunkOffsets []int64
+	if stco, ok := mp4Find(moov, stbl.start, stbl.end, "stco"); ok {
+		if stco.start+8 > stco.end {
+			return nil, fmt.Errorf("truncated stco box")
+		}
+		n := int(binary.BigEndian.Uint32(moov[stco.start+4 : stco.start+8]))
+		if stco.start+8+n*4 > stco.end {
+			return nil, fmt.Errorf("truncated stco offset table")
+		}
+		chunkOffsets = make([]int64, n)
+		for i := 0; i < n; i++ {
+			off := stco.start + 8 + i*4
+			chunkOffsets[i] = int64(binary.BigEndian.Uint32(moov[off : off+4]))
+		}
+	} else if co64, ok := mp4Find(moov, stbl.start, stbl.end, "co64"); ok {
+		if co64.start+8 > co64.end {
+			return nil, fmt.Errorf("truncated co64 box")
+		}
+		n := int(binary.BigEndian.Uint32(moov[co64.start+4 : co64.start+8]))
+		if co64.start+8+n*8 > co64.end {
+			return nil, fmt.Errorf("truncated co64 offset table")
+		}
+		chunkOffsets = make([]int64, n)
+		for i := 0; i < n; i++ {
+			off := co64.start + 8 + i*8
+			v := binary.BigEndian.Uint64(moov[off : off+8])
+			if v > math.MaxInt64 {
+				return nil, fmt.Errorf("co64 offset overflow at chunk %d", i)
+			}
+			chunkOffsets[i] = int64(v)
+		}
+	} else {
+		return nil, fmt.Errorf("missing stco/co64 box")
+	}
+
+	stsc, ok := mp4Find(moov, stbl.start, stbl.end, "stsc")
+	if !ok || stsc.start+8 > stsc.end {
+		return nil, fmt.Errorf("missing or truncated stsc box")
+	}
+	stscCount := int(binary.BigEndian.Uint32(moov[stsc.start+4 : stsc.start+8]))
+	if stscCount <= 0 || stsc.start+8+stscCount*12 > stsc.end {
+		return nil, fmt.Errorf("invalid or truncated stsc table")
+	}
+	type stscRun struct {
+		firstChunk      uint32
+		samplesPerChunk uint32
+	}
+	stscRuns := make([]stscRun, stscCount)
+	for i := 0; i < stscCount; i++ {
+		off := stsc.start + 8 + i*12
+		stscRuns[i] = stscRun{
+			firstChunk:      binary.BigEndian.Uint32(moov[off : off+4]),
+			samplesPerChunk: binary.BigEndian.Uint32(moov[off+4 : off+8]),
+		}
+	}
+
+	stts, ok := mp4Find(moov, stbl.start, stbl.end, "stts")
+	if !ok || stts.start+8 > stts.end {
+		return nil, fmt.Errorf("missing or truncated stts box")
+	}
+	sttsCount := int(binary.BigEndian.Uint32(moov[stts.start+4 : stts.start+8]))
+	if sttsCount <= 0 || stts.start+8+sttsCount*8 > stts.end {
+		return nil, fmt.Errorf("invalid or truncated stts table")
+	}
+	type sttsRun struct {
+		count uint32
+		delta uint32
+	}
+	sttsRuns := make([]sttsRun, sttsCount)
+	for i := 0; i < sttsCount; i++ {
+		off := stts.start + 8 + i*8
+		sttsRuns[i] = sttsRun{
+			count: binary.BigEndian.Uint32(moov[off : off+4]),
+			delta: binary.BigEndian.Uint32(moov[off+4 : off+8]),
+		}
+	}
+
+	samples := make([]alacSampleEntry, 0, sampleCount)
+	scIdx := 0
+	sttsIdx := 0
+	sttsRem := sttsRuns[0].count
+	nextDuration := func() int {
+		for sttsIdx < len(sttsRuns) && sttsRem == 0 {
+			sttsIdx++
+			if sttsIdx < len(sttsRuns) {
+				sttsRem = sttsRuns[sttsIdx].count
+			}
+		}
+		if sttsIdx >= len(sttsRuns) {
+			return 0
+		}
+		sttsRem--
+		return int(sttsRuns[sttsIdx].delta)
+	}
+
+	sampleIdx := 0
+	for chunkIdx, chunkOff := range chunkOffsets {
+		if sampleIdx >= sampleCount {
+			break
+		}
+		chunkNum := uint32(chunkIdx + 1)
+		for scIdx+1 < len(stscRuns) && chunkNum >= stscRuns[scIdx+1].firstChunk {
+			scIdx++
+		}
+		spc := int(stscRuns[scIdx].samplesPerChunk)
+		offset := chunkOff
+		for k := 0; k < spc && sampleIdx < sampleCount; k++ {
+			var sz uint32
+			if fixedSize != 0 {
+				sz = fixedSize
+			} else {
+				off := stsz.start + 12 + sampleIdx*4
+				sz = binary.BigEndian.Uint32(moov[off : off+4])
+			}
+			samples = append(samples, alacSampleEntry{
+				offset:   offset,
+				size:     int(sz),
+				duration: nextDuration(),
+			})
+			offset += int64(sz)
+			sampleIdx++
+		}
+	}
+	return samples, nil
+}
+
+func readFallbackMP4Meta(path string) (packDate, software string) {
+	if path == "" {
+		return "", ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return "", ""
+	}
+	moov, err := mp4ReadMoov(f, info.Size())
+	if err != nil || len(moov) == 0 {
+		return "", ""
+	}
+	moovBox, ok := mp4Find(moov, 0, len(moov), "moov")
+	if !ok {
+		return "", ""
+	}
+	if dt := parseMP4PackDate(moov, moovBox); !dt.IsZero() {
+		packDate = dt.Format("2006-01-02")
+	}
+	software = parseMP4Software(moov, moovBox)
+	return packDate, software
 }
 
 func resolveALACBitDepth(bitsPerRawSample, sampleFmt string) int {
@@ -461,105 +1083,166 @@ func resolveALACBitDepth(bitsPerRawSample, sampleFmt string) int {
 	}
 }
 
-// repairALACEscapeFramesInPlace scans a remuxed flat MP4/M4A ALAC file and
-// patches any stereo uncompressed escape packets or compressed TYPE_CPE packets
-// missing the trailing 3-bit TYPE_END terminator. Returns the number of patched
-// packets.
-func repairALACEscapeFramesInPlace(ctx context.Context, path string) (int, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(probeCtx, "ffprobe",
-		"-v", "error",
-		"-select_streams", "a:0",
-		"-show_data",
-		"-show_entries", "stream=codec_name,sample_rate,time_base,channels,bits_per_raw_sample,sample_fmt,extradata",
-		"-show_entries", "packet=pos,size,duration",
-		"-of", "json",
-		path,
-	).Output()
+// scanAndRepairALACFile inspects a flat MP4/M4A ALAC file directly via pure-Go
+// MP4 box parsing (no ffprobe subprocess). It always checks mono/stereo
+// uncompressed escape frames (reading only 3 header bytes + 4 tail bytes per
+// candidate frame) and repairs missing TYPE_END markers or dirty trailing
+// alignment padding bits in place. When checkCompressed is true, it also walks
+// compressed mono/stereo ALAC frames to repair missing/corrupted TYPE_END or
+// dirty padding.
+//
+// The file is opened read-only until a repair is actually required, so clean
+// files are never modified. When defects are found and pack_date/software are
+// missing from path's moov, fallbackMetaPath (e.g., the pre-remux Apple fMP4)
+// is consulted lazily for diagnostics.
+func scanAndRepairALACFile(path string, checkCompressed bool, fallbackMetaPath string) (alacIntegrityReport, error) {
+	var report alacIntegrityReport
+	rf, err := os.Open(path)
 	if err != nil {
-		return 0, fmt.Errorf("ffprobe ALAC packets: %w", err)
+		return report, err
 	}
-	var data alacProbeData
-	if err := json.Unmarshal(out, &data); err != nil {
-		return 0, fmt.Errorf("parse ffprobe ALAC JSON: %w", err)
-	}
-	if len(data.Streams) == 0 {
-		return 0, nil
-	}
-	st := data.Streams[0]
-	if strings.ToLower(strings.TrimSpace(st.CodecName)) != "alac" || st.Channels != 2 {
-		return 0, nil
-	}
-	sampleRate, err := strconv.Atoi(strings.TrimSpace(st.SampleRate))
-	if err != nil || sampleRate <= 0 {
-		return 0, nil
-	}
-	// Packet duration must be in audio sample units for our packet size check.
-	if strings.TrimSpace(st.TimeBase) != fmt.Sprintf("1/%d", sampleRate) {
-		return 0, nil
-	}
-	bitDepth := resolveALACBitDepth(st.BitsPerRawSample, st.SampleFmt)
-	if bitDepth == 0 {
-		return 0, nil
-	}
-	riceParams := parseALACRiceParams(st.Extradata)
-
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	defer func() { _ = rf.Close() }()
+	info, err := rf.Stat()
 	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return 0, err
+		return report, err
 	}
 	fileSize := info.Size()
+	moov, err := mp4ReadMoov(rf, fileSize)
+	if err != nil {
+		return report, fmt.Errorf("read moov: %w", err)
+	}
+	if len(moov) == 0 {
+		return report, nil
+	}
+	init, stbl, isALAC := parseALACMoov(moov)
+	if !isALAC {
+		return report, nil
+	}
+	report.IsALAC = true
+	report.Bits = init.BitDepth
+	report.SampleRate = init.SampleRate
+	if report.SampleRate <= 0 {
+		report.SampleRate = init.Timescale
+	}
+	report.Channels = init.Channels
+	if !init.PackDate.IsZero() {
+		report.PackDate = init.PackDate.Format("2006-01-02")
+	}
+	report.Software = init.Software
 
-	var repaired int
-	var buf []byte
-	for _, pkt := range data.Packets {
-		if pkt.Size == "" || pkt.Pos == "" || pkt.Duration <= 0 {
+	// Packet duration must be in audio sample units for packet size matching.
+	if init.Timescale <= 0 || (init.SampleRate > 0 && init.Timescale != init.SampleRate) {
+		return report, nil
+	}
+	wantTag, ok := alacExpectedElementTag(init.Channels)
+	if !ok {
+		return report, nil
+	}
+
+	samples, err := parseALACSampleTable(moov, stbl)
+	if err != nil {
+		return report, fmt.Errorf("parse ALAC sample table: %w", err)
+	}
+	report.TotalFrames = len(samples)
+
+	var wf *os.File
+	defer func() {
+		if wf != nil {
+			_ = wf.Close()
+		}
+	}()
+	writeAt := func(p []byte, off int64) error {
+		if wf == nil {
+			wf, err = os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				return err
+			}
+		}
+		_, err = wf.WriteAt(p, off)
+		return err
+	}
+
+	var hdr [3]byte
+	var tail [4]byte
+	var compBuf []byte
+	for _, s := range samples {
+		if s.duration <= 0 || s.size < 4 || s.offset < 0 || s.offset+int64(s.size) > fileSize {
 			continue
 		}
-		sz, err1 := strconv.ParseInt(pkt.Size, 10, 64)
-		pos, err2 := strconv.ParseInt(pkt.Pos, 10, 64)
-		if err1 != nil || err2 != nil || pos < 0 || sz <= 0 || pos+sz > fileSize {
-			continue
-		}
-		if sz < 4 {
-			continue
-		}
-		expectedSize, _, ok := alacExpectedUncompressedPacketSize(pkt.Duration, st.Channels, bitDepth)
+		expectedSize, endBitOffset, ok := alacExpectedUncompressedPacketSize(s.duration, init.Channels, init.BitDepth)
 		if !ok {
 			continue
 		}
-		if cap(buf) < int(sz) {
-			buf = make([]byte, int(sz))
+		if s.size == expectedSize {
+			// Fast path: read only the 3-byte element header and 4-byte tail.
+			if _, err := rf.ReadAt(hdr[:], s.offset); err != nil {
+				return report, fmt.Errorf("read ALAC escape header at %d: %w", s.offset, err)
+			}
+			if !isALACUncompressedEscapeHeader(hdr[:], init.Channels) {
+				continue
+			}
+			report.EscapeFrames++
+			tailOff := s.offset + int64(s.size) - 4
+			if _, err := rf.ReadAt(tail[:], tailOff); err != nil {
+				return report, fmt.Errorf("read ALAC escape tail at %d: %w", tailOff, err)
+			}
+			status, patched := inspectAndRepairALACUncompressedEscapeTail(tail[:], expectedSize, endBitOffset)
+			if !patched {
+				continue
+			}
+			if status == alacTailMissingEnd {
+				report.MissingEndFrames++
+			} else if status == alacTailDirtyPadding {
+				report.DirtyPaddingFrames++
+			}
+			if err := writeAt(tail[:], tailOff); err != nil {
+				return report, fmt.Errorf("write repaired ALAC escape tail at %d: %w", tailOff, err)
+			}
+			report.RepairedEscape++
+			continue
+		}
+		if !checkCompressed || s.size >= expectedSize {
+			continue
+		}
+		if _, err := rf.ReadAt(hdr[:], s.offset); err != nil {
+			return report, fmt.Errorf("read ALAC header at %d: %w", s.offset, err)
+		}
+		if readBitFieldBE(hdr[:], 0, 3) != wantTag || readBitFieldBE(hdr[:], 22, 1) != 0 {
+			continue
+		}
+		if cap(compBuf) < s.size {
+			compBuf = make([]byte, s.size)
 		} else {
-			buf = buf[:int(sz)]
+			compBuf = compBuf[:s.size]
 		}
-		if _, err := f.ReadAt(buf, pos); err != nil {
-			return repaired, fmt.Errorf("read ALAC packet at %d: %w", pos, err)
+		if _, err := rf.ReadAt(compBuf, s.offset); err != nil {
+			return report, fmt.Errorf("read ALAC packet at %d: %w", s.offset, err)
 		}
-		var patched bool
-		if sz == int64(expectedSize) && readBitFieldBE(buf, 22, 1) == 1 {
-			patched = patchALACUncompressedEscapePacket(buf, pkt.Duration, st.Channels, bitDepth)
-		} else if sz < int64(expectedSize) && readBitFieldBE(buf, 0, 3) == alacTypeCPE && readBitFieldBE(buf, 22, 1) == 0 {
-			// Check near-max-size compressed frames (and any compressed CPE packet
-			// whose end bit lands cleanly in the final byte boundary).
-			patched = patchALACCompressedCPEPacket(buf, pkt.Duration, st.Channels, bitDepth, riceParams)
-		}
+		status, patched := inspectAndRepairALACCompressedPacket(compBuf, s.duration, init.Channels, init.BitDepth, init.Rice)
 		if !patched {
 			continue
 		}
-		if _, err := f.WriteAt(buf, pos); err != nil {
-			return repaired, fmt.Errorf("write repaired ALAC packet at %d: %w", pos, err)
+		if status == alacTailMissingEnd {
+			report.MissingEndFrames++
+		} else if status == alacTailDirtyPadding {
+			report.DirtyPaddingFrames++
 		}
-		repaired++
+		// Only write the trailing bytes (TYPE_END + padding span at most the last 2 bytes).
+		writeStart := s.size - 2
+		if err := writeAt(compBuf[writeStart:], s.offset+int64(writeStart)); err != nil {
+			return report, fmt.Errorf("write repaired ALAC packet tail at %d: %w", s.offset+int64(writeStart), err)
+		}
+		report.RepairedCompressed++
 	}
-	return repaired, nil
+
+	if report.HasDefects() && fallbackMetaPath != "" && (report.PackDate == "" || report.Software == "") {
+		fbDate, fbSw := readFallbackMP4Meta(fallbackMetaPath)
+		if report.PackDate == "" {
+			report.PackDate = fbDate
+		}
+		if report.Software == "" {
+			report.Software = fbSw
+		}
+	}
+	return report, nil
 }

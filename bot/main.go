@@ -510,29 +510,41 @@ func remuxAndVerifyAudio(ctx context.Context, inputPath, outputPath string, expe
 		_ = os.Remove(outputPath)
 		return fmt.Errorf("ffmpeg remux warning (%s): %s", marker, strings.TrimSpace(string(out)))
 	}
+	// Proactive pure-Go ALAC escape-frame & dirty-padding check (zero ffprobe cost).
+	proactiveReport, proactiveErr := scanAndRepairALACFile(outputPath, false, inputPath)
+	if proactiveErr != nil {
+		fmt.Printf("[remux/repair] ALAC proactive scan skipped for %s: %v\n", filepath.Base(outputPath), proactiveErr)
+	} else if proactiveReport.RepairedTotal() > 0 {
+		fmt.Printf("[remux/repair] Proactively repaired %d ALAC escape frame(s) in %s (missing_end=%d dirty_pad=%d)\n",
+			proactiveReport.RepairedTotal(), filepath.Base(outputPath), proactiveReport.MissingEndFrames, proactiveReport.DirtyPaddingFrames)
+	}
 	if err := verifyAudioFile(ctx, outputPath, expectedDurSec); err != nil {
 		if isALACSyntaxVerifyErr(err) {
 			initialErr := err
-			repaired, repairErr := repairALACEscapeFramesInPlace(ctx, outputPath)
-			if repairErr == nil && repaired > 0 {
+			fullReport, repairErr := scanAndRepairALACFile(outputPath, true, inputPath)
+			repairedNew := fullReport.RepairedTotal()
+			fullReport.mergeFrom(proactiveReport)
+			if repairErr == nil && repairedNew > 0 {
 				if recheckErr := verifyAudioFile(ctx, outputPath, expectedDurSec); recheckErr == nil {
-					fmt.Printf("[remux/repair] Patched %d malformed ALAC frame(s) in %s\n", repaired, filepath.Base(outputPath))
-					logEdgeEvent("alac_escape_repaired", map[string]any{
-						"file":             filepath.Base(outputPath),
-						"repaired_packets": repaired,
-						"initial_err":      initialErr,
-					})
+					fmt.Printf("[remux/repair] Patched %d malformed ALAC frame(s) in %s (escape=%d compressed=%d missing_end=%d dirty_pad=%d)\n",
+						fullReport.RepairedTotal(), filepath.Base(outputPath), fullReport.RepairedEscape, fullReport.RepairedCompressed, fullReport.MissingEndFrames, fullReport.DirtyPaddingFrames)
+					logEdgeEvent("alac_escape_repaired", fullReport.eventFields(filepath.Base(outputPath), "reactive", initialErr))
 					return nil
 				} else {
-					fmt.Printf("[remux/repair] Patched %d malformed ALAC frame(s) in %s, but verification still failed: %v\n", repaired, filepath.Base(outputPath), recheckErr)
-					err = fmt.Errorf("%w (after repairing %d ALAC frame(s))", recheckErr, repaired)
+					fmt.Printf("[remux/repair] Patched %d malformed ALAC frame(s) in %s, but verification still failed: %v\n", fullReport.RepairedTotal(), filepath.Base(outputPath), recheckErr)
+					err = fmt.Errorf("%w (after repairing %d ALAC frame(s))", recheckErr, fullReport.RepairedTotal())
 				}
 			} else if repairErr != nil {
 				fmt.Printf("[remux/repair] ALAC frame repair failed for %s: %v\n", filepath.Base(outputPath), repairErr)
+			} else if proactiveReport.RepairedTotal() > 0 {
+				err = fmt.Errorf("%w (after proactively repairing %d ALAC frame(s))", err, proactiveReport.RepairedTotal())
 			}
 		}
 		_ = os.Remove(outputPath)
 		return fmt.Errorf("post-remux verification failed: %w", err)
+	}
+	if proactiveReport.RepairedTotal() > 0 {
+		logEdgeEvent("alac_escape_repaired", proactiveReport.eventFields(filepath.Base(outputPath), "proactive", nil))
 	}
 	return nil
 }
