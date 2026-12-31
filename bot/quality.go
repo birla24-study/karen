@@ -404,3 +404,91 @@ func bestQualitySummary(reports []*trackQualityReport) string {
 	}
 	return label
 }
+
+// trackBestQualityBucket returns the canonical quality bucket label for a
+// single track, preferring the segment-derived ALAC spec over advertised
+// metadata, then falling back to Atmos, coarse audioTraits, or "Unknown".
+func trackBestQualityBucket(rep *trackQualityReport, audioTraits []string) string {
+	if rep != nil {
+		if rep.stereoReal != nil {
+			q := *rep.stereoReal
+			q.Format = "alac"
+			if lbl := qualityLabel(&q); lbl != "" {
+				return lbl
+			}
+		}
+		if rep.stereo != nil {
+			if lbl := qualityLabel(rep.stereo); lbl != "" {
+				return lbl
+			}
+		}
+		if rep.atmos != nil {
+			if lbl := qualityLabel(rep.atmos); lbl != "" {
+				return lbl
+			}
+		}
+	}
+	if badge := qualityBadge(audioTraits); badge != "" {
+		return badge
+	}
+	return "Unknown"
+}
+
+// qualityComposition tallies per-track best quality buckets across a dry run.
+type qualityComposition struct {
+	total    int
+	atmos    int
+	inflated int
+	counts   map[string]int
+}
+
+func newQualityComposition() *qualityComposition {
+	return &qualityComposition{counts: make(map[string]int)}
+}
+
+func (c *qualityComposition) record(rep *trackQualityReport, audioTraits []string) {
+	c.total++
+	c.counts[trackBestQualityBucket(rep, audioTraits)]++
+	if rep != nil {
+		if rep.atmos != nil {
+			c.atmos++
+		}
+		if rep.stereoReal != nil && inflated(rep.stereo, rep.stereoReal) {
+			c.inflated++
+		}
+	}
+}
+
+func (c *qualityComposition) format() string {
+	if c == nil || c.total == 0 {
+		return ""
+	}
+	type entry struct {
+		label string
+		count int
+	}
+	entries := make([]entry, 0, len(c.counts))
+	for lbl, cnt := range c.counts {
+		entries = append(entries, entry{label: lbl, count: cnt})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].count != entries[j].count {
+			return entries[i].count > entries[j].count
+		}
+		return entries[i].label < entries[j].label
+	})
+
+	var sb strings.Builder
+	sb.WriteString("Quality composition:")
+	for _, e := range entries {
+		pct := float64(e.count) * 100 / float64(c.total)
+		fmt.Fprintf(&sb, "\n• %s: %d (%.1f%%)", e.label, e.count, pct)
+	}
+	if c.atmos > 0 {
+		fmt.Fprintf(&sb, "\n• Dolby Atmos available: %d (%.1f%%)", c.atmos, float64(c.atmos)*100/float64(c.total))
+	}
+	if c.inflated > 0 {
+		fmt.Fprintf(&sb, "\n• Inflated hi-res flagged (⚠️): %d (%.1f%%)", c.inflated, float64(c.inflated)*100/float64(c.total))
+	}
+	return sb.String()
+}

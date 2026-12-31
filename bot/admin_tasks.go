@@ -893,6 +893,7 @@ func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label stri
 	totalTracks := 0
 	okReleases := 0
 	failedReleases := 0
+	comp := newQualityComposition()
 
 	for i, alb := range albums {
 		if alb.ID == "" {
@@ -912,7 +913,11 @@ func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label stri
 		if err != nil {
 			if isAppleRateLimitErr(err) {
 				b.sendAppleRateLimitNotice(chatID, replyToID)
-				b.sendDryRunMessage(chatID, fmt.Sprintf("🧪 Dry run stopped at %d/%d due to Apple rate limit (429).", i+1, len(albums)), replyToID)
+				summary := fmt.Sprintf("🧪 Dry run stopped at %d/%d due to Apple rate limit (429).", i+1, len(albums))
+				if compText := comp.format(); compText != "" {
+					summary += "\n\n" + compText
+				}
+				b.sendDryRunMessage(chatID, summary, replyToID)
 				return
 			}
 			failedReleases++
@@ -924,6 +929,21 @@ func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label stri
 		okReleases++
 		totalTracks += len(tracks)
 
+		urls := make([]string, len(tracks))
+		withURL := 0
+		for tIdx, tr := range tracks {
+			urls[tIdx] = tr.Attributes.ExtendedAssetUrls.EnhancedHls
+			if urls[tIdx] != "" {
+				withURL++
+			}
+		}
+		var reports []*trackQualityReport
+		if withURL > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			reports = probeTracksQuality(ctx, urls, 24)
+			cancel()
+		}
+
 		header := fmt.Sprintf("🧪 [%d/%d] %s (%s · %s · %d tracks)", i+1, len(albums), name, date, kind, len(tracks))
 		var chunk strings.Builder
 		chunk.WriteString(header)
@@ -932,7 +952,18 @@ func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label stri
 			if trName == "" {
 				trName = tr.ID
 			}
-			line := fmt.Sprintf("\n%02d. %s", tIdx+1, trName)
+			var rep *trackQualityReport
+			if tIdx < len(reports) {
+				rep = reports[tIdx]
+			}
+			comp.record(rep, tr.Attributes.AudioTraits)
+			qLabel := qualityCell(rep)
+			if qLabel == "—" {
+				if badge := qualityBadge(tr.Attributes.AudioTraits); badge != "" {
+					qLabel = badge
+				}
+			}
+			line := fmt.Sprintf("\n%02d. %s — %s", tIdx+1, trName, qLabel)
 			if chunk.Len()+len(line) > 3500 {
 				b.sendDryRunMessage(chatID, chunk.String(), replyToID)
 				chunk.Reset()
@@ -943,7 +974,11 @@ func (b *TelegramBot) runArtistDryRun(chatID int64, storefront, lang, label stri
 		b.sendDryRunMessage(chatID, chunk.String(), replyToID)
 	}
 
-	b.sendDryRunMessage(chatID, fmt.Sprintf("✅ Dry run complete: %d/%d releases, %d tracks (%d failed).", okReleases, len(albums), totalTracks, failedReleases), replyToID)
+	summary := fmt.Sprintf("✅ Dry run complete: %d/%d releases, %d tracks (%d failed).", okReleases, len(albums), totalTracks, failedReleases)
+	if compText := comp.format(); compText != "" {
+		summary += "\n\n" + compText
+	}
+	b.sendDryRunMessage(chatID, summary, replyToID)
 }
 
 // listArtistMusicVideos fetches an artist's music-videos section, reporting
