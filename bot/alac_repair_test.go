@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -545,5 +546,136 @@ func TestScanAndRepairALACFileNonALAC(t *testing.T) {
 	}
 	if rep.IsALAC || rep.RepairedTotal() != 0 {
 		t.Fatalf("expected non-ALAC no-op, got %+v", rep)
+	}
+}
+
+func buildSyntheticFragmentedMP4(trackID, timescale, trexDur uint32, frags []struct {
+	trackID    uint32
+	defaultDur uint32
+	useDefault bool
+	durations  []uint32
+}) []byte {
+	ftyp := mp4TestBox("ftyp", []byte("isom\x00\x00\x00\x00isom"))
+
+	tkhdPayload := make([]byte, 80)
+	binary.BigEndian.PutUint32(tkhdPayload[8:12], trackID)
+	tkhd := mp4TestFullBox("tkhd", 0, 1, tkhdPayload)
+
+	mdhdPayload := make([]byte, 20)
+	binary.BigEndian.PutUint32(mdhdPayload[8:12], timescale)
+	mdhd := mp4TestFullBox("mdhd", 0, 0, mdhdPayload)
+	smhd := mp4TestFullBox("smhd", 0, 0, make([]byte, 4))
+	mdia := mp4TestBox("mdia", append(mdhd, mp4TestBox("minf", smhd)...))
+	trak := mp4TestBox("trak", append(tkhd, mdia...))
+
+	trexPayload := make([]byte, 20)
+	binary.BigEndian.PutUint32(trexPayload[0:4], trackID)
+	binary.BigEndian.PutUint32(trexPayload[8:12], trexDur)
+	mvex := mp4TestBox("mvex", mp4TestFullBox("trex", 0, 0, trexPayload))
+	moov := mp4TestBox("moov", append(trak, mvex...))
+
+	var out bytes.Buffer
+	out.Write(ftyp)
+	out.Write(moov)
+	for _, fr := range frags {
+		var tfhd []byte
+		if fr.useDefault {
+			p := make([]byte, 4)
+			binary.BigEndian.PutUint32(p, fr.trackID)
+			tfhd = mp4TestFullBox("tfhd", 0, 0, p)
+		} else {
+			p := make([]byte, 8)
+			binary.BigEndian.PutUint32(p[0:4], fr.trackID)
+			binary.BigEndian.PutUint32(p[4:8], fr.defaultDur)
+			tfhd = mp4TestFullBox("tfhd", 0, 0x08, p)
+		}
+		var trun []byte
+		if fr.useDefault {
+			p := make([]byte, 4)
+			binary.BigEndian.PutUint32(p, uint32(len(fr.durations)))
+			trun = mp4TestFullBox("trun", 0, 0, p)
+		} else {
+			p := make([]byte, 4+len(fr.durations)*4)
+			binary.BigEndian.PutUint32(p[0:4], uint32(len(fr.durations)))
+			for i, d := range fr.durations {
+				binary.BigEndian.PutUint32(p[4+i*4:8+i*4], d)
+			}
+			trun = mp4TestFullBox("trun", 0, 0x100, p)
+		}
+		traf := mp4TestBox("traf", append(tfhd, trun...))
+		out.Write(mp4TestBox("moof", traf))
+		out.Write(mp4TestBox("mdat", []byte{0, 1, 2, 3}))
+	}
+	return out.Bytes()
+}
+
+func TestCheckMP4SampleIntegrity(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "src.fmp4")
+	const sr = 48000
+
+	// Audio track 1 has 2 fragments:
+	// - frag 1 uses trex default (4096) for 2 samples -> 8192 ticks
+	// - frag 2 has explicit durations [4096, 2048] -> 6144 ticks
+	// Video track 99 traf must be ignored.
+	fmp4 := buildSyntheticFragmentedMP4(1, sr, 4096, []struct {
+		trackID    uint32
+		defaultDur uint32
+		useDefault bool
+		durations  []uint32
+	}{
+		{trackID: 1, useDefault: true, durations: []uint32{0, 0}},
+		{trackID: 99, defaultDur: 1000, durations: []uint32{1000, 1000, 1000}},
+		{trackID: 1, durations: []uint32{4096, 2048}},
+	})
+	if err := os.WriteFile(srcPath, fmp4, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	makeSample := func() []byte { return []byte{1, 2, 3, 4} }
+
+	// Clean match: 4 samples, durations [4096, 4096, 4096, 2048].
+	okPath := filepath.Join(dir, "ok.m4a")
+	okMP4 := buildSyntheticALACMP4(t, "alac", 2, 24, sr, 4096, time.Time{}, "", false, false,
+		[][]byte{makeSample(), makeSample(), makeSample(), makeSample()},
+		[]int{4096, 4096, 4096, 2048},
+	)
+	if err := os.WriteFile(okPath, okMP4, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if mismatch, want, got, err := checkMP4SampleIntegrity(srcPath, okPath); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	} else if mismatch != "" {
+		t.Fatalf("expected clean match, got %q (want=%+v got=%+v)", mismatch, want, got)
+	}
+
+	// Dropped sample mismatch: only 3 samples.
+	shortPath := filepath.Join(dir, "short.m4a")
+	shortMP4 := buildSyntheticALACMP4(t, "alac", 2, 24, sr, 4096, time.Time{}, "", false, false,
+		[][]byte{makeSample(), makeSample(), makeSample()},
+		[]int{4096, 4096, 4096},
+	)
+	if err := os.WriteFile(shortPath, shortMP4, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if mismatch, _, _, err := checkMP4SampleIntegrity(srcPath, shortPath); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	} else if !strings.Contains(mismatch, "3 of 4") {
+		t.Fatalf("expected sample count mismatch, got %q", mismatch)
+	}
+
+	// Same sample count, wrong timing (>0.25s off: add 24000 ticks = 0.5s).
+	badTimingPath := filepath.Join(dir, "timing.m4a")
+	badTimingMP4 := buildSyntheticALACMP4(t, "alac", 2, 24, sr, 4096, time.Time{}, "", false, false,
+		[][]byte{makeSample(), makeSample(), makeSample(), makeSample()},
+		[]int{4096, 4096, 4096, 26048},
+	)
+	if err := os.WriteFile(badTimingPath, badTimingMP4, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if mismatch, _, _, err := checkMP4SampleIntegrity(srcPath, badTimingPath); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	} else if !strings.Contains(mismatch, "timing mismatch") {
+		t.Fatalf("expected timing mismatch, got %q", mismatch)
 	}
 }

@@ -518,6 +518,27 @@ func remuxAndVerifyAudio(ctx context.Context, inputPath, outputPath string, expe
 		fmt.Printf("[remux/repair] Proactively repaired %d ALAC escape frame(s) in %s (missing_end=%d dirty_pad=%d)\n",
 			proactiveReport.RepairedTotal(), filepath.Base(outputPath), proactiveReport.MissingEndFrames, proactiveReport.DirtyPaddingFrames)
 	}
+	checkSampleIntegrity := func() error {
+		mismatch, want, got, merr := checkMP4SampleIntegrity(inputPath, outputPath)
+		if merr != nil {
+			fmt.Printf("[remux/integrity] sample table check skipped for %s: %v\n", filepath.Base(outputPath), merr)
+			return nil
+		}
+		if mismatch == "" {
+			return nil
+		}
+		logEdgeEvent("mp4_integrity_mismatch", map[string]any{
+			"file":        filepath.Base(outputPath),
+			"reason":      mismatch,
+			"src_samples": want.Samples,
+			"dst_samples": got.Samples,
+			"src_sec":     want.seconds(),
+			"dst_sec":     got.seconds(),
+			"fragments":   want.Fragments,
+		})
+		_ = os.Remove(outputPath)
+		return fmt.Errorf("post-remux sample integrity failed: %s", mismatch)
+	}
 	if err := verifyAudioFile(ctx, outputPath, expectedDurSec); err != nil {
 		if isALACSyntaxVerifyErr(err) {
 			initialErr := err
@@ -526,6 +547,9 @@ func remuxAndVerifyAudio(ctx context.Context, inputPath, outputPath string, expe
 			fullReport.mergeFrom(proactiveReport)
 			if repairErr == nil && repairedNew > 0 {
 				if recheckErr := verifyAudioFile(ctx, outputPath, expectedDurSec); recheckErr == nil {
+					if ierr := checkSampleIntegrity(); ierr != nil {
+						return ierr
+					}
 					fmt.Printf("[remux/repair] Patched %d malformed ALAC frame(s) in %s (escape=%d compressed=%d missing_end=%d dirty_pad=%d)\n",
 						fullReport.RepairedTotal(), filepath.Base(outputPath), fullReport.RepairedEscape, fullReport.RepairedCompressed, fullReport.MissingEndFrames, fullReport.DirtyPaddingFrames)
 					logEdgeEvent("alac_escape_repaired", fullReport.eventFields(filepath.Base(outputPath), "reactive", initialErr))
@@ -542,6 +566,9 @@ func remuxAndVerifyAudio(ctx context.Context, inputPath, outputPath string, expe
 		}
 		_ = os.Remove(outputPath)
 		return fmt.Errorf("post-remux verification failed: %w", err)
+	}
+	if ierr := checkSampleIntegrity(); ierr != nil {
+		return ierr
 	}
 	if proactiveReport.RepairedTotal() > 0 {
 		logEdgeEvent("alac_escape_repaired", proactiveReport.eventFields(filepath.Base(outputPath), "proactive", nil))
@@ -1138,6 +1165,109 @@ func checkArtist(artistUrl string, token string, relationship string) ([]string,
 	return args, nil
 }
 
+const maxCoverImageBytes = 64 << 20
+
+var (
+	pngMagicBytes  = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+	jpegMagicBytes = []byte{0xFF, 0xD8, 0xFF}
+)
+
+func detectCoverImageFormat(head []byte) (ext, mime string, ok bool) {
+	if len(head) >= len(pngMagicBytes) && bytes.Equal(head[:len(pngMagicBytes)], pngMagicBytes) {
+		return "png", "image/png", true
+	}
+	if len(head) >= len(jpegMagicBytes) && bytes.Equal(head[:len(jpegMagicBytes)], jpegMagicBytes) {
+		return "jpg", "image/jpeg", true
+	}
+	return "", "", false
+}
+
+func coverURLWithFormat(rawURL, size, format string) string {
+	u := rawURL
+	if idx := strings.Index(u, "{w}x{h}"); idx >= 0 {
+		prefix := u[:idx]
+		suffix := u[idx+len("{w}x{h}"):]
+		switch format {
+		case "png":
+			suffix = strings.Replace(suffix, ".jpg", ".png", 1)
+		case "jpg":
+			suffix = strings.Replace(suffix, ".png", ".jpg", 1)
+		}
+		return prefix + size + suffix
+	}
+	switch format {
+	case "png":
+		if strings.HasSuffix(u, ".jpg") {
+			return strings.TrimSuffix(u, ".jpg") + ".png"
+		}
+	case "jpg":
+		if strings.HasSuffix(u, ".png") {
+			return strings.TrimSuffix(u, ".png") + ".jpg"
+		}
+	}
+	return u
+}
+
+// buildCoverCandidates orders cover URLs highest quality first: Karen's
+// 10000x10000-999 master, then a descending size ladder down to 300x300,
+// trying both the preferred and alternate image formats at each size.
+func buildCoverCandidates(rawURL, coverSize, coverFormat string) []string {
+	var formats []string
+	switch strings.ToLower(coverFormat) {
+	case "png":
+		formats = []string{"png", "jpg"}
+	case "original":
+		formats = []string{"original", "jpg", "png"}
+	default:
+		formats = []string{"jpg", "png"}
+	}
+
+	seen := make(map[string]bool)
+	var candidates []string
+	add := func(u string) {
+		if u == "" || seen[u] {
+			return
+		}
+		seen[u] = true
+		candidates = append(candidates, u)
+	}
+
+	// Candidate 1: Apple CDN 10000x10000-999 master (highest quality uncompressed source).
+	if strings.Contains(rawURL, "{w}x{h}bb.") {
+		masterTpl := strings.Replace(rawURL, "{w}x{h}bb.", "{w}x{h}-999.", 1)
+		for _, f := range formats {
+			add(coverURLWithFormat(masterTpl, "10000x10000", f))
+		}
+	} else if strings.Contains(rawURL, "{w}x{h}") {
+		for _, f := range formats {
+			add(coverURLWithFormat(rawURL, "10000x10000-999", f))
+		}
+	}
+
+	// Remaining candidates: descending size ladder down to a small guaranteed cover.
+	ladder := []string{
+		coverSize,
+		"3000x3000",
+		"2400x2400",
+		"2000x2000",
+		"1600x1600",
+		"1400x1400",
+		"1200x1200",
+		"1000x1000",
+		"600x600",
+		"300x300",
+	}
+	for _, size := range ladder {
+		if size == "" {
+			continue
+		}
+		for _, f := range formats {
+			add(coverURLWithFormat(rawURL, size, f))
+		}
+	}
+	return candidates
+}
+
 func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, rawURL string) (string, error) {
 	if rawURL == "" {
 		return "", errors.New("empty cover artwork URL")
@@ -1155,60 +1285,12 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 		coverSize = "5000x5000"
 	}
 
-	ext := coverFormat
-	if coverFormat == "original" {
-		ext = "jpg"
-		parts := strings.Split(rawURL, "/")
-		if len(parts) >= 2 {
-			sub := parts[len(parts)-2]
-			if dotIdx := strings.LastIndex(sub, "."); dotIdx != -1 {
-				ext = sub[dotIdx+1:]
-			}
-		}
-	}
-	covPath := filepath.Join(sanAlbumFolder, name+"."+ext)
+	candidates := buildCoverCandidates(rawURL, coverSize, coverFormat)
 
-	// Build candidate URLs in order of preference (highest quality uncompressed master first).
-	var candidates []string
-
-	// Candidate 1: The Apple CDN 10000x10000-999 master parameter.
-	// This requests the uncompressed source file at maximum resolution (up to 10k)
-	// with full 4:4:4 chroma subsampling (Quality 100).
-	if strings.Contains(rawURL, "{w}x{h}bb.") {
-		u := strings.Replace(rawURL, "{w}x{h}bb.", "10000x10000-999.", 1)
-		if coverFormat == "png" {
-			u = strings.Replace(u, ".jpg", ".png", 1)
-		}
-		candidates = append(candidates, u)
-	} else if strings.Contains(rawURL, "{w}x{h}") {
-		u := strings.Replace(rawURL, "{w}x{h}", "10000x10000-999", 1)
-		if coverFormat == "png" {
-			u = strings.Replace(u, ".jpg", ".png", 1)
-		}
-		candidates = append(candidates, u)
-	}
-
-	// Candidate 2: Standard high-res bounding box (e.g. 5000x5000bb.ext or configured CoverSize).
-	{
-		u := rawURL
-		if coverFormat == "png" && strings.Contains(u, ".jpg") {
-			if parts := strings.SplitN(u, "{w}x{h}", 2); len(parts) == 2 {
-				u = parts[0] + "{w}x{h}" + strings.Replace(parts[1], ".jpg", ".png", 1)
-			}
-		}
-		u = strings.Replace(u, "{w}x{h}", coverSize, 1)
-		candidates = append(candidates, u)
-	}
-
-	// Candidate 3: Standard fallback with 3000x3000bb.jpg
-	if coverSize != "3000x3000" {
-		u := strings.Replace(rawURL, "{w}x{h}", "3000x3000", 1)
-		candidates = append(candidates, u)
-	}
-
-	var resp *http.Response
 	var lastErr error
 	var lastStatus string
+	var covPath string
+	var written int64
 	for _, targetURL := range candidates {
 		const maxAttempts = 2
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -1227,25 +1309,91 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 				}
 				break
 			}
-			if r.StatusCode == http.StatusOK {
-				resp = r
+			if r.StatusCode != http.StatusOK {
+				lastStatus = r.Status
+				statusCode := r.StatusCode
+				r.Body.Close()
+				if attempt < maxAttempts && (statusCode == http.StatusTooManyRequests || statusCode >= 500) {
+					time.Sleep(300 * time.Millisecond)
+					continue
+				}
 				break
 			}
-			lastStatus = r.Status
-			statusCode := r.StatusCode
-			r.Body.Close()
-			if attempt < maxAttempts && (statusCode == http.StatusTooManyRequests || statusCode >= 500) {
-				time.Sleep(300 * time.Millisecond)
-				continue
+
+			// Verify JPEG/PNG magic bytes before streaming to disk so an HTML error
+			// page or empty body with HTTP 200 never overwrites a real cover.
+			var headBuf [16]byte
+			headN, headErr := io.ReadFull(r.Body, headBuf[:])
+			if headErr != nil && headErr != io.EOF && headErr != io.ErrUnexpectedEOF {
+				r.Body.Close()
+				lastErr = headErr
+				if attempt < maxAttempts {
+					time.Sleep(300 * time.Millisecond)
+					continue
+				}
+				break
 			}
+			head := headBuf[:headN]
+			actualExt, _, validImg := detectCoverImageFormat(head)
+			if !validImg {
+				r.Body.Close()
+				lastErr = fmt.Errorf("cover response is not a valid JPEG/PNG (%d header bytes)", headN)
+				break
+			}
+
+			// Stream to a hidden temp file in the same directory and atomically rename
+			// over covPath so concurrent rips never observe a deleted or truncated cover.
+			tmpFile, err := os.CreateTemp(sanAlbumFolder, "."+name+".*.tmp")
+			if err != nil {
+				r.Body.Close()
+				return "", err
+			}
+			tmpPath := tmpFile.Name()
+			reader := io.LimitReader(io.MultiReader(bytes.NewReader(head), r.Body), maxCoverImageBytes+1)
+			n, copyErr := io.Copy(tmpFile, reader)
+			closeErr := tmpFile.Close()
+			r.Body.Close()
+			if copyErr == nil && closeErr != nil {
+				copyErr = closeErr
+			}
+			if copyErr != nil {
+				_ = os.Remove(tmpPath)
+				lastErr = copyErr
+				if attempt < maxAttempts {
+					time.Sleep(300 * time.Millisecond)
+					continue
+				}
+				break
+			}
+			if n > maxCoverImageBytes {
+				_ = os.Remove(tmpPath)
+				lastErr = fmt.Errorf("cover exceeds %d MiB limit", maxCoverImageBytes>>20)
+				break
+			}
+			if r.ContentLength > 0 && n != r.ContentLength {
+				_ = os.Remove(tmpPath)
+				lastErr = fmt.Errorf("truncated cover download: got %d of %d bytes", n, r.ContentLength)
+				if attempt < maxAttempts {
+					time.Sleep(300 * time.Millisecond)
+					continue
+				}
+				break
+			}
+			targetPath := filepath.Join(sanAlbumFolder, name+"."+actualExt)
+			if err := os.Rename(tmpPath, targetPath); err != nil {
+				_ = os.Remove(tmpPath)
+				return "", err
+			}
+			covPath = targetPath
+			written = n
 			break
 		}
-		if resp != nil {
+		if covPath != "" {
 			break
 		}
 	}
 
-	if resp == nil {
+	if covPath == "" {
 		if lastErr != nil {
 			return "", fmt.Errorf("failed to download cover: %v", lastErr)
 		}
@@ -1254,32 +1402,6 @@ func writeCoverWithConfig(cfg *structs.ConfigSet, sanAlbumFolder, name string, r
 		}
 		return "", errors.New("failed to download cover: all candidate URLs returned non-200")
 	}
-	defer resp.Body.Close()
-
-	// Download to a hidden temp file in the same directory and atomically rename
-	// over covPath so concurrent rips never observe a deleted or truncated cover.
-	tmpFile, err := os.CreateTemp(sanAlbumFolder, "."+name+".*.tmp")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmpFile.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	written, err := io.Copy(tmpFile, resp.Body)
-	if closeErr := tmpFile.Close(); err == nil && closeErr != nil {
-		err = closeErr
-	}
-	if err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpPath, covPath); err != nil {
-		return "", err
-	}
-	renamed = true
 
 	// Log the actual downloaded resolution and size
 	if imgF, err := os.Open(covPath); err == nil {

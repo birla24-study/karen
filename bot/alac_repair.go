@@ -1246,3 +1246,306 @@ func scanAndRepairALACFile(path string, checkCompressed bool, fallbackMetaPath s
 	}
 	return report, nil
 }
+
+// --- Fragmented (moof/trun) vs progressive (stsz/stts) MP4 sample integrity ---
+
+const mp4IntegrityDurationTolSec = 0.25
+
+type mp4SampleStats struct {
+	Samples   uint64
+	Ticks     uint64
+	Timescale uint32
+	Fragments int
+}
+
+func (s mp4SampleStats) seconds() float64 {
+	if s.Timescale == 0 {
+		return 0
+	}
+	return float64(s.Ticks) / float64(s.Timescale)
+}
+
+func parseMP4TrackID(b []byte, trak alacMP4Box) uint32 {
+	tkhd, ok := mp4Find(b, trak.start, trak.end, "tkhd")
+	if !ok || tkhd.start+16 > tkhd.end {
+		return 0
+	}
+	off := tkhd.start + 12
+	if b[tkhd.start] == 1 {
+		off = tkhd.start + 20
+	}
+	if off+4 > tkhd.end {
+		return 0
+	}
+	return binary.BigEndian.Uint32(b[off : off+4])
+}
+
+func parseMP4MediaTimescale(b []byte, trak alacMP4Box) uint32 {
+	mdhd, ok := mp4Find(b, trak.start, trak.end, "mdia", "mdhd")
+	if !ok || mdhd.start+16 > mdhd.end {
+		return 0
+	}
+	off := mdhd.start + 12
+	if b[mdhd.start] == 1 {
+		off = mdhd.start + 20
+	}
+	if off+4 > mdhd.end {
+		return 0
+	}
+	return binary.BigEndian.Uint32(b[off : off+4])
+}
+
+func findAudioTrak(b []byte, moov alacMP4Box) (alacMP4Box, bool) {
+	for _, trak := range mp4Children(b, moov.start, moov.end) {
+		if trak.typ != "trak" {
+			continue
+		}
+		if _, ok := mp4Find(b, trak.start, trak.end, "mdia", "minf", "smhd"); ok {
+			return trak, true
+		}
+	}
+	return alacMP4Box{}, false
+}
+
+// parseFragmentedMP4AudioStats walks top-level moov and moof boxes via ReadAt
+// (never reading mdat) and sums every audio sample and tick declared across all
+// fragments and trun boxes. Returns zero Samples for non-fragmented files.
+func parseFragmentedMP4AudioStats(path string) (mp4SampleStats, error) {
+	var stats mp4SampleStats
+	f, err := os.Open(path)
+	if err != nil {
+		return stats, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return stats, err
+	}
+	fileSize := info.Size()
+	var audioTrackID uint32
+	var trexDuration uint64
+
+	var hdr [16]byte
+	var pos int64
+	for pos+8 <= fileSize {
+		if _, err := f.ReadAt(hdr[:8], pos); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return stats, err
+		}
+		sz := uint64(binary.BigEndian.Uint32(hdr[:4]))
+		boxHdr := int64(8)
+		if sz == 1 {
+			if pos+16 > fileSize {
+				break
+			}
+			if _, err := f.ReadAt(hdr[8:16], pos+8); err != nil {
+				return stats, err
+			}
+			sz = binary.BigEndian.Uint64(hdr[8:16])
+			boxHdr = 16
+		} else if sz == 0 {
+			sz = uint64(fileSize - pos)
+		}
+		if sz < uint64(boxHdr) || sz > uint64(fileSize-pos) {
+			break
+		}
+		typ := string(hdr[4:8])
+		if typ == "moov" || typ == "moof" {
+			bodyLen := int64(sz) - boxHdr
+			if bodyLen > alacMaxMoovBytes {
+				return stats, fmt.Errorf("%s box too large (%d bytes)", typ, bodyLen)
+			}
+			body := make([]byte, int(bodyLen))
+			if bodyLen > 0 {
+				if _, err := f.ReadAt(body, pos+boxHdr); err != nil {
+					return stats, err
+				}
+			}
+			if typ == "moov" {
+				moovBox := alacMP4Box{typ: "moov", start: 0, end: len(body)}
+				if trak, ok := findAudioTrak(body, moovBox); ok {
+					audioTrackID = parseMP4TrackID(body, trak)
+					stats.Timescale = parseMP4MediaTimescale(body, trak)
+				}
+				if mvex, ok := mp4Find(body, 0, len(body), "mvex"); ok {
+					var fallbackDur uint64
+					hasFallback := false
+					for _, child := range mp4Children(body, mvex.start, mvex.end) {
+						if child.typ != "trex" || child.start+16 > child.end {
+							continue
+						}
+						tid := binary.BigEndian.Uint32(body[child.start+4 : child.start+8])
+						dur := uint64(binary.BigEndian.Uint32(body[child.start+12 : child.start+16]))
+						if !hasFallback {
+							fallbackDur = dur
+							hasFallback = true
+						}
+						if audioTrackID != 0 && tid == audioTrackID {
+							trexDuration = dur
+							hasFallback = false
+							break
+						}
+					}
+					if hasFallback {
+						trexDuration = fallbackDur
+					}
+				}
+			} else {
+				stats.Fragments++
+				for _, traf := range mp4Children(body, 0, len(body)) {
+					if traf.typ != "traf" {
+						continue
+					}
+					kids := mp4Children(body, traf.start, traf.end)
+					defaultDur := trexDuration
+					skipTraf := false
+					for _, k := range kids {
+						if k.typ != "tfhd" || k.start+8 > k.end {
+							continue
+						}
+						tid := binary.BigEndian.Uint32(body[k.start+4 : k.start+8])
+						if audioTrackID != 0 && tid != audioTrackID {
+							skipTraf = true
+							break
+						}
+						flags := binary.BigEndian.Uint32(body[k.start:k.start+4]) & 0xFFFFFF
+						p := k.start + 8
+						if flags&0x01 != 0 {
+							p += 8 // base_data_offset
+						}
+						if flags&0x02 != 0 {
+							p += 4 // sample_description_index
+						}
+						if flags&0x08 != 0 && p+4 <= k.end {
+							defaultDur = uint64(binary.BigEndian.Uint32(body[p : p+4]))
+						}
+						break
+					}
+					if skipTraf {
+						continue
+					}
+					for _, trun := range kids {
+						if trun.typ != "trun" || trun.start+8 > trun.end {
+							continue
+						}
+						flags := binary.BigEndian.Uint32(body[trun.start:trun.start+4]) & 0xFFFFFF
+						count := uint64(binary.BigEndian.Uint32(body[trun.start+4 : trun.start+8]))
+						if count > alacMaxSampleCount || stats.Samples > alacMaxSampleCount-count {
+							return stats, fmt.Errorf("fragmented sample count exceeds limit")
+						}
+						stats.Samples += count
+						if flags&0x100 == 0 {
+							stats.Ticks += count * defaultDur
+							continue
+						}
+						p := trun.start + 8
+						if flags&0x01 != 0 {
+							p += 4 // data_offset
+						}
+						if flags&0x04 != 0 {
+							p += 4 // first_sample_flags
+						}
+						if p > trun.end {
+							return stats, fmt.Errorf("truncated trun box header")
+						}
+						stride := uint64(4) // sample_duration
+						if flags&0x200 != 0 {
+							stride += 4 // sample_size
+						}
+						if flags&0x400 != 0 {
+							stride += 4 // sample_flags
+						}
+						if flags&0x800 != 0 {
+							stride += 4 // sample_composition_time_offset
+						}
+						if count > 0 && stride > uint64(trun.end-p)/count {
+							return stats, fmt.Errorf("truncated trun sample table")
+						}
+						for i := uint64(0); i < count; i++ {
+							off := p + int(i*stride)
+							stats.Ticks += uint64(binary.BigEndian.Uint32(body[off : off+4]))
+						}
+					}
+				}
+			}
+		}
+		pos += int64(sz)
+	}
+	return stats, nil
+}
+
+// parseProgressiveMP4AudioStats reads the audio track's stsz sample count and
+// stts total duration ticks from a flat MP4/M4A file's moov box.
+func parseProgressiveMP4AudioStats(path string) (mp4SampleStats, error) {
+	var stats mp4SampleStats
+	f, err := os.Open(path)
+	if err != nil {
+		return stats, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return stats, err
+	}
+	moov, err := mp4ReadMoov(f, info.Size())
+	if err != nil || len(moov) == 0 {
+		return stats, err
+	}
+	moovBox, ok := mp4Find(moov, 0, len(moov), "moov")
+	if !ok {
+		return stats, nil
+	}
+	trak, ok := findAudioTrak(moov, moovBox)
+	if !ok {
+		return stats, nil
+	}
+	stats.Timescale = parseMP4MediaTimescale(moov, trak)
+	stbl, ok := mp4Find(moov, trak.start, trak.end, "mdia", "minf", "stbl")
+	if !ok {
+		return stats, nil
+	}
+	if stsz, ok := mp4Find(moov, stbl.start, stbl.end, "stsz"); ok && stsz.start+12 <= stsz.end {
+		stats.Samples = uint64(binary.BigEndian.Uint32(moov[stsz.start+8 : stsz.start+12]))
+	}
+	if stts, ok := mp4Find(moov, stbl.start, stbl.end, "stts"); ok && stts.start+8 <= stts.end {
+		entries := uint64(binary.BigEndian.Uint32(moov[stts.start+4 : stts.start+8]))
+		if entries > uint64(stts.end-stts.start-8)/8 {
+			return stats, fmt.Errorf("truncated stts table")
+		}
+		for i := uint64(0); i < entries; i++ {
+			off := stts.start + 8 + int(i*8)
+			count := uint64(binary.BigEndian.Uint32(moov[off : off+4]))
+			delta := uint64(binary.BigEndian.Uint32(moov[off+4 : off+8]))
+			stats.Ticks += count * delta
+		}
+	}
+	return stats, nil
+}
+
+// checkMP4SampleIntegrity verifies that the remuxed progressive MP4 holds the
+// same audio sample count and duration as the fragmented source package. It
+// returns a human-readable mismatch reason (empty when clean or non-fragmented).
+func checkMP4SampleIntegrity(srcPath, dstPath string) (string, mp4SampleStats, mp4SampleStats, error) {
+	want, err := parseFragmentedMP4AudioStats(srcPath)
+	if err != nil {
+		return "", want, mp4SampleStats{}, err
+	}
+	if want.Samples == 0 {
+		return "", want, mp4SampleStats{}, nil
+	}
+	got, err := parseProgressiveMP4AudioStats(dstPath)
+	if err != nil {
+		return "", want, got, err
+	}
+	if got.Samples != want.Samples {
+		return fmt.Sprintf("remuxed file has %d of %d audio frames (%.1fs of %.1fs across %d fragments)",
+			got.Samples, want.Samples, got.seconds(), want.seconds(), want.Fragments), want, got, nil
+	}
+	if want.Timescale > 0 && got.Timescale > 0 && math.Abs(got.seconds()-want.seconds()) > mp4IntegrityDurationTolSec {
+		return fmt.Sprintf("remuxed file timing mismatch: %.3fs declared for %.3fs source (%d frames)",
+			got.seconds(), want.seconds(), got.Samples), want, got, nil
+	}
+	return "", want, got, nil
+}

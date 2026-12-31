@@ -23,7 +23,7 @@ func GetArtistName(storefront, artistID, language, token string) string {
 	q := url.Values{}
 	q.Set("l", language)
 	req.URL.RawQuery = q.Encode()
-	do, err := httpClient.Do(req)
+	do, err := ampDo(req)
 	if err != nil {
 		return ""
 	}
@@ -145,7 +145,7 @@ func GetArtistAlbums(storefront, artistID, language, token string) ([]ArtistAlbu
 			return nil, err
 		}
 
-		do, err := httpClient.Do(req)
+		do, err := ampDo(req)
 		if err != nil {
 			return nil, err
 		}
@@ -221,7 +221,7 @@ func ListArtistSection(storefront, artistID, apiPath, language, token string) ([
 			return nil, err
 		}
 
-		do, err := httpClient.Do(req)
+		do, err := ampDo(req)
 		if err != nil {
 			return nil, err
 		}
@@ -301,7 +301,7 @@ func CountArtistRelationship(storefront, artistID, relationship, language, token
 			return total, err
 		}
 
-		do, err := httpClient.Do(req)
+		do, err := ampDo(req)
 		if err != nil {
 			return total, err
 		}
